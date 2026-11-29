@@ -54,6 +54,70 @@ pub fn known_hosts_path() -> PathBuf {
     store_dir().join("known_hosts")
 }
 
+/// Salt and hash for a screen-lock password.
+///
+/// The password itself is never stored. A derived key with its own salt means
+/// a copy of `config.toml` does not hand anyone the screen - they would have to
+/// guess the password against it, at the same cost the vault charges.
+pub fn lock_credentials(password: &str) -> (String, String) {
+    use ring::rand;
+    let mut salt = [0u8; 16];
+    if ring::rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut salt).is_err() {
+        // A random salt failing is a broken system; a fixed one still beats
+        // storing nothing.
+        salt = [0x5a; 16];
+    }
+    (hex_encode(&salt), lock_hash(password, &salt))
+}
+
+/// Whether `password` is the one this configuration was locked with.
+pub fn lock_accepts(config: &Config, password: &str) -> bool {
+    let Some(salt) = hex_decode(&config.lock_password_salt) else {
+        return false;
+    };
+    if salt.len() != 16 || config.lock_password_hash.is_empty() {
+        return false;
+    }
+    lock_hash(password, &salt) == config.lock_password_hash
+}
+
+/// PBKDF2-HMAC-SHA256 of `password`, as hex.
+fn lock_hash(password: &str, salt: &[u8]) -> String {
+    use ring::pbkdf2;
+    use std::num::NonZeroU32;
+    let mut bytes = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        // The same work factor the session vault uses. A screen lock is worth
+        // as much as the file it guards, and this costs a fraction of a second
+        // once, at unlock.
+        NonZeroU32::new(600_000).unwrap(),
+        salt,
+        password.as_bytes(),
+        &mut bytes,
+    );
+    hex_encode(&bytes)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
 /// Make sure the storage directory exists.
 pub fn ensure_store_dir() -> Result<PathBuf> {
     let dir = store_dir();
@@ -583,6 +647,21 @@ pub struct Config {
     pub default_keepalive: u64,
     /// Unanswered keepalives a new session tolerates; 0 means never give up.
     pub default_keepalive_max: u32,
+    /// Minutes of no input before the window locks; 0 disables locking.
+    ///
+    /// Locking hides the sessions behind a password prompt without touching a
+    /// single connection: the tabs, the scrollback and the SSH sessions all
+    /// stay exactly as they were, and unlocking returns to them. It guards the
+    /// screen, not the network.
+    pub lock_after_minutes: u64,
+    /// The password that unlocks the screen, hashed.
+    ///
+    /// Never the password itself: this is a derived key, so a copy of
+    /// `config.toml` does not hand anyone the screen or the sessions behind it.
+    pub lock_password_hash: String,
+    /// Salt for the hash above, so two machines with the same password do not
+    /// share a digest.
+    pub lock_password_salt: String,
     pub open_sftp_panel: bool,
     /// New browser panes start in follow-the-terminal mode.
     pub sftp_follow_cwd: bool,
@@ -657,6 +736,9 @@ impl Default for Config {
             default_term: "xterm-256color".into(),
             default_keepalive: 60,
             default_keepalive_max: 0,
+            lock_after_minutes: 0,
+            lock_password_hash: String::new(),
+            lock_password_salt: String::new(),
             open_sftp_panel: true,
             sftp_follow_cwd: false,
             sidebar_on_right: false,
@@ -1035,6 +1117,44 @@ mod vault_tests {
         // No keepalive at all is a separate choice.
         session.keepalive = 0;
         assert!(session.keepalive_interval().is_none());
+    }
+
+    /// The lock password is stored as a salted hash, and the check accepts the
+    /// password and nothing else - not a near miss, not the hash itself, and
+    /// nothing at all when no password was ever set.
+    #[test]
+    fn the_lock_password_is_stored_hashed_and_only_it_opens_the_screen() {
+        let mut config = Config::default();
+        assert!(
+            !lock_accepts(&config, ""),
+            "no password set: nothing opens the screen"
+        );
+
+        let (salt, hash) = lock_credentials("hunter2");
+        assert_eq!(salt.len(), 32, "16 bytes as hex");
+        assert_eq!(hash.len(), 64, "32 bytes as hex");
+        assert!(!hash.contains("hunter2"), "the password must not be in it");
+        config.lock_password_salt = salt;
+        config.lock_password_hash = hash;
+
+        assert!(lock_accepts(&config, "hunter2"));
+        assert!(!lock_accepts(&config, "hunter3"));
+        assert!(!lock_accepts(&config, ""));
+        let stored = config.lock_password_hash.clone();
+        assert!(
+            !lock_accepts(&config, &stored),
+            "the hash itself is not a password"
+        );
+
+        // A second call gets a fresh salt, so two machines with the same
+        // password do not share a digest.
+        let (salt2, hash2) = lock_credentials("hunter2");
+        assert_ne!(salt2, config.lock_password_salt);
+        assert_ne!(hash2, config.lock_password_hash);
+
+        // A broken salt is a closed lock, not an open one.
+        config.lock_password_salt = "zz".into();
+        assert!(!lock_accepts(&config, "hunter2"));
     }
 
     /// A restored tab gets its password back from the saved session, and only

@@ -742,6 +742,8 @@ pub fn settings_dialog(
     open: &mut bool,
     encrypted: bool,
     security: &mut bool,
+    // Set when the lock password dialog should open.
+    lock_prompt: &mut bool,
 ) -> bool {
     *open = true;
     let mut changed = false;
@@ -980,6 +982,71 @@ pub fn settings_dialog(
                             "Commands are recorded either way; this only turns the list off."
                         ))
                         .changed();
+                    theme::section(ui, t!("Screen lock"));
+                    ui.horizontal(|ui| {
+                        ui.label(t!("Lock after"));
+                        let mut minutes = config.lock_after_minutes;
+                        let mut off = minutes == 0;
+                        if ui.checkbox(&mut off, t!("Off")).changed() {
+                            minutes = if off { 0 } else { 10 };
+                            changed = true;
+                        }
+                        if !off {
+                            // Chosen from a list rather than typed: these are
+                            // the intervals people actually mean, and a stray
+                            // zero here would mean "never" by accident.
+                            let options = [1u64, 5, 10, 15, 30, 60, 120];
+                            egui::ComboBox::from_id_salt("lock-after")
+                                .selected_text(t!("{0} min", minutes))
+                                .show_ui(ui, |ui| {
+                                    for option in options {
+                                        if ui
+                                            .selectable_label(minutes == option, t!("{0} min", option))
+                                            .clicked()
+                                        {
+                                            minutes = option;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        }
+                        if minutes != config.lock_after_minutes {
+                            config.lock_after_minutes = minutes;
+                            changed = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(t!(
+                            "Locking hides the screen only: sessions, transfers and connections keep running."
+                        ))
+                        .size(10.5)
+                        .color(muted),
+                    );
+                    // Changing the password is a two-field job: a mistyped lock
+                    // password with no way to check it would seal the screen,
+                    // so setting one gets its own dialog with a confirmation.
+                    let set = !config.lock_password_hash.is_empty();
+                    ui.horizontal(|ui| {
+                        ui.label(t!("Lock password"));
+                        ui.label(
+                            RichText::new(if set {
+                                t!("set")
+                            } else {
+                                t!("not set")
+                            })
+                            .size(10.5)
+                            .color(if set { theme::tones(ui).0 } else { muted }),
+                        );
+                        let label = if set {
+                            t!("Change...")
+                        } else {
+                            t!("Set...")
+                        };
+                        if ui.button(label).clicked() {
+                            *lock_prompt = true;
+                            ui.close();
+                        }
+                    });
                     theme::section(ui, t!("Session file encryption"));
                     ui.label(if encrypted {
                         t!("Session file is encrypted")
@@ -1080,6 +1147,87 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
             }
         });
     !open
+}
+
+/// Set, change or clear the screen-lock password.
+///
+/// Two fields, because a lock password that was mistyped once would seal the
+/// window with no way back in. Returns `Some(saved)` when it should close,
+/// where `saved` says whether the configuration changed.
+pub fn lock_password_dialog(
+    ui: &mut Ui,
+    config: &mut Config,
+    typed: &mut String,
+    repeated: &mut String,
+    had_password: bool,
+) -> Option<bool> {
+    let mut outcome = None;
+    let mut close = false;
+    egui::Modal::new(egui::Id::new("lock-password")).show(ui.ctx(), |ui| {
+        ui.set_width(360.0);
+        ui.label(
+            RichText::new(t!("Screen lock password"))
+                .size(14.0)
+                .strong(),
+        );
+        ui.label(
+            RichText::new(t!(
+                "Asked for when the window has been idle. It locks the screen, not the sessions."
+            ))
+            .size(11.0)
+            .color(theme::muted(ui)),
+        );
+        ui.add_space(10.0);
+        ui.add_sized(
+            [ui.available_width(), theme::field_height(ui)],
+            theme::field(typed)
+                .password(true)
+                .hint_text(t!("new password")),
+        );
+        ui.add_space(4.0);
+        ui.add_sized(
+            [ui.available_width(), theme::field_height(ui)],
+            theme::field(repeated)
+                .password(true)
+                .hint_text(t!("repeat it")),
+        );
+        if !repeated.is_empty() && typed != repeated {
+            ui.label(
+                RichText::new(t!("The two do not match"))
+                    .size(10.5)
+                    .color(theme::tones(ui).2),
+            );
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let ready = !typed.is_empty() && typed == repeated;
+            if ui.add_enabled(ready, egui::Button::new(t!("Save"))).clicked() {
+                let (salt, hash) = crate::config::lock_credentials(typed);
+                config.lock_password_salt = salt;
+                config.lock_password_hash = hash;
+                outcome = Some(true);
+                close = true;
+            }
+            if had_password && ui.button(t!("Remove lock")).clicked() {
+                config.lock_password_hash.clear();
+                config.lock_password_salt.clear();
+                config.lock_after_minutes = 0;
+                outcome = Some(true);
+                close = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t!("Cancel")).clicked() {
+                    close = true;
+                }
+            });
+        });
+    });
+    if close {
+        typed.clear();
+        repeated.clear();
+        return Some(outcome.unwrap_or(false));
+    }
+    None
 }
 
 /// The About window.

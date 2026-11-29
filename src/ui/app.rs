@@ -589,6 +589,22 @@ pub struct App {
     /// A short-lived message for the status bar: what happened, and when it
     /// was said, so it can fade on its own.
     notice: Option<(String, std::time::Instant)>,
+    /// Set while the window is locked: the password typed so far, and whether
+    /// the last attempt was wrong.
+    ///
+    /// Locking covers the window; it does not touch a connection. Every tab,
+    /// every shell and every transfer keeps running underneath, which is the
+    /// point - a lock that dropped the sessions would be a disconnect with
+    /// extra steps.
+    lock: Option<Lock>,
+    /// The last time the pointer or the keyboard did anything, for the idle
+    /// timer. Anything counts: a key, a click, a scroll.
+    last_input: std::time::Instant,
+    /// Set when the screen-lock password dialog should open, and the two fields
+    /// being typed into it.
+    lock_prompt: bool,
+    lock_typed: String,
+    lock_repeated: String,
 
     dirty: bool,
     /// When the layout was last written, and the shape it had then.
@@ -681,6 +697,11 @@ impl App {
             uid: 0,
 
             notice: None,
+            lock: None,
+            last_input: std::time::Instant::now(),
+            lock_prompt: false,
+            lock_typed: String::new(),
+            lock_repeated: String::new(),
             dirty: false,
             layout_saved: None,
             layout_signature: 0,
@@ -2120,6 +2141,7 @@ impl eframe::App for App {
         // session once there is a transport to ride on.
         self.pump_panes();
         self.take_dropped_files(ctx);
+        self.tick_lock(ctx);
         if self.queue.active() > 0 && !self.show_transfers {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -2221,6 +2243,10 @@ impl eframe::App for App {
             });
 
         self.dialogs(&ctx);
+        // Last, so it covers everything the panels and the dialogs drew. A
+        // modal already swallows input; drawing it here means the session
+        // underneath cannot be read either.
+        self.lock_screen(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2248,6 +2274,23 @@ impl eframe::App for App {
 
 /// The panel visibilities focus mode stashed away, restored on exit.
 #[derive(Clone)]
+/// The screen-lock prompt: what has been typed, and whether it was refused.
+struct Lock {
+    /// The password typed so far. Cleared after a wrong attempt.
+    typed: String,
+    /// Set when the last attempt was refused, cleared when typing resumes.
+    refused: bool,
+}
+
+impl Default for Lock {
+    fn default() -> Self {
+        Self {
+            typed: String::new(),
+            refused: false,
+        }
+    }
+}
+
 struct FocusSaved {
     /// One entry per tab, in strip order.
     sidebars: Vec<bool>,
@@ -2418,6 +2461,161 @@ impl App {
             }
         }
         ended
+    }
+
+    /// Lock the screen when the window has been idle long enough.
+    ///
+    /// Idle means no key, click or scroll anywhere in the window. Locking hides
+    /// what is on screen; it does not close a shell, stop a transfer or touch a
+    /// connection, so unlocking returns to exactly the session that was left.
+    fn tick_lock(&mut self, ctx: &Context) {
+        let minutes = self.store.config.lock_after_minutes;
+        if minutes == 0 || self.lock.is_some() {
+            return;
+        }
+        // Locking needs a password to unlock with; without one the screen
+        // could never be opened again.
+        if self.store.config.lock_password_hash.is_empty() {
+            return;
+        }
+        let busy = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.is_moving()
+                || i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::PointerButton { .. }
+                    )
+                })
+        });
+        if busy {
+            self.last_input = std::time::Instant::now();
+        }
+        let idle = self.last_input.elapsed();
+        let deadline = std::time::Duration::from_secs(minutes.saturating_mul(60));
+        if idle >= deadline {
+            self.lock = Some(Lock::default());
+            ctx.request_repaint();
+            return;
+        }
+        // Wake up when the deadline arrives rather than polling: a window
+        // nothing is happening in should not repaint every frame.
+        ctx.request_repaint_after(deadline.saturating_sub(idle));
+    }
+
+    /// Draw the lock screen, and open it when the password is right.
+    fn lock_screen(&mut self, ctx: &Context) {
+        if self.lock.is_none() {
+            return;
+        }
+        // A modal swallows input but leaves the session readable behind it. A
+        // lock has to hide the screen as well, so the whole window is painted
+        // over first.
+        let screen = ctx.content_rect();
+        let cover = ctx.global_style().visuals.panel_fill;
+        egui::Area::new(egui::Id::new("screen-lock-cover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(screen, 0.0, cover);
+            });
+        let mut attempt = false;
+        egui::Modal::new(egui::Id::new("screen-lock")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                theme::logo(ui, 40.0);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t!("Locked"))
+                        .size(18.0)
+                        .strong()
+                        .color(ui.visuals().text_color()),
+                );
+                ui.label(
+                    egui::RichText::new(t!("Sessions keep running while the screen is locked"))
+                        .size(11.0)
+                        .color(theme::muted(ui)),
+                );
+            });
+            ui.add_space(14.0);
+            let mut typed = self.lock.as_ref().map(|l| l.typed.clone()).unwrap_or_default();
+            let field = ui.add_sized(
+                [ui.available_width(), theme::field_height(ui)],
+                theme::field(&mut typed).password(true),
+            );
+            if let Some(lock) = self.lock.as_mut() {
+                if typed != lock.typed {
+                    // Typing again clears the warning, the way every login box
+                    // does - and tells the idle timer the window is in use.
+                    lock.typed = typed;
+                    lock.refused = false;
+                    self.last_input = std::time::Instant::now();
+                }
+            }
+            if !field.has_focus() {
+                field.request_focus();
+            }
+            let refused = self.lock.as_ref().is_some_and(|l| l.refused);
+            if refused {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(t!("Wrong password"))
+                        .size(11.0)
+                        .color(theme::tones(ui).2),
+                );
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if theme::primary(ui, t!("Unlock")).clicked() {
+                    attempt = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(t!("The password is set in Settings"))
+                            .size(10.0)
+                            .color(theme::faint(ui)),
+                    );
+                });
+            });
+            let enter = ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            });
+            if enter && field.has_focus() {
+                attempt = true;
+                ui.input_mut(|i| {
+                    i.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+                        )
+                    });
+                });
+            }
+        });
+        if attempt {
+            let typed = self.lock.as_ref().map(|l| l.typed.clone()).unwrap_or_default();
+            if crate::config::lock_accepts(&self.store.config, &typed) {
+                self.lock = None;
+                self.last_input = std::time::Instant::now();
+            } else if let Some(lock) = self.lock.as_mut() {
+                lock.refused = true;
+                lock.typed.clear();
+            }
+        }
     }
 
     fn tick_blink(&mut self, ctx: &Context) {
@@ -5050,6 +5248,7 @@ impl App {
                         &mut settings_open,
                         encrypted,
                         &mut security,
+                        &mut self.lock_prompt,
                     ) {
                         self.dirty = true;
                     }
@@ -5059,6 +5258,29 @@ impl App {
                     }
                     if !settings_open {
                         self.show_settings = false;
+                    }
+                }
+                if self.lock_prompt {
+                    let had = !self.store.config.lock_password_hash.is_empty();
+                    let mut typed = std::mem::take(&mut self.lock_typed);
+                    let mut repeated = std::mem::take(&mut self.lock_repeated);
+                    match dialogs::lock_password_dialog(
+                        ui,
+                        &mut self.store.config,
+                        &mut typed,
+                        &mut repeated,
+                        had,
+                    ) {
+                        Some(saved) => {
+                            self.lock_prompt = false;
+                            if saved {
+                                self.dirty = true;
+                            }
+                        }
+                        None => {
+                            self.lock_typed = typed;
+                            self.lock_repeated = repeated;
+                        }
                     }
                 }
                 if self.show_transfers && dialogs::transfers_dialog(ui, &self.queue) {
@@ -5902,6 +6124,11 @@ mod tests {
             blink_at: 0.0,
             uid: 0,
             notice: None,
+            lock: None,
+            last_input: std::time::Instant::now(),
+            lock_prompt: false,
+            lock_typed: String::new(),
+            lock_repeated: String::new(),
             dirty: false,
             layout_saved: None,
             layout_signature: 0,
