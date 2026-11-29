@@ -1,0 +1,174 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - lite
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  # Nothing is packaged unless the suite passes: a release job that only
+  # compiles ships whatever compiles, including the mistakes.
+  test:
+    name: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --lib -j 2
+
+  windows-x64:
+    name: windows-x64 (MSVC)
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (release)
+        shell: pwsh
+        run: cargo build --release
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP/myterm-windows-x64"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item target/release/myterm.exe $out
+          Copy-Item LICENSE, README-build.md, NOTICE $out
+          Compress-Archive -Path $out\* -DestinationPath "$env:RUNNER_TEMP/myterm-windows-x64.zip"
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: myterm-windows-x64
+          path: ${{ runner.temp }}/myterm-windows-x64.zip
+          if-no-files-found: error
+
+  linux-amd64:
+    name: linux-amd64 (glibc 2.28)
+    runs-on: ubuntu-22.04
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in manylinux_2_28 (amd64)
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash ci/build-manylinux.sh amd64
+      - name: Package .deb
+        run: bash ci/package-deb.sh amd64
+      - name: Upload deb
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: myterm-amd64
+          path: |
+            dist/*.deb
+            dist/build-error-*.log
+          if-no-files-found: ignore
+
+  linux-arm64:
+    name: linux-arm64 (glibc 2.28)
+    runs-on: ubuntu-24.04-arm
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in manylinux_2_28 (arm64)
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            quay.io/pypa/manylinux_2_28_aarch64 \
+            bash ci/build-manylinux.sh arm64
+      - name: Package .deb
+        run: bash ci/package-deb.sh arm64
+      - name: Upload deb
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: myterm-arm64
+          path: |
+            dist/*.deb
+            dist/build-error-*.log
+          if-no-files-found: ignore
+
+  release:
+    name: Publish pre-release
+    needs: [windows-x64, linux-amd64, linux-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The version is read from Cargo.toml, so the workspace has to be here:
+      # without this the first grep in the publish script failed with exit 2
+      # and nothing was ever uploaded.
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Cargo.toml || { echo "Cargo.toml missing: the checkout step is required" >&2; exit 1; }
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          test -n "$version" || { echo "could not read the version" >&2; exit 1; }
+          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          echo "files to publish:"
+          ls -lh dist
+          # `gh` is not guaranteed on the runner, so the API is called directly;
+          # an exit code of 2 from a missing binary told us nothing useful.
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          release="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${api}/releases/tags/${tag}" || true)"
+          if echo "$release" | grep -q '"id"'; then
+            upload_url="$(echo "$release" \
+              | grep -o 'https://uploads.github.com[^"]*assets{?name,label}' | head -1)"
+          else
+            body="$(printf '{"tag_name":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64)."}' \
+              "$tag" "$version" "$GITHUB_RUN_NUMBER")"
+            created="$(curl -sS -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -d "$body" "${api}/releases")"
+            upload_url="$(echo "$created" \
+              | grep -o 'https://uploads.github.com[^"]*assets{?name,label}' | head -1)"
+          fi
+          [ -n "$upload_url" ] || { echo "no upload url; release response: $release" >&2; exit 1; }
+          base="${upload_url%%\{*}"
+          failed=0
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            echo "uploading $f"
+            code="$(curl -sS -o /tmp/upload.out -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$f" \
+              "${base}?name=$(basename "$f")")"
+            case "$code" in
+              201|200) echo "  ok ($code)" ;;
+              422)
+                # Already attached: a re-run of the same build number.
+                echo "  already present ($code)" ;;
+              *)
+                echo "  FAILED ($code): $(cat /tmp/upload.out)" >&2
+                failed=1 ;;
+            esac
+          done
+          [ "$failed" -eq 0 ] || exit 1
+          echo "released $tag"

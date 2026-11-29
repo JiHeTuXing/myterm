@@ -1,0 +1,7299 @@
+//! The `eframe::App` shell: tabs, sidebar, modals and the tokio runtime.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use egui::epaint;
+use egui::{
+    Align2, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, FontTweak, Margin, Pos2, Rect, Response, Sense, StrokeKind, Ui, Vec2,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::config::{Palette, Protocol, Session, Store};
+use crate::i18n::{self, Lang};
+use crate::ssh::client::{
+    Challenge, ConnectOptions, Connection, Prompter, Reply, Request, TermEvent, TermSink,
+};
+use crate::ssh::monitor::{Monitor, ServerInfo, DEFAULT_INTERVAL};
+use crate::ssh::transfer::Queue;
+use crate::ssh::Backend;
+pub use crate::startup::Startup;
+use crate::t;
+use crate::terminal::Emulator;
+use crate::ui::browser::Browser;
+use crate::ui::caption;
+use crate::ui::send_bar;
+use crate::ui::dialogs::{self, ChallengeBuffer};
+use crate::ui::sidebar::{self, Sidebar};
+use crate::ui::terminal::{self as term_widget, Grid, Style as TermStyle};
+use crate::ui::theme;
+use crate::util::{human_rate, human_size, human_uptime};
+
+/// Width of the grab bar between two views of a split tab, in points.
+const DIVIDER: f32 = 6.0;
+
+/// The most views one tab may be split into.
+///
+/// Each view costs a shell, an emulator and its scrollback, and every split
+/// halves the room the others have; past this many there is nothing left to
+/// read. The restore path enforces the same number, so a layout file cannot
+/// come back with more than a session could have grown to.
+const MOST_VIEWS: usize = 8;
+
+/// How far a tab has got.
+#[derive(Clone, Debug)]
+pub enum Status {
+    Connecting,
+    Running,
+    /// Restored from the previous session and waiting for the user: the tab is
+    /// on screen with its session's settings, but nothing has been dialled.
+    Idle,
+    Closed(Option<u32>),
+    Failed(String),
+}
+
+impl Status {
+    fn label(&self) -> String {
+        match self {
+            Status::Connecting => t!("connecting...").into(),
+            Status::Running => t!("connected").into(),
+            Status::Idle => t!("not connected").into(),
+            Status::Closed(None) => t!("closed").into(),
+            Status::Closed(Some(code)) => t!("exit code {0}", code),
+            Status::Failed(err) => err.clone(),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self, Status::Connecting | Status::Running)
+    }
+}
+
+/// What a tab shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    /// An interactive shell (SSH or local).
+    Terminal,
+    /// A standalone SFTP browser.
+    Sftp,
+    /// An SCP transfer session.
+    Scp,
+}
+
+/// One view of a tab: a terminal of its own, or the status holder of a
+/// standalone SFTP / SCP tab.
+///
+/// A tab starts with one view and gains another every time the user splits it.
+/// Each view has its own screen, scrollback and shell channel, so two views of
+/// one session are two independent shells on the same connection.
+pub struct Pane {
+    /// Stable identity for panel ids and focus, independent of list order.
+    pub uid: u64,
+    pub emu: Arc<Mutex<Emulator>>,
+    pub backend: Arc<Mutex<Option<Backend>>>,
+    pub status: Arc<Mutex<Status>>,
+    pub view: term_widget::State,
+    pub bell_seen: u64,
+    pub flash: f64,
+    /// The last OSC 7 tick this view's follow mode has acted on.
+    pub osc7_seen: u64,
+    /// The directory learned by probing `/proc` over the connection - the
+    /// no-server-configuration fallback for shells that never send OSC 7.
+    pub probed_cwd: Option<String>,
+    /// When `/proc` was last probed, so follow mode polls on a 2 s rhythm.
+    pub probed_at: Option<std::time::Instant>,
+    /// The in-flight probe, whose answer arrives on a later frame.
+    probe_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>,
+    /// The view still has to be given a shell channel.
+    wants_shell: bool,
+}
+
+impl Pane {
+    /// A fresh view on `session`, with the configured palette already applied.
+    fn new(
+        uid: u64,
+        session: &Session,
+        scrollback: usize,
+        palette: &Palette,
+        history: Arc<Mutex<crate::history::History>>,
+        suggest: bool,
+    ) -> Self {
+        let mut emu = Emulator::new(
+            session.rows.max(2),
+            session.cols.max(2),
+            scrollback,
+        );
+        emu.set_palette_colors(palette.foreground, palette.background);
+        let mut view = term_widget::State::default();
+        view.history = Some(history);
+        view.suggest = suggest;
+        Self {
+            uid,
+            emu: Arc::new(Mutex::new(emu)),
+            backend: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(Status::Connecting)),
+            view,
+            bell_seen: 0,
+            flash: 0.0,
+            osc7_seen: 0,
+            probed_cwd: None,
+            probed_at: None,
+            probe_rx: None,
+            wants_shell: true,
+        }
+    }
+}
+
+/// A leaf or an inner node of a tab's split tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Pane(usize),
+    Split(usize),
+}
+
+/// Two views side by side, or one above the other.
+struct SplitNode {
+    /// Stable identity, so a panel keeps its dragged size as siblings come
+    /// and go.
+    uid: u64,
+    first: Node,
+    second: Node,
+    /// How much of the axis the first child takes, between 0 and 1.
+    share: f32,
+    /// Stacked top and bottom rather than placed left and right.
+    stacked: bool,
+}
+
+/// One entry of the tab strip.
+pub struct Tab {
+    pub kind: TabKind,
+    pub session: Session,
+    /// The views this tab is made of; there is always at least one.
+    pub panes: Vec<Pane>,
+    splits: Vec<SplitNode>,
+    root: Node,
+    /// The view the keyboard, the menus and the status bar speak for.
+    pub focused: usize,
+    /// A name the user gave this tab, which wins over the session's own.
+    title_override: Option<String>,
+    /// Filled in by the connect task, read by the browser and the status bar.
+    pub conn: Arc<Mutex<Option<Connection>>>,
+    /// Set by the connect task when the transport could not be established,
+    /// so views waiting for a shell can say what went wrong.
+    connect_error: Arc<Mutex<Option<String>>>,
+    /// Live server statistics for the status bar.
+    pub monitor: Monitor,
+    pub browser: Option<Browser>,
+    pub show_browser: bool,
+    /// Whether the session asked for the SFTP panel.
+    ///
+    /// `show_browser` is what is on screen; this is the session's preference,
+    /// which is honoured once the tab is actually connected. Opening the panel
+    /// on a tab that is still dialling would show an empty file list beside an
+    /// empty terminal and leave the user to close it by hand.
+    pub wants_browser: bool,
+    /// Repeat what is typed in one view in every other view of the tab, so a
+    /// command runs on all of them at once.
+    pub broadcast: bool,
+    /// The find bar, while it is open on this tab.
+    pub find: Option<Find>,
+    /// Whether the session list is on screen for this tab.
+    ///
+    /// Per tab rather than one setting for the window: a tab running something
+    /// wide wants the whole width, and the tab next to it - a file browser
+    /// session, say - still wants the list. Remembered with the tab, so
+    /// switching back restores what that tab looked like.
+    pub show_sidebar: bool,
+}
+
+/// What the find bar is looking for, and which match it is standing on.
+pub struct Find {
+    pub needle: String,
+    /// Where every match was last found, newest first.
+    hits: Vec<crate::terminal::SearchHit>,
+    /// Index into `hits`, or `None` before anything was searched for.
+    current: Option<usize>,
+    /// The text `hits` were computed for.
+    for_needle: String,
+}
+
+impl Find {
+    fn new() -> Self {
+        Self {
+            needle: String::new(),
+            hits: Vec::new(),
+            current: None,
+            for_needle: String::new(),
+        }
+    }
+
+    /// Re-run the search when the needle changed, and scroll to the match the
+    /// user is standing on.
+    ///
+    /// Returns how many matches there are and which one is current, for the
+    /// bar to show.
+    fn refresh(&mut self, emu: &mut Emulator) -> (usize, Option<usize>) {
+        if self.needle != self.for_needle {
+            self.for_needle = self.needle.clone();
+            self.hits = emu.search(&self.needle);
+            // The newest match is where the eye already is: the prompt.
+            self.current = (!self.hits.is_empty()).then_some(0);
+        }
+        if let Some(index) = self.current {
+            if let Some(hit) = self.hits.get(index) {
+                emu.scroll_to(hit.scrollback);
+            }
+        }
+        (self.hits.len(), self.current)
+    }
+
+    /// Walk to the next (or previous) match, wrapping around.
+    fn step(&mut self, emu: &mut Emulator, forward: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let count = self.hits.len();
+        let next = match self.current {
+            Some(index) if forward => (index + count - 1) % count,
+            Some(index) => (index + 1) % count,
+            None => 0,
+        };
+        self.current = Some(next);
+        if let Some(hit) = self.hits.get(next) {
+            emu.scroll_to(hit.scrollback);
+        }
+    }
+}
+
+impl Tab {
+    /// The name shown in the tab strip.
+    ///
+    /// A remote tab _is_ the session it was opened from, so the name the user
+    /// gave it wins over whatever the shell reports about itself. A local
+    /// shell has no saved name worth showing, so its tab follows the program
+    /// running inside it.
+    fn title(&self) -> String {
+        if let Some(name) = &self.title_override {
+            return name.clone();
+        }
+        if !self.session.protocol.is_remote() {
+            let emu = self.pane().emu.lock().unwrap();
+            if !emu.title.is_empty() {
+                return emu.title.clone();
+            }
+        }
+        self.session.title()
+    }
+
+    /// The view menus and shortcuts act on.
+    ///
+    /// A tab always has at least one view - `remove_pane` refuses to empty it
+    /// and every close path that could goes through the tab instead - so the
+    /// panic here would be a broken invariant rather than a user action. The
+    /// explicit expect says so, instead of an index that wraps around.
+    fn pane(&self) -> &Pane {
+        let index = self.focused.min(self.panes.len().saturating_sub(1));
+        self.panes
+            .get(index)
+            .expect("a tab must keep at least one view")
+    }
+
+    fn pane_mut(&mut self) -> &mut Pane {
+        let index = self.focused.min(self.panes.len().saturating_sub(1));
+        self.panes
+            .get_mut(index)
+            .expect("a tab must keep at least one view")
+    }
+
+    /// Follow mode is a property of the browser; a tab without one simply
+    /// does not follow.
+    fn follow_cwd_enabled(&self) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|browser| browser.follow_cwd)
+    }
+
+    /// Replace one leaf of the split tree, wherever it sits.
+    fn replace_leaf(&mut self, from: Node, to: Node) {
+        if self.root == from {
+            self.root = to;
+            return;
+        }
+        for node in &mut self.splits {
+            if node.first == from {
+                node.first = to;
+                return;
+            }
+            if node.second == from {
+                node.second = to;
+                return;
+            }
+        }
+    }
+
+    /// Put `new_pane` beside the view at `at`, in a split of the user's
+    /// choosing. The caller adds the pane to `panes` first, so its index is
+    /// already valid here.
+    fn insert_split(&mut self, at: usize, new_pane: usize, stacked: bool, split_uid: u64) {
+        let split = self.splits.len();
+        self.splits.push(SplitNode {
+            uid: split_uid,
+            first: Node::Pane(at),
+            second: Node::Pane(new_pane),
+            share: 0.5,
+            stacked,
+        });
+        self.replace_leaf(Node::Pane(at), Node::Split(split));
+    }
+
+    /// Drop one view out of the layout, replacing its parent split with the
+    /// sibling view. Returns false when it was the tab's only view, in which
+    /// case the caller closes the tab instead.
+    fn remove_pane(&mut self, index: usize) -> bool {
+        if self.panes.len() <= 1 {
+            return false;
+        }
+        let target = Node::Pane(index);
+        let Some(parent) = self
+            .splits
+            .iter()
+            .position(|node| node.first == target || node.second == target)
+        else {
+            return false;
+        };
+        let sibling = if self.splits[parent].first == target {
+            self.splits[parent].second
+        } else {
+            self.splits[parent].first
+        };
+        // The parent split is replaced by the surviving child everywhere it is
+        // referenced - which is either the root or the grandparent's field.
+        let parent_node = Node::Split(parent);
+        if self.root == parent_node {
+            self.root = sibling;
+        } else {
+            for node in &mut self.splits {
+                if node.first == parent_node {
+                    node.first = sibling;
+                } else if node.second == parent_node {
+                    node.second = sibling;
+                }
+            }
+        }
+        // Removing the node shifts the index of whichever split was last, so
+        // point every reference at its new home.
+        let last = self.splits.len() - 1;
+        self.splits.swap_remove(parent);
+        if parent != last {
+            let moved = Node::Split(last);
+            let now = Node::Split(parent);
+            for node in &mut self.splits {
+                if node.first == moved {
+                    node.first = now;
+                }
+                if node.second == moved {
+                    node.second = now;
+                }
+            }
+            if self.root == moved {
+                self.root = now;
+            }
+        }
+        self.panes.remove(index);
+        // Pane indices above the removed one shift down with the vector.
+        let shift = |node: &mut Node| {
+            if let Node::Pane(leaf) = *node {
+                if leaf > index {
+                    *node = Node::Pane(leaf - 1);
+                }
+            }
+        };
+        for node in &mut self.splits {
+            shift(&mut node.first);
+            shift(&mut node.second);
+        }
+        shift(&mut self.root);
+        // Focus what took the closed view's place in the list: its neighbour
+        // to the left, or the first view when it was the leftmost one.
+        self.focused = index.saturating_sub(1).min(self.panes.len() - 1);
+        // With one view left there is nothing to broadcast to.
+        if self.panes.len() < 2 {
+            self.broadcast = false;
+        }
+        true
+    }
+
+    /// Hang up one view's shell and take it out of the layout.
+    ///
+    /// Returns false when the view cannot be removed - it is the only one, or
+    /// the tree cannot be repaired - and in that case nothing is touched: the
+    /// shell stays up and the caller decides what happens next. The shell is
+    /// hung up only once the view is out of the tree, so a refused removal can
+    /// never leave a view holding a dead channel.
+    fn close_pane(&mut self, index: usize) -> bool {
+        let Some(pane) = self.panes.get(index) else {
+            return false;
+        };
+        if self.panes.len() < 2 {
+            return false;
+        }
+        let backend = pane.backend.clone();
+        if !self.remove_pane(index) {
+            return false;
+        }
+        if let Some(backend) = backend.lock().unwrap().as_ref() {
+            backend.close();
+        }
+        true
+    }
+
+    /// True when any view of the tab is still connected.
+    fn is_live(&self) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| pane.status.lock().unwrap().is_live())
+    }
+}
+
+/// A tab answers for the view the user is looking at: `tab.emu`,
+/// `tab.status` and friends are that view's, so the commands that act on
+/// "the current terminal" need no notion of splits at all.
+impl std::ops::Deref for Tab {
+    type Target = Pane;
+
+    fn deref(&self) -> &Pane {
+        self.pane()
+    }
+}
+
+impl std::ops::DerefMut for Tab {
+    fn deref_mut(&mut self) -> &mut Pane {
+        self.pane_mut()
+    }
+}
+
+/// The shared slots of one view, so a connect task can start a shell for it
+/// without keeping the tab borrowed.
+struct PaneHandles {
+    emu: Arc<Mutex<Emulator>>,
+    backend: Arc<Mutex<Option<Backend>>>,
+    status: Arc<Mutex<Status>>,
+}
+
+/// A question the engine asked, waiting for the user.
+struct Pending {
+    request: Request,
+    buffer: ChallengeBuffer,
+}
+
+/// Which folder operation a name prompt belongs to.
+enum NameKind {
+    NewFolder,
+    RenameFolder(String),
+    /// Give one tab a name of its own.
+    RenameTab(usize),
+}
+
+struct NamePrompt {
+    title: String,
+    value: String,
+    kind: NameKind,
+}
+
+struct WorkspaceRunData {
+    command: String,
+    cwd: String,
+    timeout_secs: u64,
+    job_id: Option<u64>,
+    status: String,
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    running: bool,
+}
+
+struct WorkspaceRunner {
+    conn: Connection,
+    data: Arc<Mutex<WorkspaceRunData>>,
+}
+
+/// The application.
+pub struct App {
+    #[cfg(windows)]
+    instance: Option<crate::instance::Instance>,
+    store: Store,
+    palette: Palette,
+    runtime: Arc<tokio::runtime::Runtime>,
+    ctx: Option<Context>,
+    tabs: Vec<Tab>,
+    active: usize,
+    sidebar: Sidebar,
+    queue: Queue,
+    prompter: Prompter,
+    prompts: mpsc::UnboundedReceiver<Request>,
+    pending: Option<Pending>,
+    editor: Option<dialogs::SessionEditor>,
+    editor_index: Option<usize>,
+    confirm_close: Option<usize>,
+    name_prompt: Option<NamePrompt>,
+    workspace_runner: Option<WorkspaceRunner>,
+    show_settings: bool,
+    security: Option<super::security::SecurityDialog>,
+    deferred_startup: Option<Startup>,
+    storage_error: Option<String>,
+    show_transfers: bool,
+    /// The send-to-terminals bar, while it is open.
+    send_bar: Option<send_bar::SendBar>,
+    /// Commands waiting for their moment, so the delay between them does not
+    /// block the interface. Each entry is a command and the shells it goes to.
+    send_queue: std::collections::VecDeque<send_bar::Pending>,
+    /// When the next queued command is due.
+    send_due: Option<std::time::Instant>,
+    show_about: bool,
+    /// Whether F11 has put the window into borderless fullscreen.
+    fullscreen: bool,
+    /// The panel visibilities stashed when focus mode was entered, restored
+    /// on exit. `None` unless focus mode is on.
+    focus_saved: Option<FocusSaved>,
+    /// The terminal grid every tab shares.
+    grid: Grid,
+    /// The `line_spacing` `grid` was measured against, so a change to it is
+    /// noticed without measuring the grid on every frame.
+    spacing: f32,
+    /// The scale factor `grid` was measured at: a window that moves to another
+    /// monitor has its rows measured again, not only its font.
+    scale: f32,
+    font: FontId,
+    cursor_on: bool,
+    blink_at: f64,
+    /// The last stable id handed out to a view, split or tab.
+    uid: u64,
+
+    /// The command history every view writes to and reads from.
+    ///
+    /// One copy for the whole window rather than one per session: the same
+    /// command is usually wanted on more than one host, and a per-host list
+    /// would have the user typing it out again on the second one.
+    history: Arc<Mutex<crate::history::History>>,
+    /// When the history was last written, so a busy shell does not rewrite the
+    /// file on every command.
+    history_saved: Option<std::time::Instant>,
+    /// The history window, when it is open.
+    show_history: bool,
+    /// Its filter box, kept here so the text survives a redraw.
+    history_query: String,
+
+    /// A short-lived message for the status bar: what happened, and when it
+    /// was said, so it can fade on its own.
+    notice: Option<(String, std::time::Instant)>,
+
+    dirty: bool,
+    /// When the layout was last written, and the shape it had then.
+    ///
+    /// The layout is saved on a quiet timer rather than only on exit: a
+    /// terminal is exactly the program that gets killed - by a crash, a lost
+    /// session, a `kill -9`, a power cut - and a layout written only on a clean
+    /// quit would leave those users with nothing to restore, which is the
+    /// feature they asked for. The signature keeps an unchanged window from
+    /// rewriting the file every few seconds.
+    layout_saved: Option<std::time::Instant>,
+    layout_signature: u64,
+}
+
+impl App {
+    /// Build the shell from the eframe creation context.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_startup(cc, Startup::default())
+    }
+
+    /// Build the shell and queue whatever the command line asked for.
+    pub fn with_startup(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+        #[cfg(target_os = "windows")]
+        super::windows_caption::initialize(cc);
+        let store = Store::load();
+        i18n::set(resolve_lang(&store.config.language));
+        let palette = store.config.palette();
+        let font = FontId::monospace(store.config.font_size);
+        setup_fonts(cc, &store.config.font_family, store.config.font_size);
+        // The font atlas only exists after the first `Context::run`, so the
+        // cell metrics are measured on the first frame instead of here.
+        let grid = Grid::default();
+        let spacing = 0.0;
+        let scale = 0.0;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(4)
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (prompter, prompts) = Prompter::channel();
+        let security = super::security::SecurityDialog::initial(&store);
+        let deferred_startup =
+            (store.sessions_locked() && startup.session.is_some()).then(|| startup.clone());
+        let storage_error = store
+            .session_error
+            .as_ref()
+            .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string());
+        let mut app = Self {
+            #[cfg(windows)]
+            instance: None,
+            store,
+            palette,
+            runtime,
+            ctx: Some(cc.egui_ctx.clone()),
+            tabs: Vec::new(),
+            active: 0,
+            sidebar: Sidebar::default(),
+            queue: Queue::new(),
+            prompter,
+            prompts,
+            pending: None,
+            editor: None,
+            editor_index: None,
+            confirm_close: None,
+            name_prompt: None,
+            workspace_runner: None,
+            show_settings: false,
+            security,
+            deferred_startup,
+            storage_error,
+            show_transfers: false,
+            send_bar: None,
+            send_queue: Default::default(),
+            send_due: None,
+            show_about: false,
+            history: Arc::new(Mutex::new(crate::history::History::load())),
+            history_saved: None,
+            show_history: false,
+            history_query: String::new(),
+            fullscreen: false,
+            focus_saved: None,
+            grid,
+            spacing,
+            scale,
+            font,
+            cursor_on: true,
+            blink_at: 0.0,
+            uid: 0,
+
+            notice: None,
+            dirty: false,
+            layout_saved: None,
+            layout_signature: 0,
+        };
+        app.apply_theme(&cc.egui_ctx);
+        if app.deferred_startup.is_none() {
+            app.startup(&startup);
+        }
+        // A session named on the command line is a request for that session,
+        // not for yesterday's window: only an unexplained launch restores.
+        if app.tabs.is_empty()
+            && app.deferred_startup.is_none()
+            && app.store.config.restore_tabs
+        {
+            if let Some(state) = crate::session_state::WindowState::load() {
+                app.restore(state);
+            }
+        }
+        cc.egui_ctx.request_repaint();
+        app
+    }
+
+    #[cfg(windows)]
+    pub fn with_instance(mut self, instance: Option<crate::instance::Instance>) -> Self {
+        if let (Some(instance), Some(ctx)) = (&instance, &self.ctx) {
+            instance.attach(ctx);
+        }
+        self.instance = instance;
+        self
+    }
+
+    #[cfg(windows)]
+    fn poll_launches(&mut self, ctx: &Context) {
+        while let Some(args) = self
+            .instance
+            .as_ref()
+            .and_then(|instance| instance.try_recv())
+        {
+            // Resolve defaults in the receiving window and preserve the runtime
+            // JumpServer flag (Session serialization deliberately omits it).
+            self.startup(&args.into_startup(&self.store.config));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn startup(&mut self, startup: &Startup) {
+        if let Some(session) = &startup.connection {
+            self.launch(session.clone());
+            return;
+        }
+        if let Some(name) = &startup.session {
+            if let Some(index) = self.store.sessions.iter().position(|s| &s.name == name) {
+                let session = self.store.sessions[index].clone();
+                self.launch(session);
+                return;
+            }
+            log::warn!("no saved session called {name}");
+        }
+        if let Some(destination) = &startup.host {
+            let mut session = self.store.config.new_session(Protocol::Ssh);
+            if let Some((user, host)) = destination.split_once('@') {
+                session.username = user.to_string();
+                session.host = host.to_string();
+            } else {
+                session.host = destination.clone();
+            }
+            session.name = session.target();
+            self.launch(session);
+            return;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tabs
+    // -----------------------------------------------------------------------
+
+    fn new_tab(&mut self, session: Session) -> usize {
+        let scrollback = self.store.config.scrollback;
+        let show_sidebar_default = self.store.config.show_sidebar;
+        let uid = self.next_uid();
+        let pane = Pane::new(uid, &session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest);
+        let tab = Tab {
+            kind: match session.protocol {
+                Protocol::Sftp => TabKind::Sftp,
+                Protocol::Scp => TabKind::Scp,
+                _ => TabKind::Terminal,
+            },
+            panes: vec![pane],
+            splits: Vec::new(),
+            root: Node::Pane(0),
+            focused: 0,
+            title_override: None,
+            conn: Arc::new(Mutex::new(None)),
+            connect_error: Arc::new(Mutex::new(None)),
+            monitor: Monitor::new(),
+            browser: match session.protocol {
+                Protocol::Sftp | Protocol::Scp => {
+                    let mut browser = Browser::new();
+                    if session.remote_path.starts_with('/') {
+                        browser.path = session.remote_path.clone();
+                    }
+                    browser.follow_cwd = self.store.config.sftp_follow_cwd;
+                    Some(browser)
+                }
+                _ => None,
+            },
+            // The panel is a preference for when there is something to show.
+            // Opening it on a tab that has not connected yet spends a third of
+            // the window on an empty pane, so it is deferred until the tab is
+            // live; `poll_connections` opens it then.
+            show_browser: false,
+            // Remember the preference separately: `show_browser` is the state
+            // on screen, this is what the session asked for.
+            wants_browser: session.sftp_panel && session.protocol.is_remote(),
+            broadcast: false,
+            find: None,
+            // The stored preference is what a new tab starts with; from then on
+            // the tab keeps its own, so hiding the list for one session does
+            // not hide it for the next.
+            show_sidebar: show_sidebar_default,
+            session,
+        };
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.active
+    }
+
+    /// Add a view beside the focused one and connect it.
+    ///
+    /// Remote sessions reuse the tab's existing SSH connection, so a split
+    /// opens a second shell over the same transport rather than another
+    /// handshake. A tab whose connection is not up yet starts one for the new
+    /// view as well, the same way the first view does.
+    fn split_tab(&mut self, index: usize, stacked: bool) {
+        let scrollback = self.store.config.scrollback;
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if !matches!(tab.kind, TabKind::Terminal) {
+            return;
+        }
+        // Each view is a shell and an emulator, and each split halves the room
+        // the others have. Past a handful there is nothing left to read, and a
+        // held shortcut would otherwise keep adding shells with no way to see
+        // them. The number matches the cap the restore path enforces.
+        if tab.panes.len() >= MOST_VIEWS {
+            log::warn!("not splitting: this tab already has {MOST_VIEWS} views");
+            return;
+        }
+        // Only once the split is going to happen: a uid burned on a refused
+        // split is harmless, but taking them here keeps the counter meaningful.
+        //
+        // The counter is bumped directly rather than through `next_uid`,
+        // because `tab` above already borrows `self.tabs` mutably and calling a
+        // `&mut self` method now would not compile.
+        self.uid += 1;
+        let split_uid = self.uid;
+        self.uid += 1;
+        let uid = self.uid;
+        tab.panes
+            .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
+        let at = tab.focused.min(tab.panes.len().saturating_sub(2));
+        let created = tab.panes.len() - 1;
+        tab.insert_split(at, created, stacked, split_uid);
+        tab.focused = created;
+        // With a transport up the new view opens its shell now; while the tab
+        // is still handshaking, `pump_panes` starts it the moment the
+        // connection is published.
+        self.start_pane(index, created);
+    }
+
+    /// Start the shell for one view of a tab, when the tab has a connection
+    /// for it to ride on.
+    ///
+    /// A view made while the tab is still handshaking keeps `wants_shell` set;
+    /// `pump_panes` tries again on a later frame, so a split never strands a
+    /// view that arrived before the transport did.
+    fn start_pane(&mut self, index: usize, pane: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(view) = tab.panes.get_mut(pane) else {
+            return;
+        };
+        if !view.wants_shell {
+            return;
+        }
+        let session = tab.session.clone();
+        let conn = tab.conn.lock().unwrap().clone();
+        let connect_error = tab.connect_error.lock().unwrap().clone();
+        let handles = PaneHandles {
+            emu: view.emu.clone(),
+            backend: view.backend.clone(),
+            status: view.status.clone(),
+        };
+        let Some(ctx) = self.ctx.clone() else { return };
+
+        match conn {
+            Some(conn) => {
+                view.wants_shell = false;
+                *handles.status.lock().unwrap() = Status::Running;
+                let runtime = self.runtime.clone();
+                let sink = Self::sink_for_handles(&handles, ctx.clone());
+                runtime.spawn(async move {
+                    let command = non_empty(&session.startup_command);
+                    match conn
+                        .shell(session.cols, session.rows, &session.term, command, sink)
+                        .await
+                    {
+                        Ok(handle) => {
+                            if let Some(script) = non_empty(&session.startup_script) {
+                                let _ = handle.send(format!("{script}\r").into_bytes());
+                            }
+                            *handles.backend.lock().unwrap() = Some(Backend::Ssh(handle));
+                        }
+                        Err(err) => {
+                            *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            // Nothing to ride on yet: a tab that failed says why, and one that
+            // is still connecting gets another try on a later frame.
+            None => {
+                if let Some(err) = connect_error {
+                    view.wants_shell = false;
+                    *handles.status.lock().unwrap() = Status::Failed(err);
+                } else {
+                    *handles.status.lock().unwrap() = Status::Connecting;
+                }
+            }
+        }
+    }
+
+    /// Start every view that is still waiting for its shell and whose tab now
+    /// has a connection: a split made mid-handshake joins the session as soon
+    /// as the transport is up.
+    /// Upload files dropped on the window when the browser was not there to
+    /// take them.
+    ///
+    /// The SFTP panel handles drops itself while it is open. With the panel
+    /// closed there is nothing behind the grid to catch them, so a drag onto
+    /// the terminal would do nothing at all - the one case where dropping a
+    /// file is most likely to be attempted, since that is where the user is
+    /// looking. It opens the panel and copies into the directory it shows.
+    fn take_dropped_files(&mut self, ctx: &Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        // A tab with no browser open has no remote directory to copy into;
+        // opening it here gives the upload a destination.
+        let conn = tab.conn.lock().unwrap().clone();
+        let Some(conn) = conn else {
+            return;
+        };
+        if tab.browser.is_none() {
+            tab.browser = Some(Browser::new());
+        }
+        if tab.show_browser {
+            // The panel is on screen and its own handler has the drop.
+            return;
+        }
+        let count = dropped.len();
+        for path in dropped {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.upload_dropped(&conn, &self.queue, path);
+            }
+        }
+        tab.show_browser = true;
+        tab.wants_browser = true;
+        let remote = tab
+            .browser
+            .as_ref()
+            .map(|browser| browser.path.clone())
+            .unwrap_or_default();
+        self.notice = Some((
+            t!("Uploading {0} file(s) to {1}", count, remote).to_string(),
+            std::time::Instant::now(),
+        ));
+    }
+
+    fn pump_panes(&mut self) {
+        let mut pending = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.conn.lock().unwrap().is_some() {
+                for (pane, view) in tab.panes.iter().enumerate() {
+                    if view.wants_shell {
+                        pending.push((index, pane));
+                    }
+                }
+            }
+        }
+        for (index, pane) in pending {
+            self.start_pane(index, pane);
+        }
+    }
+
+    /// Start a session exactly like a double-click in the sidebar.
+    fn launch(&mut self, session: Session) {
+        let index = self.new_tab(session.clone());
+        match session.protocol {
+            Protocol::Scp => self.start_scp(index),
+            _ => self.start_ssh(index),
+        }
+    }
+
+    /// What is on screen right now, in the shape [`session_state`] keeps.
+    fn window_state(&self) -> crate::session_state::WindowState {
+        let tabs = self
+            .tabs
+            .iter()
+            // A JumpServer tab carries a gateway token in `password`, and the
+            // sessions file deliberately never saves those; the layout file
+            // must not become the way around that.
+            .filter(|tab| !tab.session.jumpserver)
+            .map(|tab| {
+                let mut session = tab.session.clone();
+                // The layout is a convenience, not a credential store. The
+                // password belongs in sessions.toml, which can be encrypted;
+                // this file is plain text on disk, and a saved tab comes back
+                // asking for the password like any other reconnect would.
+                session.password.clear();
+                let panes = (0..tab.panes.len())
+                    .map(|_| crate::session_state::PaneState::default())
+                    .collect();
+                crate::session_state::TabState {
+                    session,
+                    panes,
+                    focused: tab.focused,
+                    title: tab.title_override.clone(),
+                    // The preference, not the frame's state: an idle tab has
+                    // the panel closed by design, and saving that would forget
+                    // the layout the user actually set up.
+                    show_browser: tab.wants_browser,
+                }
+            })
+            .collect();
+        crate::session_state::WindowState {
+            tabs,
+            active: self.active,
+        }
+    }
+
+    /// Put back the tabs that were open when the program last closed.
+    ///
+    /// The tabs come back idle: nothing is dialled until the user asks. A
+    /// window restored with eight tabs would otherwise open eight connections
+    /// behind a blank window, and a machine that has been off for a week
+    /// should not try to reach hosts that may have moved.
+    fn restore(&mut self, state: crate::session_state::WindowState) {
+        for tab_state in state.tabs {
+            // The layout never carried a password - it is plain text - so a
+            // restored tab would otherwise ask for one it already has. The
+            // saved session with the same host, port and user supplies it, and
+            // clicking Connect then just connects.
+            let mut session = tab_state.session;
+            if session.password.is_empty() {
+                if let Some(password) = self.store.saved_password(&session) {
+                    session.password = password;
+                }
+            }
+            let index = self.new_tab(session);
+            let Some(tab) = self.tabs.get_mut(index) else {
+                continue;
+            };
+            tab.title_override = tab_state.title;
+            // A restored tab is idle, so the panel it had open waits for a
+            // connection like the prompt does; the preference is kept so that
+            // connecting brings back the layout the user left.
+            tab.show_browser = false;
+            tab.wants_browser = tab_state.show_browser;
+            // One view on the way in, matching `panes`; a tab that had been
+            // split gets its extra views back without any of their screens.
+            //
+            // The tree is rebuilt with `insert_split`, the same helper a live
+            // split uses: it wraps the leaf it is given, so three views nest as
+            // (0, (1, 2)) and every leaf stays reachable. Building the splits by
+            // hand put every one of them at `first = Pane(0)`, which left all
+            // the middle views orphaned and undrawn.
+            //
+            // The count is capped: this file is on disk and plain text, so a
+            // truncated or hand-edited one could otherwise ask for thousands of
+            // emulators before a single frame is drawn. The cap is the same one
+            // a live split obeys.
+            for pane in 1..tab_state.panes.len().min(MOST_VIEWS) {
+                let scrollback = self.store.config.scrollback;
+                let uid = self.uid + 1;
+                self.uid = uid;
+                tab.panes
+                    .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
+                tab.insert_split(pane - 1, pane, false, uid);
+            }
+            // After the views exist: clamping to the old count would pin the
+            // focus at 0 and lose which view the user was actually in.
+            tab.focused = tab_state.focused.min(tab.panes.len() - 1);
+            if tab.panes.len() > 1 {
+                tab.panes[tab.focused].view.want_focus = true;
+            }
+            // Every view waits for the user: nothing is dialled until the
+            // notice's button says so. An SCP tab has no shell to put in that
+            // state, so it stays as it was.
+            if matches!(tab.kind, TabKind::Terminal) {
+                for pane in &mut tab.panes {
+                    *pane.status.lock().unwrap() = Status::Idle;
+                    pane.wants_shell = false;
+                }
+            } else {
+                *tab.pane().status.lock().unwrap() = Status::Idle;
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.active = state.active.min(self.tabs.len() - 1);
+            self.tabs[self.active].pane_mut().view.want_focus = true;
+        }
+    }
+
+    fn sink_for_handles(handles: &PaneHandles, ctx: Context) -> TermSink {
+        let emu = handles.emu.clone();
+        let backend = handles.backend.clone();
+        let status = handles.status.clone();
+        TermSink::new(move |event| {
+            match event {
+                TermEvent::Data(bytes) => {
+                    let responses = emu.lock().unwrap().feed(&bytes);
+                    if !responses.is_empty() {
+                        if let Some(backend) = backend.lock().unwrap().as_ref() {
+                            backend.send(responses);
+                        }
+                    }
+                }
+                TermEvent::Closed { exit } => {
+                    *status.lock().unwrap() = Status::Closed(exit);
+                }
+            }
+            ctx.request_repaint();
+        })
+    }
+
+    /// Connect the tab's transport.
+    ///
+    /// The first shell rides on the connection from here; any other views the
+    /// user split off meanwhile are started by `pump_panes` once the
+    /// connection is published.
+    fn start_ssh(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let session = tab.session.clone();
+        let monitor = tab.monitor.clone();
+        let conn_slot = tab.conn.clone();
+        let error_slot = tab.connect_error.clone();
+        let want_shell = matches!(session.protocol, Protocol::Ssh);
+        // The first view starts as soon as the transport is up.
+        let first = tab.panes.first_mut().map(|pane| {
+            pane.wants_shell = false;
+            PaneHandles {
+                emu: pane.emu.clone(),
+                backend: pane.backend.clone(),
+                status: pane.status.clone(),
+            }
+        });
+        let runtime = self.runtime.clone();
+        let prompter = self.prompter.clone();
+        let Some(ctx) = self.ctx.clone() else { return };
+        runtime.spawn(async move {
+            let opts = ConnectOptions::from_session(&session, prompter);
+            let conn = match Connection::connect(opts).await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    if let Some(pane) = &first {
+                        *pane.status.lock().unwrap() = Status::Failed(message.clone());
+                    }
+                    *error_slot.lock().unwrap() = Some(message);
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            // Publish the authenticated SSH connection before setting up the
+            // optional workspace. Workspace forwarding may be unavailable or
+            // slow, but must never make the SSH session look disconnected.
+            if session.auto_tunnels {
+                for tunnel in session.tunnels.clone() {
+                    if let Err(err) = conn.start_tunnel(&tunnel).await {
+                        log::warn!("tunnel {}: {err}", tunnel.describe());
+                    }
+                }
+            }
+            *conn_slot.lock().unwrap() = Some(conn.clone());
+            let repaint = ctx.clone();
+            if !session.jumpserver {
+                monitor.attach(conn.clone(), DEFAULT_INTERVAL, move || {
+                    repaint.request_repaint();
+                });
+            }
+            ctx.request_repaint();
+
+            if session.workspace.enabled {
+                let workspace_conn = conn.clone();
+                let workspace_config = session.workspace.clone();
+                let workspace_ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = workspace_conn.start_workspace(&workspace_config).await {
+                        log::warn!("workspace setup failed; keeping SSH connected: {err:#}");
+                    }
+                    workspace_ctx.request_repaint();
+                });
+            }
+
+            if !want_shell {
+                return;
+            }
+            let Some(pane) = first else { return };
+            *pane.status.lock().unwrap() = Status::Running;
+            let sink = Self::sink_for_handles(&pane, ctx.clone());
+            let command = non_empty(&session.startup_command);
+            match conn
+                .shell(session.cols, session.rows, &session.term, command, sink)
+                .await
+            {
+                Ok(handle) => {
+                    if let Some(script) = non_empty(&session.startup_script) {
+                        let _ = handle.send(format!("{script}\r").into_bytes());
+                    }
+                    *pane.backend.lock().unwrap() = Some(Backend::Ssh(handle));
+                }
+                Err(err) => {
+                    *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Connect and queue the configured SCP transfer.
+    fn start_scp(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let session = tab.session.clone();
+        let monitor = tab.monitor.clone();
+        let conn_slot = tab.conn.clone();
+        let error_slot = tab.connect_error.clone();
+        let status = tab.pane().status.clone();
+        let runtime = self.runtime.clone();
+        let prompter = self.prompter.clone();
+        let queue = self.queue.clone();
+        let Some(ctx) = self.ctx.clone() else { return };
+
+        runtime.spawn(async move {
+            let opts = ConnectOptions::from_session(&session, prompter);
+            let conn = match Connection::connect(opts).await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    *status.lock().unwrap() = Status::Failed(message.clone());
+                    *error_slot.lock().unwrap() = Some(message);
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            *conn_slot.lock().unwrap() = Some(conn.clone());
+            *status.lock().unwrap() = Status::Running;
+            let repaint = ctx.clone();
+            monitor.attach(conn.clone(), DEFAULT_INTERVAL, move || {
+                repaint.request_repaint();
+            });
+            ctx.request_repaint();
+            if session.workspace.enabled {
+                let workspace_conn = conn.clone();
+                let workspace_config = session.workspace.clone();
+                let workspace_ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = workspace_conn.start_workspace(&workspace_config).await {
+                        log::warn!("workspace setup failed; keeping SSH connected: {err:#}");
+                    }
+                    workspace_ctx.request_repaint();
+                });
+            }
+            let remote = session.remote_path.clone();
+            let local = PathBuf::from(&session.local_path);
+            if local.as_os_str().is_empty() || remote.is_empty() {
+                ctx.request_repaint();
+                return;
+            }
+            match session.scp_direction {
+                crate::config::ScpDirection::Download => {
+                    let dir = if local.is_dir() {
+                        local.clone()
+                    } else {
+                        local
+                            .parent()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    };
+                    queue.download(conn.clone(), remote, dir, true);
+                }
+                crate::config::ScpDirection::Upload => {
+                    queue.upload(conn.clone(), local, remote, true);
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.monitor.stop();
+            for pane in &tab.panes {
+                if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
+                    backend.close();
+                }
+            }
+            if let Some(conn) = tab.conn.lock().unwrap().as_ref() {
+                let conn = conn.clone();
+                self.runtime.spawn(async move { conn.close().await });
+            }
+        }
+        self.tabs.remove(index);
+        // The confirmation holds an index into `tabs`, and every tab after the
+        // one just closed has shifted down. Keeping the old index would close
+        // whichever tab is in that slot now, so it is dropped with the tab it
+        // was asked about.
+        self.confirm_close = None;
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.view.want_focus = true;
+        }
+    }
+
+    /// The next stable id for a view, split or tab.
+    fn next_uid(&mut self) -> u64 {
+        self.uid += 1;
+        self.uid
+    }
+
+    /// Close one view of a tab; the tab itself goes when its last view does.
+    fn close_view(&mut self, index: usize, pane: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(view) = tab.panes.get(pane) else {
+            return;
+        };
+        let live = view.status.lock().unwrap().is_live();
+        let last = tab.panes.len() == 1;
+        if live && last && self.store.config.confirm_close {
+            self.confirm_close = Some(index);
+            return;
+        }
+        // `close_pane` refuses when the view is the only one *or* when the
+        // split tree cannot be repaired. Only the first case means the tab
+        // should go: treating a refused removal as "last view" would hang up
+        // every shell in a tab that still has several.
+        if !tab.close_pane(pane) {
+            if last {
+                self.close_tab(index);
+            } else {
+                log::warn!("cannot remove view {pane} of tab {index}: split tree is inconsistent");
+            }
+            return;
+        }
+        let focused = tab.focused.min(tab.panes.len().saturating_sub(1));
+        tab.panes[focused].view.want_focus = true;
+        if let Some(ctx) = self.ctx.clone() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Close every view of a tab except `keep`.
+    ///
+    /// The survivor is lifted out first and the rest are hung up behind it: a
+    /// loop that closed by index while the vector shrank underneath would
+    /// close the wrong view whenever the survivor was not the last one.
+    fn close_other_views(&mut self, index: usize, keep: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if keep >= tab.panes.len() {
+            return;
+        }
+        let survivor = tab.panes.swap_remove(keep);
+        for pane in tab.panes.drain(..) {
+            if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
+                backend.close();
+            }
+        }
+        tab.panes.push(survivor);
+        // One view means no splits at all - and nothing to broadcast to, so the
+        // toggle would be stuck on with no control able to turn it off.
+        tab.splits.clear();
+        tab.root = Node::Pane(0);
+        tab.broadcast = false;
+        tab.focused = 0;
+        tab.panes[0].view.want_focus = true;
+    }
+
+    /// Close every view that sits after `from` in the tab.
+    ///
+    /// Views are created left to right, so the ones with a higher index are
+    /// the part of the layout the user sees to the right of - or below - the
+    /// view clicked. The clicked view survives and keeps the keyboard.
+    /// Closing from the end backwards is what keeps the indices still to be
+    /// closed from moving underneath the loop.
+    fn close_views_after(&mut self, index: usize, from: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if from + 1 >= tab.panes.len() {
+            return;
+        }
+        for pane in (from + 1..tab.panes.len()).rev() {
+            // `close_pane` refuses a tree it cannot repair; stopping there
+            // keeps the loop from hanging up more shells than it removes.
+            if !tab.close_pane(pane) {
+                break;
+            }
+        }
+        if tab.panes.is_empty() {
+            return;
+        }
+        tab.focused = from.min(tab.panes.len() - 1);
+        tab.panes[tab.focused].view.want_focus = true;
+    }
+}
+
+/// What a right click on a tab strip entry offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    Reconnect,
+    Duplicate,
+    Edit,
+    Rename,
+    ToggleBrowser,
+    SplitRight,
+    SplitDown,
+    CloseTab,
+    CloseOtherTabs,
+    CloseTabsRight,
+}
+
+/// The menu behind a right click on a tab.
+///
+/// It carries what a user reaches for while looking at a tab: reopening the
+/// connection, a second session on the same host, the session's own settings,
+/// splitting the tab into more views, and closing this tab or the ones beside
+/// it.
+///
+/// "Copy SSH connection" is deliberately not here. It writes a command line to
+/// the clipboard, which is not what any other entry does, and next to
+/// "Duplicate tab" it reads like the same thing twice. The Session menu keeps
+/// it for the rare case where the line is wanted in a terminal.
+fn tab_menu(ui: &mut Ui, index: usize, action: &mut Option<(usize, TabMenuAction)>) {
+    let item = |ui: &mut Ui,
+                    label: &str,
+                    action_id: TabMenuAction,
+                    click: &mut Option<(usize, TabMenuAction)>| {
+        if ui.button(label).clicked() {
+            *click = Some((index, action_id));
+            ui.close();
+        }
+    };
+    item(
+        ui,
+        t!("Reconnect\tCtrl+Shift+R"),
+        TabMenuAction::Reconnect,
+        action,
+    );
+    ui.separator();
+    item(
+        ui,
+        t!("Duplicate tab"),
+        TabMenuAction::Duplicate,
+        action,
+    );
+    item(ui, t!("Edit session"), TabMenuAction::Edit, action);
+    item(ui, t!("Rename tab"), TabMenuAction::Rename, action);
+    ui.separator();
+    item(
+        ui,
+        t!("Split right\tCtrl+Shift+D"),
+        TabMenuAction::SplitRight,
+        action,
+    );
+    item(
+        ui,
+        t!("Split down\tCtrl+Shift+E"),
+        TabMenuAction::SplitDown,
+        action,
+    );
+    item(
+        ui,
+        t!("Toggle SFTP browser\tCtrl+Shift+B"),
+        TabMenuAction::ToggleBrowser,
+        action,
+    );
+    ui.separator();
+    item(
+        ui,
+        t!("Close tab\tCtrl+Shift+W"),
+        TabMenuAction::CloseTab,
+        action,
+    );
+    item(
+        ui,
+        t!("Close other tabs"),
+        TabMenuAction::CloseOtherTabs,
+        action,
+    );
+    item(
+        ui,
+        t!("Close tabs to the right"),
+        TabMenuAction::CloseTabsRight,
+        action,
+    );
+}
+
+/// What a terminal says about a session that is no longer running.
+///
+/// The status bar goes grey and the grid stops moving, which looks a great deal
+/// like a session that is still thinking. One that has ended says so where the
+/// user is looking instead, and hands over the way back.
+fn closed_notice(ui: &Ui, status: &Status, local: bool) -> Option<term_widget::Notice> {
+    let (_, warn, bad, idle) = theme::tones(ui);
+    let (text, tone) = match status {
+        Status::Connecting | Status::Running => return None,
+        // A tab brought back from the last run has not dialled anything yet, so
+        // it says so where the prompt will appear rather than looking like a
+        // session that died.
+        Status::Idle => (t!("Restored from the previous session").to_string(), idle),
+        // A shell that exits is a courtesy; a peer that hangs up is not.
+        Status::Closed(None) if local => (t!("The shell has exited").to_string(), idle),
+        Status::Closed(None) => (t!("The connection was closed").to_string(), warn),
+        Status::Closed(Some(code)) => (
+            t!("The session ended - exit code {0}", code).to_string(),
+            if *code == 0 { idle } else { warn },
+        ),
+        Status::Failed(err) => (err.clone(), bad),
+    };
+    let again = if local {
+        t!("Reopen")
+    } else if matches!(status, Status::Idle) {
+        t!("Connect")
+    } else {
+        t!("Reconnect")
+    };
+    Some(term_widget::Notice {
+        text,
+        action: Some(again.to_string()),
+        tone,
+    })
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// A cheap fingerprint of the layout, for deciding whether it is worth saving.
+///
+/// Only what a save would actually change goes in: the tab count, each tab's
+/// session name, view count, focused view, title, browser flag and active tab.
+/// The signature has to be stable across frames for an unchanged window, so it
+/// mixes sources rather than hashing the serialised file, which would allocate
+/// a string every five seconds for a window nobody touched.
+fn layout_signature(state: &crate::session_state::WindowState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.active.hash(&mut hasher);
+    state.tabs.len().hash(&mut hasher);
+    for tab in &state.tabs {
+        tab.session.name.hash(&mut hasher);
+        tab.session.host.hash(&mut hasher);
+        tab.session.username.hash(&mut hasher);
+        tab.panes.len().hash(&mut hasher);
+        tab.focused.hash(&mut hasher);
+        tab.title.hash(&mut hasher);
+        tab.show_browser.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The colour a status dot takes in the theme.
+fn status_tone(ui: &Ui, status: &Status) -> Color32 {
+    let (good, warn, bad, idle) = theme::tones(ui);
+    match status {
+        Status::Running => good,
+        Status::Connecting => warn,
+        Status::Idle => idle,
+        Status::Failed(_) => bad,
+        Status::Closed(_) => idle,
+    }
+}
+
+/// One view of a split tab: a focus outline around the well, and a small chip
+/// in its corner that names the view and closes it.
+///
+/// The chip is painted over the well rather than stacked above it: in a split
+/// every row is scarce, and a header strip per view would cost four of them.
+/// A tab with a single view gets neither - the chrome would only steal pixels
+/// from the grid - so this only runs when there is something to tell one view
+/// from another.
+fn pane_overlay(
+    ui: &Ui,
+    rect: Rect,
+    outline: Color32,
+    focused: bool,
+    label: &str,
+    tone: Color32,
+    close_response: &Response,
+) {
+    let painter = ui.painter();
+    if focused {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(11),
+            egui::Stroke::new(1.0, outline),
+            StrokeKind::Inside,
+        );
+    }
+    // The chip: a rounded plate with the view's number, its status dot, and the
+    // box that closes it. Laid out from the top-right corner inwards.
+    let chip = Rect::from_min_size(
+        Pos2::new(rect.right() - 62.0, rect.top() + 5.0),
+        Vec2::new(56.0, 18.0),
+    );
+    let (muted, text) = (theme::muted(ui), ui.visuals().text_color());
+    painter.rect_filled(chip, CornerRadius::same(9), ui.visuals().window_fill);
+    painter.circle_filled(Pos2::new(chip.left() + 9.0, chip.center().y), 3.0, tone);
+    painter.text(
+        Pos2::new(chip.left() + 16.0, chip.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.5),
+        if focused { text } else { muted },
+    );
+    let hovered = close_response.hovered();
+    if hovered {
+        painter.circle_filled(close_response.rect.center(), 8.0, theme::accent_dim(ui));
+    }
+    painter.text(
+        close_response.rect.center(),
+        Align2::CENTER_CENTER,
+        "\u{2715}",
+        FontId::proportional(9.5),
+        if hovered { text } else { muted },
+    );
+}
+
+/// The hit target of the close box on a view's chip.
+fn pane_close_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(rect.right() - 16.0, rect.top() + 14.0),
+        Vec2::splat(16.0),
+    )
+}
+// ---------------------------------------------------------------------------
+// Fonts, metrics and theme
+// ---------------------------------------------------------------------------
+
+/// The ranges a terminal grid is painted from.
+///
+/// A face that lacks one of them hands that cell to a fallback whose advance
+/// matches the terminal's only by luck, and everything right of it slides along
+/// the row. The Consolas that ships with Windows has no eighth blocks and no
+/// braille at all, which is enough to tear apart the boxes and bars a
+/// monitoring program paints.
+const GRID_RANGES: [(u32, u32); 5] = [
+    (0x2500, 0x257F), // box drawing: the panels every dashboard is built from
+    (0x2580, 0x259F), // blocks, eighths and shades: bars and sparklines
+    (0x25A0, 0x25DF), // geometric shapes: bullets, triangles, quadrants
+    (0x2190, 0x2193), // the arrows a status line points with
+    (0x2800, 0x28FF), // braille: what btop and friends chart with
+];
+
+/// The grid characters outside those ranges: the middle dot, degree sign and
+/// plus-minus sign that the DEC special graphics set stands in for.
+const GRID_STRAYS: [char; 3] = ['\u{00b7}', '\u{00b0}', '\u{00b1}'];
+
+/// Terminal fonts to try, the most complete first.
+///
+/// Cascadia Mono ships with Windows Terminal and covers the grid on its own, as
+/// do Menlo on macOS and the DejaVu family on Linux. Consolas comes last: it is
+/// on every Windows, but it is not a complete terminal face.
+const TERMINAL_FONTS: [(&str, &str); 9] = [
+    ("Cascadia Mono", r"C:\Windows\Fonts\CascadiaMono.ttf"),
+    ("Cascadia Code", r"C:\Windows\Fonts\CascadiaCode.ttf"),
+    ("Menlo", "/System/Library/Fonts/Menlo.ttc"),
+    ("SF Mono", "/System/Library/Fonts/SFMono-Regular.otf"),
+    (
+        "DejaVu Sans Mono",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ),
+    (
+        "Liberation Mono",
+        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+    ),
+    (
+        "Noto Sans Mono",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    ),
+    (
+        "Ubuntu Mono",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+    ),
+    ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
+];
+
+/// Build the font table: one monospace face that owns the whole grid, then the
+/// symbol and East Asian fallbacks, then hand the lot to egui.
+fn setup_fonts(cc: &eframe::CreationContext<'_>, family: &str, size: f32) {
+    let mut fonts = FontDefinitions::default();
+    install_terminal_font(&mut fonts, family, size);
+    add_symbol_fallback(&mut fonts);
+    if let Some(cjk) = add_cjk_fallback(&mut fonts) {
+        tune_cjk_scale(&mut fonts, cjk, size);
+    }
+    cc.egui_ctx.set_fonts(fonts);
+}
+
+/// Put the chosen monospace face at the head of the terminal family.
+///
+/// The family named in `config.toml` is tried first, then the candidates in
+/// coverage order. A face that owns the whole grid needs nothing else; one that
+/// only lacks the glyphs which never meet a neighbour - the eighth blocks, the
+/// shades and the braille patterns a chart is drawn from - keeps the row when it
+/// is the face that was asked for, and borrows those few from a complete partner
+/// scaled onto its column (see `install_grid_partner`). A face that has to borrow
+/// box drawing gives way to the next candidate: those meet their neighbours, so
+/// a borrowed dash puts a seam through every panel. When nothing installed
+/// covers the grid, egui's own embedded Hack heads the family: it needs no file,
+/// and its metrics are the same on every machine, which is what a grid wants.
+fn install_terminal_font(fonts: &mut FontDefinitions, family: &str, size: f32) {
+    let wanted = family.trim().to_lowercase();
+    let preferred = TERMINAL_FONTS
+        .iter()
+        .find(|(name, _)| name.to_lowercase() == wanted);
+    if !wanted.is_empty() && preferred.is_none() {
+        log::info!("no font file for {wanted} among the terminal candidates");
+    }
+    let ordered = preferred.into_iter().chain(
+        TERMINAL_FONTS
+            .iter()
+            .filter(move |face| Some(*face) != preferred),
+    );
+    let grid = grid_glyphs();
+    let joined = joined_glyphs();
+    let needed = grid.len();
+    for face in ordered {
+        let (name, path) = *face;
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = FontData::from_owned(bytes);
+        let covered = face_coverage(name, &data, &grid);
+        if covered == needed {
+            install_head(fonts, name, data);
+            log::info!("terminal font: {name}");
+            return;
+        }
+        let borrowed = needed - covered;
+        // The family named in `config.toml` is the one that was asked for, so it
+        // keeps the row as long as it can paint every glyph that touches its
+        // neighbours; say out loud which few are borrowed rather than leaving it
+        // to a debug line nobody enables.
+        if Some(*face) == preferred.copied() && face_coverage(name, &data, &joined) == joined.len()
+        {
+            install_head(fonts, name, data);
+            match install_grid_partner(fonts, name, size) {
+                Some(partner) => {
+                    log::info!("terminal font: {name}, {borrowed} grid glyphs from {partner}")
+                }
+                None => {
+                    log::info!(
+                        "terminal font: {name}, {borrowed} grid glyphs left to egui's fallbacks"
+                    )
+                }
+            }
+            return;
+        }
+        let level = if Some(face) == preferred {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
+            "{name} is missing {borrowed} of the {needed} grid glyphs"
+        );
+    }
+    log::info!("terminal font: Hack (embedded)");
+}
+
+/// Every character a terminal grid is painted from.
+fn grid_glyphs() -> Vec<char> {
+    GRID_RANGES
+        .iter()
+        .flat_map(|(first, last)| *first..=*last)
+        .filter_map(char::from_u32)
+        .chain(GRID_STRAYS)
+        .collect()
+}
+
+/// The grid characters a face has to own outright: the box drawing that meets a
+/// neighbour across a cell boundary, and the DEC stand-ins, which are painted a
+/// cell at a time in the same run as the letters beside them. The rest of the
+/// grid - blocks, shades, braille, the odd triangle - sits alone in its cell, so
+/// a face may borrow those as long as the borrow costs exactly one column.
+fn joined_glyphs() -> Vec<char> {
+    (GRID_RANGES[0].0..=GRID_RANGES[0].1)
+        .filter_map(char::from_u32)
+        .chain(GRID_STRAYS)
+        .collect()
+}
+
+/// Register `name` as the face the terminal grid is painted from.
+fn install_head(fonts: &mut FontDefinitions, name: &str, data: FontData) {
+    fonts.font_data.insert(name.to_string(), Arc::new(data));
+    let list = fonts.families.entry(FontFamily::Monospace).or_default();
+    if !list.iter().any(|face| face.as_str() == name) {
+        list.insert(0, name.to_string());
+    }
+}
+
+/// The size the coverage probe measures a glyph at, in points.
+const PROBE_SIZE: f32 = 16.0;
+
+/// How many of `glyphs` `data` paints on its own, with no fallback to lean on.
+/// A face that has to borrow a glyph charges nothing for it, so a nonzero
+/// advance is what "this face owns this cell" means.
+///
+/// `FontsView::has_glyph` cannot say. It answers by comparing the face holding
+/// the glyph against the face holding the replacement glyph, and a family built
+/// from a single face only ever has the second: every glyph the face can paint
+/// comes back reported as missing, which once left the terminal on its embedded
+/// fallback no matter what was installed.
+///
+/// A private atlas stands in for the one egui builds, because
+/// `Context::set_fonts` only takes effect at the start of the next pass and
+/// this has to be settled before the first frame is laid out.
+fn face_coverage(name: &str, data: &FontData, glyphs: &[char]) -> usize {
+    let font = FontId::monospace(PROBE_SIZE);
+    measure(&lone_face(name, data), |fonts| {
+        glyphs
+            .iter()
+            .filter(|ch| fonts.glyph_width(&font, **ch) > 0.0)
+            .count()
+    })
+}
+
+/// A font table holding nothing but `data`, so a probe has no fallback to lean
+/// on. See [`face_coverage`] for why the probe has to be a table of one.
+fn lone_face(name: &str, data: &FontData) -> FontDefinitions {
+    let mut definitions = FontDefinitions::default();
+    definitions.font_data.clear();
+    definitions.families.clear();
+    definitions
+        .font_data
+        .insert(name.to_string(), Arc::new(data.clone()));
+    definitions
+        .families
+        .insert(FontFamily::Monospace, vec![name.to_string()]);
+    definitions
+}
+
+/// Queue a complete face behind `head` to paint the grid glyphs it cannot.
+///
+/// A borrowed glyph is laid out at the fallback's own advance, while one column
+/// is worth exactly the advance of the face that owns the row: Consolas charges
+/// 0.55 em for a glyph where Cascadia charges 0.59 em, so every borrow lands a
+/// twentieth of a column off the grid, and a bar built of eighth blocks turns
+/// into a staircase. `FontTweak::scale` moves the whole partner face onto the
+/// head's column, which is the only way a borrowed cell sits where the grid put
+/// it; the vertical cost of the same scale is a few pixels on a glyph that has
+/// no neighbour to line up with.
+///
+/// Returns the partner's name, or `None` when nothing complete is to be had -
+/// a machine with a single font installed, say.
+fn install_grid_partner(fonts: &mut FontDefinitions, head: &str, size: f32) -> Option<String> {
+    let (name, data) = grid_partner(fonts, head)?;
+    let column = advance(fonts, 'M', size);
+    let own = advance(&lone_face(&name, &data), 'M', size);
+    if column <= 0.0 || own <= 0.0 {
+        return None;
+    }
+    let mut data = data;
+    data.tweak = FontTweak {
+        scale: (column / own).clamp(0.6, 1.6),
+        ..Default::default()
+    };
+    // Under a name of its own: the same face heads the family outright wherever
+    // it covers the grid, and that copy has to keep its own scale.
+    let registered = format!("{name} grid");
+    fonts.font_data.insert(registered.clone(), Arc::new(data));
+    let list = fonts.families.entry(FontFamily::Monospace).or_default();
+    if !list.iter().any(|face| face == &registered) {
+        let after = list
+            .iter()
+            .position(|face| face == head)
+            .map_or(0, |head| head + 1);
+        list.insert(after, registered);
+    }
+    Some(name)
+}
+
+/// The first face able to paint the whole terminal grid, other than `skip`.
+///
+/// An installed face reads better than a scaled one, so the candidates are
+/// walked in coverage order; egui's embedded Hack answers when a machine has
+/// nothing else, because it needs no file.
+fn grid_partner(fonts: &FontDefinitions, skip: &str) -> Option<(String, FontData)> {
+    let needed = grid_glyphs().len();
+    for (name, path) in TERMINAL_FONTS {
+        if name.eq_ignore_ascii_case(skip) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = FontData::from_owned(bytes);
+        if face_coverage(name, &data, &grid_glyphs()) == needed {
+            return Some((name.to_string(), data));
+        }
+    }
+    let hack = fonts.font_data.get("Hack")?;
+    Some(("Hack".to_string(), hack.as_ref().clone()))
+}
+
+/// Run `probe` against a throwaway font atlas built from `definitions`.
+fn measure<T>(definitions: &FontDefinitions, probe: impl FnOnce(&mut epaint::FontsView) -> T) -> T {
+    let mut atlas = epaint::Fonts::new(epaint::TextOptions::default(), definitions.clone());
+    probe(&mut atlas.with_pixels_per_point(1.0))
+}
+
+/// The width one character has in `definitions`, in points.
+fn advance(definitions: &FontDefinitions, ch: char, size: f32) -> f32 {
+    let font = FontId::monospace(size);
+    measure(definitions, |fonts| fonts.glyph_width(&font, ch))
+}
+
+/// egui's bundled proportional font has no arrows, triangles or dingbats, so
+/// every toolbar button using one rendered as an empty box. Segoe UI Symbol
+/// covers them all in monochrome; DejaVu is the fallback on Linux.
+fn add_symbol_fallback(fonts: &mut FontDefinitions) {
+    let candidates: [(&str, &str); 3] = [
+        ("Segoe UI Symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+        (
+            "DejaVu Sans",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        ("Apple Symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
+    ];
+    install_fallback(fonts, &candidates);
+}
+
+/// Chinese dates, file names and program messages need an East Asian face, and
+/// its metrics have to be known before it can be kept inside the grid.
+fn add_cjk_fallback(fonts: &mut FontDefinitions) -> Option<&'static str> {
+    let candidates: [(&str, &str); 4] = [
+        ("Microsoft YaHei", r"C:\Windows\Fonts\msyh.ttc"),
+        ("SimHei", r"C:\Windows\Fonts\simhei.ttf"),
+        (
+            "Noto Sans CJK SC",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ),
+        (
+            "Hiragino Sans GB",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ),
+    ];
+    install_fallback(fonts, &candidates)
+}
+
+/// Keep the East Asian fallback from overflowing the two cells an ideograph is
+/// charged, shrinking a face whose glyphs are too wide to fit them.
+///
+/// The Latin side comes from the terminal face that now heads the family, so
+/// both are measured on one scale. A face that fits is left exactly as it is:
+/// `FontTweak::scale` is uniform, so scaling an ideograph up to fill its pair
+/// of cells stretches it taller as well as wider, and lines of Chinese end up
+/// crowded both ways - the characters touching their neighbours and pressing on
+/// the rows above and below. Narrower than two cells is not a problem: the pen
+/// is snapped back onto the grid after every glyph anyway (see `append_cells`),
+/// so the leftover space is simply left where it falls.
+fn tune_cjk_scale(fonts: &mut FontDefinitions, name: &str, size: f32) {
+    let latin = advance(fonts, 'M', size);
+
+    let mut probe = fonts.clone();
+    probe
+        .families
+        .insert(FontFamily::Monospace, vec![name.to_string()]);
+    let cjk = advance(&probe, '\u{7528}', size);
+
+    let scale = (2.0 * latin / cjk).min(1.0);
+    if latin <= 0.0 || cjk <= 0.0 || scale >= 1.0 {
+        return;
+    }
+    let Some(current) = fonts.font_data.get(name) else {
+        return;
+    };
+    let mut tweaked = (**current).clone();
+    tweaked.tweak = FontTweak {
+        scale,
+        ..Default::default()
+    };
+    fonts.font_data.insert(name.to_string(), Arc::new(tweaked));
+}
+
+/// Load the first font that exists and queue it behind the UI fonts.
+/// Returns its name so callers can tweak it further.
+fn install_fallback(
+    fonts: &mut FontDefinitions,
+    candidates: &[(&'static str, &'static str)],
+) -> Option<&'static str> {
+    let &(name, path) = candidates
+        .iter()
+        .find(|(_, path)| std::path::Path::new(path).exists())?;
+    if !fonts.font_data.contains_key(name) {
+        let bytes = std::fs::read(path).ok()?;
+        fonts
+            .font_data
+            .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+    }
+    for family in [FontFamily::Monospace, FontFamily::Proportional] {
+        let list = fonts.families.entry(family).or_default();
+        if list.iter().any(|f| f == name) {
+            continue;
+        }
+        // Ahead of the colour-emoji fonts: the emoji-icon font hides most of its
+        // shapes behind OpenType ligatures, so egui draws a box for them.
+        let at = list
+            .iter()
+            .position(|f| f.starts_with("Noto") || f.starts_with("emoji"))
+            .unwrap_or(list.len());
+        list.insert(at, name.to_string());
+    }
+    Some(name)
+}
+
+impl App {
+    /// Repaint the whole shell with the tokens of the chosen theme.
+    fn apply_theme(&self, ctx: &Context) {
+        theme::apply(
+            ctx,
+            self.store.config.theme,
+            &self.palette,
+            self.store.config.font_size,
+        );
+        // The native caption follows the theme too, through DWM rather than
+        // winit or a self-drawn frame.
+        #[cfg(target_os = "windows")]
+        super::windows_caption::follow(ctx, &theme::tokens(self.store.config.theme, &self.palette));
+    }
+
+    /// The shortcut table, defaults plus the user's overrides.
+    ///
+    /// Rebuilt on demand rather than cached: it is a few dozen string
+    /// comparisons, and a cached copy would need invalidating from the settings
+    /// window, the config loader and the tests alike.
+    fn bindings(&self) -> crate::shortcuts::Bindings {
+        crate::shortcuts::Bindings::resolve(&self.store.config.shortcuts)
+    }
+
+    fn sync_config(&mut self, ctx: &Context) {
+        let lang = resolve_lang(&self.store.config.language);
+        if lang != i18n::current() {
+            i18n::set(lang);
+            ctx.request_repaint();
+        }
+        let palette = self.store.config.palette();
+        let palette_changed = palette != self.palette;
+        let font = FontId::monospace(self.store.config.font_size);
+        let font_changed = font != self.font;
+        if palette_changed {
+            for tab in &self.tabs {
+                for pane in &tab.panes {
+                    let mut emu = pane.emu.lock().unwrap();
+                    emu.set_palette_colors(palette.foreground, palette.background);
+                }
+            }
+            self.palette = palette;
+        }
+        // The font atlas only exists once a frame is being laid out, which is
+        // why the grid is measured here rather than in `with_startup`: the
+        // first pass takes it, and so does any pass where the face, its size,
+        // the requested line spacing or the scale the rows are drawn at has moved.
+        let spacing = self.store.config.line_spacing;
+        let scale = ctx.pixels_per_point();
+        if font_changed || spacing != self.spacing || scale != self.scale || self.grid.cell.y <= 0.0
+        {
+            self.grid = Grid::measure(ctx, &font, spacing);
+            self.spacing = spacing;
+            self.scale = scale;
+            self.font = font;
+            ctx.request_repaint();
+        }
+        if palette_changed || font_changed {
+            self.apply_theme(ctx);
+            ctx.request_repaint();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe::App
+// ---------------------------------------------------------------------------
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.ctx = Some(ctx.clone());
+        #[cfg(windows)]
+        self.poll_launches(ctx);
+        self.apply_theme(ctx);
+        self.poll_prompts();
+        if self.poll_connections() {
+            // A session that went away is worth announcing now rather than the
+            // next time the window is touched.
+            ctx.request_repaint();
+        }
+        // A view split off while its tab was still handshaking joins the
+        // session once there is a transport to ride on.
+        self.pump_panes();
+        self.take_dropped_files(ctx);
+        if self.queue.active() > 0 && !self.show_transfers {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        // A session that is supposed to be running is worth another look even
+        // while nobody types: a peer that dies outright can leave the shell
+        // waiting for a message that will never arrive, and nothing else would
+        // ask for the frame that notices it has gone.
+        if self.tabs.iter().any(Tab::is_live) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1_000));
+        }
+        self.autosave_layout(ctx);
+        self.autosave_history();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Browser and transfer jobs call `tokio::spawn` straight from the UI.
+        let _guard = self.runtime.enter();
+        let ctx = ui.ctx().clone();
+
+        self.sync_config(&ctx);
+        self.record_window_size(&ctx);
+        self.tick_blink(&ctx);
+
+        if self.security.is_none() && self.storage_error.is_none() {
+            let shortcuts = self.take_shortcuts(&ctx);
+            self.run_shortcuts(shortcuts, &ctx);
+        }
+
+        // Only the session on screen is worth polling; the others keep their
+        // last sample until they come back into view.
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let idle = index != self.active
+                || !self.store.config.show_statusbar
+                || !self.store.config.show_server_monitor
+                || tab.session.jumpserver;
+            tab.monitor.set_paused(idle);
+        }
+
+        // The window has no decorations, so the edges that resize it are ours
+        // to register. Done before the panels so an edge press is not eaten by
+        // a panel border drawn over it.
+        caption::resize_margins(&ctx);
+        self.menu_bar(ui);
+        if self.store.config.show_statusbar {
+            self.status_bar(ui);
+        }
+        // Above the status bar, so the connection state stays the last line on
+        // screen while a command is typed.
+        self.send_bar_ui(ui);
+        // A queued command may be due this frame whatever the bar is doing.
+        self.pump_send_queue();
+        if self.sidebar_visible() {
+            let width = self.store.config.sidebar_width;
+            let panel = if self.store.config.sidebar_on_right {
+                egui::Panel::right("sidebar")
+            } else {
+                egui::Panel::left("sidebar")
+            };
+            panel
+                .resizable(true)
+                .min_size(160.0)
+                .default_size(width)
+                .show(ui, |ui| {
+                    if self.store.sessions_locked() {
+                        ui.label(t!(
+                            "Without unlocking, new sessions are temporary and will not be saved."
+                        ));
+                        if ui.button(t!("Unlock")).clicked() {
+                            self.security =
+                                Some(super::security::SecurityDialog::manage(&self.store));
+                        }
+                        ui.separator();
+                    }
+                    // Sessions with a live tab light up in the tree.
+                    let live: Vec<String> = self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.is_live())
+                        .map(|tab| tab.session.target())
+                        .collect();
+                    crate::ui::fill_available(ui, |ui| {
+                        let actions = self.sidebar.ui(ui, &self.store.sessions, &live);
+                        self.apply_sidebar_actions(actions);
+                    });
+                });
+        }
+
+        let surface = ui.visuals().panel_fill;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
+                top: 0,
+                bottom: 8,
+                left: 8,
+                right: 8,
+            }))
+            .show(ui, |ui| {
+                self.tab_bar(ui);
+                self.tab_content(ui);
+            });
+
+        self.dialogs(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A quit from inside focus mode would otherwise persist the hidden
+        // panels, and the next launch would start with everything gone.
+        if self.focus_saved.is_some() {
+            self.toggle_focus_mode();
+        }
+        if let Err(err) = self.store.save() {
+            log::warn!("saving settings: {err}");
+        }
+        // Both are already written on timers while the window is open; this is
+        // the last chance to catch the seconds since the last tick.
+        if let Err(err) = self.window_state().save() {
+            log::warn!("saving the window layout: {err}");
+        }
+        if let Err(err) = self.history.lock().unwrap().save() {
+            log::warn!("saving the command history: {err}");
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Background state -> UI
+// ---------------------------------------------------------------------------
+
+/// The panel visibilities focus mode stashed away, restored on exit.
+#[derive(Clone)]
+struct FocusSaved {
+    /// One entry per tab, in strip order.
+    sidebars: Vec<bool>,
+    statusbar: bool,
+    browsers: Vec<bool>,
+}
+
+/// An application-wide keyboard shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    NewTab,
+    NewSession,
+    CloseTab,
+    CloseView,
+    SplitRight,
+    SplitDown,
+    Broadcast,
+    Find,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    NextView,
+    PrevView,
+    ToggleBrowser,
+    ToggleSidebar,
+    Copy,
+    Paste,
+    NextTab,
+    PrevTab,
+    GotoTab(usize),
+    Reconnect,
+    Settings,
+    Transfers,
+    Fullscreen,
+    FocusMode,
+    SendBar,
+    History,
+    About,
+}
+
+/// Application shortcuts.
+///
+/// A shell swallows most bare `Ctrl` chords (`Ctrl+A` beginning of line,
+/// `Ctrl+W` delete word, `Ctrl+T` transpose, `Ctrl+L` clear line, ...),
+/// so everything the application owns is `Ctrl+Shift` or `Alt` based and
+/// plain `Ctrl` chords are always forwarded to the remote side untouched.
+/// The exceptions are `F11`, which no shell wants, and nothing else.
+/// What a keypress means to the application.
+///
+/// The bindings are data now ([`crate::shortcuts`]) so the settings window can
+/// change them; what stays here is the positional part - `Alt+1` reaching the
+/// first tab - which is a property of the strip rather than a command the user
+/// would rename.
+fn match_shortcut(
+    bindings: &crate::shortcuts::Bindings,
+    key: egui::Key,
+    m: egui::Modifiers,
+) -> Option<Shortcut> {
+    use crate::shortcuts::Command;
+    // `Alt+digit` is positional: the number *is* the tab.
+    if m.alt && !m.ctrl && !m.shift {
+        if let Some(shortcut) = tab_number(key) {
+            return Some(shortcut);
+        }
+    }
+    let command = bindings.command_for(key, m)?;
+    Some(match command {
+        Command::NewTab => Shortcut::NewTab,
+        Command::NewSession => Shortcut::NewSession,
+        Command::CloseTab => Shortcut::CloseTab,
+        Command::CloseView => Shortcut::CloseView,
+        Command::SplitRight => Shortcut::SplitRight,
+        Command::SplitDown => Shortcut::SplitDown,
+        Command::Broadcast => Shortcut::Broadcast,
+        Command::Find => Shortcut::Find,
+        Command::ZoomIn => Shortcut::ZoomIn,
+        Command::ZoomOut => Shortcut::ZoomOut,
+        Command::ZoomReset => Shortcut::ZoomReset,
+        Command::NextView => Shortcut::NextView,
+        Command::PrevView => Shortcut::PrevView,
+        Command::ToggleBrowser => Shortcut::ToggleBrowser,
+        Command::ToggleSidebar => Shortcut::ToggleSidebar,
+        Command::Copy => Shortcut::Copy,
+        Command::Paste => Shortcut::Paste,
+        Command::NextTab => Shortcut::NextTab,
+        Command::PrevTab => Shortcut::PrevTab,
+        Command::Reconnect => Shortcut::Reconnect,
+        Command::Settings => Shortcut::Settings,
+        Command::Transfers => Shortcut::Transfers,
+        Command::Fullscreen => Shortcut::Fullscreen,
+        Command::FocusMode => Shortcut::FocusMode,
+        Command::SendBar => Shortcut::SendBar,
+        Command::History => Shortcut::History,
+        Command::About => Shortcut::About,
+    })
+}
+
+/// `Alt+1` .. `Alt+9` jump straight to a tab, `Alt+0` to the tenth.
+///
+/// `Alt` plus a letter is deliberately absent: bash and zsh use `Alt+B`,
+/// `Alt+F` and friends to move by word.
+fn tab_number(key: egui::Key) -> Option<Shortcut> {
+    use egui::Key as K;
+    let index = match key {
+        K::Num1 => 0,
+        K::Num2 => 1,
+        K::Num3 => 2,
+        K::Num4 => 3,
+        K::Num5 => 4,
+        K::Num6 => 5,
+        K::Num7 => 6,
+        K::Num8 => 7,
+        K::Num9 => 8,
+        K::Num0 => 9,
+        _ => return None,
+    };
+    Some(Shortcut::GotoTab(index))
+}
+
+impl App {
+    fn poll_prompts(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        if let Ok(request) = self.prompts.try_recv() {
+            self.pending = Some(Pending {
+                request,
+                buffer: ChallengeBuffer::default(),
+            });
+            if let Some(ctx) = self.ctx.clone() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Notice a connection that died without saying so, and report whether a
+    /// session has just ended.
+    ///
+    /// A transport killed outright - a laptop closed, a server rebooted, a cable
+    /// pulled - can leave the shell channel waiting for a message that will never
+    /// come, so no event ever tells the interface the session is over. The
+    /// transport itself knows, and it is asked here.
+    fn poll_connections(&mut self) -> bool {
+        let mut ended = false;
+        for tab in &mut self.tabs {
+            let alive = tab
+                .conn
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(Connection::is_alive);
+            // The SFTP panel a session asked for opens once there is a
+            // transport to fill it: a tab that is still dialling, or one that
+            // failed, keeps the whole width for the explanation.
+            if alive && tab.wants_browser && !tab.show_browser {
+                tab.show_browser = true;
+            }
+            for pane in &mut tab.panes {
+                let mut status = pane.status.lock().unwrap();
+                if let Status::Running = *status {
+                    // A transport that was killed outright leaves every shell
+                    // on it waiting for a message that will never come.
+                    if !alive {
+                        *status = Status::Closed(None);
+                        ended = true;
+                    }
+                }
+            }
+        }
+        ended
+    }
+
+    fn tick_blink(&mut self, ctx: &Context) {
+        let config = &self.store.config;
+        if !config.cursor_blink {
+            self.cursor_on = true;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let interval = config.blink_ms.max(100) as f64 / 1000.0;
+        if now - self.blink_at >= interval {
+            self.blink_at = now;
+            self.cursor_on = !self.cursor_on;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(config.blink_ms));
+    }
+
+    fn record_window_size(&mut self, ctx: &Context) {
+        let rect = ctx.content_rect();
+        self.store.config.window_width = rect.width().max(400.0);
+        self.store.config.window_height = rect.height().max(300.0);
+    }
+
+    fn take_shortcuts(&self, ctx: &Context) -> Vec<Shortcut> {
+        // Whoever holds the keyboard owns it. A terminal wants every keystroke -
+        // that is what it is for - but any other focused widget (the send bar's
+        // field, a dialog's text box, a search box) is being typed into, and
+        // taking `Ctrl+Shift+V` away from it would paste into the remote shell
+        // instead. The send bar and the dialogs draw their own shortcuts.
+        if ctx.egui_wants_keyboard_input() && !self.terminal_owns_focus(ctx) {
+            return Vec::new();
+        }
+        let bindings = self.bindings();
+        let mut found = Vec::new();
+        ctx.input_mut(|i| {
+            let mut index = 0;
+            while index < i.events.len() {
+                let hit = match i.events[index] {
+                    // A held key repeats; splitting a tab twenty times because
+                    // the chord was held for a second is not what anyone meant.
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } => match_shortcut(&bindings, key, modifiers),
+                    _ => None,
+                };
+                if let Some(shortcut) = hit {
+                    found.push(shortcut);
+                    i.events.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+        });
+        found
+    }
+
+    /// Whether the focused widget is a terminal grid.
+    ///
+    /// Each grid records the id its response was given, so this asks the grids
+    /// rather than guessing at how egui derives it - a guess was wrong once and
+    /// silently disabled every application shortcut while a terminal held the
+    /// keyboard.
+    fn terminal_owns_focus(&self, ctx: &Context) -> bool {
+        let Some(focused) = ctx.memory(|mem| mem.focused()) else {
+            return false;
+        };
+        self.tabs.iter().any(|tab| {
+            tab.panes
+                .iter()
+                .any(|pane| pane.view.focused_id == Some(focused))
+        })
+    }
+
+    fn run_shortcuts(&mut self, shortcuts: Vec<Shortcut>, ctx: &Context) {
+        for shortcut in shortcuts {
+            match shortcut {
+                Shortcut::NewTab => {
+                    let session = self.store.config.new_session(Protocol::Ssh);
+                    self.launch(session);
+                }
+                Shortcut::NewSession => {
+                    let protocol = self.store.config.default_protocol;
+                    let session = self.store.config.new_session(protocol);
+                    self.editor = Some(
+                        dialogs::SessionEditor::new(session, t!("New session"))
+                            .with_store_passwords(self.store.config.store_passwords),
+                    );
+                    self.editor_index = None;
+                }
+                Shortcut::CloseTab => self.close_active_tab(),
+                Shortcut::CloseView => self.close_focused_view(),
+                Shortcut::SplitRight => self.split_tab(self.active, false),
+                Shortcut::SplitDown => self.split_tab(self.active, true),
+                Shortcut::Broadcast => {
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        // Only a tab with more than one view has anything to
+                        // broadcast to, so the toggle is inert until then.
+                        if tab.panes.len() > 1 {
+                            tab.broadcast = !tab.broadcast;
+                        }
+                    }
+                }
+                Shortcut::Find => self.toggle_find(),
+                Shortcut::ZoomIn => self.zoom_font(1),
+                Shortcut::ZoomOut => self.zoom_font(-1),
+                Shortcut::ZoomReset => {
+                    self.store.config.font_size = crate::config::Config::default().font_size;
+                    self.dirty = true;
+                }
+                Shortcut::NextView => self.cycle_view(1),
+                Shortcut::PrevView => self.cycle_view(-1),
+                Shortcut::ToggleBrowser => self.toggle_browser(),
+                Shortcut::ToggleSidebar => {
+                    self.toggle_sidebar();
+                }
+                Shortcut::Copy => self.copy_selection(ctx),
+                Shortcut::Paste => self.paste_clipboard(),
+                Shortcut::NextTab => self.cycle_tab(1),
+                Shortcut::PrevTab => self.cycle_tab(-1),
+                Shortcut::GotoTab(index) => self.goto_tab(index),
+                Shortcut::Reconnect => self.reconnect_active(),
+                Shortcut::Settings => self.show_settings = true,
+                Shortcut::Transfers => self.show_transfers = true,
+                Shortcut::Fullscreen => self.toggle_fullscreen(ctx),
+                Shortcut::FocusMode => self.toggle_focus_mode(),
+                Shortcut::SendBar => self.toggle_send_bar(),
+                Shortcut::History => {
+                    // One dialog at a time: they are both centred.
+                    self.show_about = false;
+                    self.show_history = !self.show_history;
+                }
+                Shortcut::About => {
+                    self.show_history = false;
+                    self.show_about = !self.show_about;
+                }
+            }
+        }
+    }
+
+    /// `F11`: borderless fullscreen, remembered across the toggle.
+    fn toggle_fullscreen(&mut self, ctx: &Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// `Ctrl+Shift+F`: hide everything but the terminal, and bring it all
+    /// back - unchanged - on the next press.
+    /// Whether the session list is on screen for the tab in front.
+    ///
+    /// A window with no tabs has nothing to list, so the panel stays away.
+    fn sidebar_visible(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.show_sidebar)
+    }
+
+    /// Show or hide the session list for the tab in front.
+    fn toggle_sidebar(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.show_sidebar = !tab.show_sidebar;
+        }
+    }
+
+    fn toggle_focus_mode(&mut self) {
+        if let Some(saved) = self.focus_saved.take() {
+            self.store.config.show_statusbar = saved.statusbar;
+            let saved_browsers = saved.browsers;
+            let saved_sidebars = saved.sidebars;
+            for ((tab, show), sidebar) in self
+                .tabs
+                .iter_mut()
+                .zip(saved_browsers)
+                .zip(saved_sidebars)
+            {
+                tab.show_browser = show;
+                tab.show_sidebar = sidebar;
+            }
+        } else {
+            self.focus_saved = Some(FocusSaved {
+                sidebars: self.tabs.iter().map(|tab| tab.show_sidebar).collect(),
+                statusbar: self.store.config.show_statusbar,
+                browsers: self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.show_browser)
+                    .collect(),
+            });
+            self.store.config.show_statusbar = false;
+            for tab in &mut self.tabs {
+                tab.show_browser = false;
+                tab.show_sidebar = false;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Start the tab over in place: fresh screens, one new transport, and a
+    /// shell in every view the tab has.
+    ///
+    /// This is what "reconnect" does to a tab that is still on screen, and it
+    /// keeps the split layout the user arranged instead of collapsing it into
+    /// one view the way closing and reopening the tab would.
+    fn restart_tab(&mut self, index: usize) {
+        let scrollback = self.store.config.scrollback;
+        let palette = self.palette.clone();
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        // A transfer holds its own clone of this connection, so tearing the
+        // transport down mid-flight would strand the job: it would fail and
+        // stay in the queue with nothing to talk to. Refuse rather than
+        // corrupt a transfer the user is watching.
+        if self.queue.active() > 0 && matches!(tab.session.protocol, Protocol::Scp) {
+            log::warn!("not restarting: a transfer is running on this session");
+            return;
+        }
+        // Hang up whatever was still running before the screens are cleared.
+        for pane in &tab.panes {
+            if let Some(backend) = pane.backend.lock().unwrap().take() {
+                backend.close();
+            }
+        }
+        if let Some(old) = tab.conn.lock().unwrap().take() {
+            let runtime = self.runtime.clone();
+            runtime.spawn(async move { old.close().await });
+        }
+        tab.monitor.stop();
+        tab.monitor = Monitor::new();
+        *tab.connect_error.lock().unwrap() = None;
+        // A tab whose password came from the layout - which is to say, never -
+        // or which was restored before the saved sessions were unlocked, picks
+        // it up here: Connect should connect when the password is on file, not
+        // ask for it again.
+        if tab.session.password.is_empty() {
+            if let Some(password) = self.store.saved_password(&tab.session) {
+                tab.session.password = password;
+            }
+        }
+        let session = tab.session.clone();
+        for pane in &mut tab.panes {
+            let mut emu = pane.emu.lock().unwrap();
+            emu.reset_screen(session.rows.max(2), session.cols.max(2), scrollback);
+            emu.set_palette_colors(palette.foreground, palette.background);
+            drop(emu);
+            *pane.status.lock().unwrap() = Status::Connecting;
+            pane.view = term_widget::State::default();
+            pane.bell_seen = 0;
+            pane.flash = 0.0;
+            pane.osc7_seen = 0;
+            pane.probed_cwd = None;
+            pane.probed_at = None;
+            pane.probe_rx = None;
+            pane.wants_shell = true;
+        }
+        self.active = index;
+        match session.protocol {
+            Protocol::Scp => self.start_scp(index),
+            _ => self.start_ssh(index),
+        }
+        // Views other than the first are picked up by `pump_panes`.
+    }
+
+    /// Start the tab on screen over again, in place.
+    fn reconnect_active(&mut self) {
+        let index = self.active;
+        self.restart_tab(index);
+    }
+
+    /// Close the view the keyboard is in, on the tab on screen. Doing nothing
+    /// when there is no tab is the whole point: this is reachable from a
+    /// shortcut, and a fresh start has no tab to close.
+    fn close_focused_view(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let pane = tab.focused;
+        self.close_view(self.active, pane);
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let count = self.tabs.len() as isize;
+        self.goto_tab((self.active as isize + delta).rem_euclid(count) as usize);
+    }
+
+    /// Step the keyboard between the views of the tab on screen. A tab with a
+    /// single view has nothing to step through.
+    fn cycle_view(&mut self, delta: isize) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let count = tab.panes.len() as isize;
+        if count < 2 {
+            return;
+        }
+        let next = (tab.focused as isize + delta).rem_euclid(count) as usize;
+        tab.focused = next;
+        tab.panes[next].view.want_focus = true;
+    }
+
+    /// Grow or shrink the terminal font by one point, within sane limits.
+    fn zoom_font(&mut self, delta: i32) {
+        let size = self.store.config.font_size + delta as f32;
+        self.store.config.font_size = size.clamp(8.0, 40.0);
+        self.dirty = true;
+    }
+
+    /// Write the focused view's whole buffer to a text file.
+    ///
+    /// The buffer lives only in memory and dies with the tab, so this is the
+    /// only way a session outlives the window. Every command's time is written
+    /// when the view is showing timestamps; the buffer itself is plain text
+    /// either way, because that is what an editor or a `grep` can read.
+    fn export_buffer(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        // Read the name before borrowing the pane mutably: both live on the
+        // same tab, and the borrow checker will not have them at once.
+        let session_name = tab.session.name.clone();
+        let pane = tab.pane_mut();
+        let name = format!(
+            "{}-{}.log",
+            sanitize_for_filename(&session_name),
+            timestamp_for_filename(),
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            // One extension only: GTK appends the first one it is given when
+            // the name already ends in something else, which produced
+            // `session.log.txt` with two of them.
+            .add_filter("Log", &["log"])
+            .save_file()
+        else {
+            return;
+        };
+        // The export always carries the times: a log without them cannot answer
+        // "when did this happen", which is most of why anyone keeps one. The
+        // on-screen gutter is a separate choice.
+        let body = pane.emu.lock().unwrap().all_text_stamped();
+        match std::fs::write(&path, body.as_bytes()) {
+            Ok(()) => {
+                // Said on the status bar rather than in a dialog: the user
+                // asked for a file and it is there, so an OK button to dismiss
+                // would be one more click for nothing.
+                self.notice = Some((
+                    t!("Exported {0} to {1}", human_size(body.len() as u64), path.display())
+                        .to_string(),
+                    std::time::Instant::now(),
+                ));
+            }
+            Err(err) => {
+                self.storage_error = Some(format!(
+                    "{}: {err}",
+                    t!("Could not write {0}", path.display())
+                ));
+            }
+        }
+    }
+
+    fn toggle_marks(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let pane = tab.pane_mut();
+            pane.view.show_marks = !pane.view.show_marks;
+        }
+    }
+
+    fn toggle_browser(&mut self) {
+        self.toggle_browser_for(self.active);
+    }
+
+    /// Show or hide one tab's SFTP dock, without moving the user to that tab.
+    ///
+    /// A tab menu can be opened on a tab that is not on screen; toggling its
+    /// browser must not silently switch which tab the keyboard is in.
+    fn toggle_browser_for(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if tab.session.protocol.is_remote() {
+                if tab.browser.is_none() {
+                    tab.browser = Some(Browser::new());
+                }
+                tab.show_browser = !tab.show_browser;
+                // The user has just said what they want, and that outranks the
+                // session's stored preference: without this, closing the panel
+                // on a live tab would have `poll_connections` open it again on
+                // the next frame.
+                tab.wants_browser = tab.show_browser;
+            }
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &Context) {
+        self.copy_selection_of(self.active, ctx);
+    }
+
+    /// Copy the selection of one tab's focused view.
+    ///
+    /// The context menu knows which tab and view it was opened on, so the
+    /// action is applied to that one rather than to whatever happens to be
+    /// active when the menu closes.
+    fn copy_selection_of(&mut self, index: usize, ctx: &Context) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if let Some(selection) = tab.view.selection {
+            let text = tab
+                .emu
+                .lock()
+                .unwrap()
+                .text_between(selection.start, selection.end);
+            if !text.is_empty() {
+                ctx.copy_text(text);
+            }
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        self.paste_into(self.active);
+    }
+
+    /// Paste the clipboard into one tab's focused view.
+    fn paste_into(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let Some(text) = term_widget::clipboard_text() else {
+            return;
+        };
+        let state = tab.emu.lock().unwrap().state();
+        let bytes = crate::terminal::InputEncoder(state).paste(&text);
+        if let Some(backend) = tab.backend.lock().unwrap().as_ref() {
+            backend.send(bytes);
+        }
+    }
+
+    fn close_active_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let index = self.active;
+        let live = self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.status.lock().unwrap().is_live());
+        if live && self.store.config.confirm_close {
+            self.confirm_close = Some(index);
+            return;
+        }
+        self.close_tab(index);
+    }
+
+    /// The tab strip shortcuts, kept separate so the tests can prove that a
+    /// bare `Ctrl` chord always reaches the shell.
+    fn goto_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+            self.tabs[index].pane_mut().view.want_focus = true;
+        }
+    }
+
+    fn apply_sidebar_actions(&mut self, actions: sidebar::Actions) {
+        if actions.swap_side {
+            self.store.config.sidebar_on_right = !self.store.config.sidebar_on_right;
+            self.dirty = true;
+        }
+        for index in actions.connect {
+            if let Some(session) = self.store.sessions.get(index).cloned() {
+                self.launch(session);
+            }
+        }
+        if let Some(index) = actions.edit {
+            if let Some(session) = self.store.sessions.get(index).cloned() {
+                self.editor = Some(
+                    dialogs::SessionEditor::new(session, t!("Session properties"))
+                        .with_store_passwords(self.store.config.store_passwords),
+                );
+                self.editor_index = Some(index);
+            }
+        }
+        if let Some(index) = actions.duplicate {
+            if let Some(mut session) = self.store.sessions.get(index).cloned() {
+                session.name = t!("{0} (copy)", session.name);
+                self.store.sessions.push(session);
+                self.dirty = true;
+            }
+        }
+        if let Some(index) = actions.delete {
+            self.store.remove(index);
+            self.dirty = true;
+        }
+        if let Some((protocol, folder)) = actions.new_session {
+            let mut session = self.store.config.new_session(protocol);
+            session.folder = folder;
+            self.editor = Some(
+                dialogs::SessionEditor::new(session, t!("New session"))
+                    .with_store_passwords(self.store.config.store_passwords),
+            );
+            self.editor_index = None;
+        }
+        if let Some(folder) = actions.new_folder {
+            let title = if folder.is_empty() {
+                t!("New folder").to_string()
+            } else {
+                t!("New folder in {0}", folder)
+            };
+            let value = if folder.is_empty() {
+                t!("New folder").to_string()
+            } else {
+                format!("{folder}/{}", t!("New folder"))
+            };
+            self.name_prompt = Some(NamePrompt {
+                title,
+                value,
+                kind: NameKind::NewFolder,
+            });
+        }
+        if let Some(folder) = actions.rename_folder {
+            self.name_prompt = Some(NamePrompt {
+                title: t!("Rename {0}", folder),
+                value: folder.clone(),
+                kind: NameKind::RenameFolder(folder),
+            });
+        }
+        if let Some(folder) = actions.delete_folder {
+            self.store.delete_folder(&folder);
+            self.dirty = true;
+        }
+        if actions.open_settings {
+            self.show_settings = true;
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // The window is undecorated, so this strip is both the caption and the
+        // menus: the app name, the menus, then the drag area and the window
+        // buttons. One row instead of two.
+        egui::Panel::top("menubar")
+            .frame(
+                theme::bar(ui).inner_margin(Margin {
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                }),
+            )
+            .show(ui, |ui| {
+                let bar_height = caption::STRIP;
+                let full = ui.available_rect_before_wrap();
+                let bar = Rect::from_min_size(
+                    full.min,
+                    Vec2::new(full.width(), bar_height.min(full.height())),
+                );
+                let maximized = caption::is_maximized(&ctx);
+
+                // The four zones are worked out in `caption::Zones`, which is
+                // testable on its own; here they are only drawn into.
+                let zones = caption::Zones::split(bar);
+                let (title, menus, drag, buttons) =
+                    (zones.title, zones.menus, zones.drag, zones.buttons);
+
+                // The title zone holds only the logo now, and the whole of it
+                // drags the window. The drag is registered after the logo is
+                // drawn, so the press belongs to the strip rather than to a
+                // painted glyph.
+                crate::ui::fill_rect(
+                    ui,
+                    title,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| caption::title(ui, maximized),
+                );
+                let logo = caption::drag_named(ui, title, "caption-title-drag");
+                crate::ui::fill_rect(
+                    ui,
+                    menus,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        egui::MenuBar::new().ui(ui, |ui| {
+                            self.menu_entries(ui);
+                        });
+                    },
+                );
+                let dragged = caption::drag_area(ui, drag);
+                let actions = caption::buttons(ui, buttons, maximized);
+                if logo.minimize || dragged.minimize || actions.minimize {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if logo.maximize || dragged.maximize || actions.maximize {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if actions.close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ui.advance_cursor_after_rect(bar);
+                caption::separator(ui, bar);
+            });
+    }
+
+    /// The menus themselves, so the caption strip and any future home for them
+    /// share one definition.
+    fn menu_entries(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::menu::MenuButton::new(t!("Session")).ui(ui, |ui| {
+                    if ui.button(t!("New SSH session...\tCtrl+Shift+N")).clicked() {
+                        let session = self.store.config.new_session(Protocol::Ssh);
+                        self.editor = Some(
+                            dialogs::SessionEditor::new(session, t!("New session"))
+                                .with_store_passwords(self.store.config.store_passwords),
+                        );
+                        self.editor_index = None;
+                        ui.close();
+                    }
+                    if ui.button(t!("New SFTP browser")).clicked() {
+                        let session = self.store.config.new_session(Protocol::Sftp);
+                        self.editor = Some(
+                            dialogs::SessionEditor::new(session, t!("New SFTP session"))
+                                .with_store_passwords(self.store.config.store_passwords),
+                        );
+                        self.editor_index = None;
+                        ui.close();
+                    }
+                    if ui.button(t!("New SCP session")).clicked() {
+                        let session = self.store.config.new_session(Protocol::Scp);
+                        self.editor = Some(
+                            dialogs::SessionEditor::new(session, t!("New SCP session"))
+                                .with_store_passwords(self.store.config.store_passwords),
+                        );
+                        self.editor_index = None;
+                        ui.close();
+                    }
+                    if ui.button(t!("New folder")).clicked() {
+                        self.name_prompt = Some(NamePrompt {
+                            title: t!("New folder").to_string(),
+                            value: t!("New folder").to_string(),
+                            kind: NameKind::NewFolder,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t!("Reconnect\tCtrl+Shift+R")).clicked() {
+                        self.reconnect_active();
+                        ui.close();
+                    }
+                    if ui.button(t!("Copy SSH connection")).clicked() {
+                        if let Some(tab) = self.tabs.get(self.active) {
+                            if let Some(text) = connection_string(&tab.session) {
+                                ctx.copy_text(text);
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button(t!("Close tab\tCtrl+Shift+W")).clicked() {
+                        self.close_active_tab();
+                        ui.close();
+                    }
+                });
+
+                egui::menu::MenuButton::new(t!("Terminal")).ui(ui, |ui| {
+                    if ui.button(t!("Copy\tCtrl+Shift+C")).clicked() {
+                        self.copy_selection(&ctx);
+                        ui.close();
+                    }
+                    if ui.button(t!("Paste\tCtrl+Shift+V")).clicked() {
+                        self.paste_clipboard();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t!("Toggle SFTP browser\tCtrl+Shift+B")).clicked() {
+                        self.toggle_browser();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t!("Find in terminal\tCtrl+Shift+G")).clicked() {
+                        self.toggle_find();
+                        ui.close();
+                    }
+                    if ui.button(t!("Zoom in\tCtrl+=")).clicked() {
+                        self.zoom_font(1);
+                        ui.close();
+                    }
+                    if ui.button(t!("Zoom out\tCtrl+-")).clicked() {
+                        self.zoom_font(-1);
+                        ui.close();
+                    }
+                    if ui.button(t!("Reset zoom\tCtrl+0")).clicked() {
+                        self.store.config.font_size = crate::config::Config::default().font_size;
+                        self.dirty = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(t!("Export log..."))
+                        .on_hover_text(t!("Saves this view's whole buffer, scrollback included"))
+                        .clicked()
+                    {
+                        self.export_buffer();
+                        ui.close();
+                    }
+                    let showing = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.pane().view.show_marks);
+                    let label = if showing {
+                        t!("Hide timestamps")
+                    } else {
+                        t!("Show timestamps")
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(t!("Times are recorded either way; exports always include them"))
+                        .clicked()
+                    {
+                        self.toggle_marks();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t!("Split right\tCtrl+Shift+D")).clicked() {
+                        self.split_tab(self.active, false);
+                        ui.close();
+                    }
+                    if ui.button(t!("Split down\tCtrl+Shift+E")).clicked() {
+                        self.split_tab(self.active, true);
+                        ui.close();
+                    }
+                    if ui.button(t!("Close view\tCtrl+Shift+X")).clicked() {
+                        self.close_focused_view();
+                        ui.close();
+                    }
+                    let broadcasting = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.broadcast);
+                    if ui
+                        .add_enabled(
+                            self.tabs
+                                .get(self.active)
+                                .is_some_and(|tab| tab.panes.len() > 1),
+                            egui::Button::new(t!("Broadcast input\tCtrl+Shift+I"))
+                                .selected(broadcasting),
+                        )
+                        .clicked()
+                    {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.broadcast = !tab.broadcast;
+                        }
+                        ui.close();
+                    }
+                    if ui.button(t!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
+                        self.toggle_sidebar();
+                        ui.close();
+                    }
+                    if ui.button(t!("Focus mode\tCtrl+Shift+F")).clicked() {
+                        self.toggle_focus_mode();
+                        ui.close();
+                    }
+                    let sending = self.send_bar.is_some();
+                    if ui
+                        .add(egui::Button::new(t!("Send to terminals\tCtrl+Shift+Enter")).selected(sending))
+                        .clicked()
+                    {
+                        self.toggle_send_bar();
+                        ui.close();
+                    }
+                    if ui.button(t!("Fullscreen\tF11")).clicked() {
+                        if let Some(ctx) = self.ctx.clone() {
+                            self.toggle_fullscreen(&ctx);
+                        }
+                        ui.close();
+                    }
+                });
+
+                egui::menu::MenuButton::new(t!("Transfers")).ui(ui, |ui| {
+                    if ui.button(t!("Show transfer queue")).clicked() {
+                        self.show_transfers = true;
+                        ui.close();
+                    }
+                    if ui.button(t!("Clear finished")).clicked() {
+                        self.queue.clear_finished();
+                        ui.close();
+                    }
+                });
+
+                egui::menu::MenuButton::new(t!("Settings")).ui(ui, |ui| {
+                    if ui.button(t!("Configuration...")).clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
+                    for name in Palette::names() {
+                        if ui
+                            .selectable_label(
+                                self.store.config.palette == name,
+                                t!("Palette: {0}", name),
+                            )
+                            .clicked()
+                        {
+                            self.store.config.palette = name.to_string();
+                            ui.close();
+                        }
+                    }
+                });
+
+                egui::menu::MenuButton::new(t!("Help")).ui(ui, |ui| {
+                    if ui.button(t!("About myterm")).clicked() {
+                        // One dialog at a time: they are both centred, and two
+                        // stacked windows over the same spot is a mess.
+                        self.show_history = false;
+                        self.show_about = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(t!("Command history..."))
+                        .on_hover_text(t!("Everything typed here, with a search box"))
+                        .clicked()
+                    {
+                        self.show_about = false;
+                        self.show_history = true;
+                        ui.close();
+                    }
+                    if ui.button(t!("GitHub repository")).clicked() {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::same_tab(crate::config::REPOSITORY_URL));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t!("Open settings folder")).clicked() {
+                        let dir = crate::config::store_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        open_in_file_manager(&dir);
+                        ui.close();
+                    }
+                });
+    }
+
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let index = self.active;
+        let bar = self.tabs.get(index).map(|tab| {
+            let status = tab.status.lock().unwrap().clone();
+            let (rows, cols) = tab.emu.lock().unwrap().size();
+            let tunnels = tab
+                .conn
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|conn| conn.active_tunnels().len())
+                .unwrap_or(0);
+            SessionBar {
+                status,
+                size: format!("{cols} x {rows}"),
+                tunnels,
+                target: tab.session.target(),
+                remote: tab.session.protocol.is_remote(),
+                monitor: self.store.config.show_server_monitor
+                    && tab.session.protocol.is_remote()
+                    && !tab.session.jumpserver,
+                info: tab.monitor.snapshot(),
+            }
+        });
+        let muted = theme::muted(ui);
+        let (good, warn, bad, idle) = theme::tones(ui);
+        egui::Panel::bottom("statusbar")
+            .frame(theme::bar(ui))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let Some(bar) = bar else {
+                        ui.label(
+                            egui::RichText::new(t!("No session"))
+                                .size(12.0)
+                                .color(muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            version_label(ui, muted);
+                        });
+                        return;
+                    };
+                    let live = bar.status.is_live();
+                    let color = match &bar.status {
+                        Status::Running => good,
+                        Status::Connecting => warn,
+                        Status::Idle => idle,
+                        Status::Failed(_) => bad,
+                        Status::Closed(_) => idle,
+                    };
+                    theme::dot(ui, color);
+                    ui.label(egui::RichText::new(bar.status.label()).size(12.0).color(color));
+                    // A message from the last command that had something to
+                    // say - an export written, a file saved. Fades out on its
+                    // own rather than making the user dismiss a dialog.
+                    if let Some((text, at)) = self.notice.clone() {
+                        let age = at.elapsed().as_secs_f32();
+                        if age < 6.0 {
+                            ui.separator();
+                            let fade = 1.0 - (age / 6.0).powi(3);
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .size(12.0)
+                                    .color(good.gamma_multiply(fade)),
+                            );
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(120));
+                        }
+                    }
+                    ui.separator();
+                    if bar.remote {
+                        ui.label(egui::RichText::new(bar.target).size(12.0).color(muted));
+                        ui.separator();
+                    }
+                    ui.label(egui::RichText::new(bar.size).size(12.0).color(muted));
+                    if bar.tunnels > 0 {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(t!("{0} tunnel(s)", bar.tunnels))
+                                .size(12.0)
+                                .color(muted),
+                        );
+                    }
+                    ui.separator();
+                    // The monitor takes whatever room is left and clips rather than
+                    // sliding under the version label.
+                    let width = (ui.available_width() - 56.0).max(80.0);
+                    ui.allocate_ui(Vec2::new(width, ui.available_height()), |ui| {
+                        if !bar.monitor {
+                            return;
+                        }
+                        match bar.info.as_ref() {
+                            Some(info) => monitor_bar(ui, info),
+                            None if live => {
+                                ui.label(
+                                    egui::RichText::new(t!("reading server stats\u{2026}"))
+                                        .size(11.5)
+                                        .color(muted),
+                                );
+                            }
+                            None => {}
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        version_label(ui, muted);
+                    });
+                });
+            });
+    }
+
+    /// The send-to-terminals bar, when it is open.
+    ///
+    /// A bottom panel, so the terminal above it loses no width; it is drawn
+    /// only while open, so a user who never sends a command never sees it.
+    fn send_bar_ui(&mut self, ui: &mut Ui) {
+        let Some(bar) = self.send_bar.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        egui::Panel::bottom("send-bar")
+            .frame(
+                theme::bar(ui).inner_margin(Margin {
+                    top: 4,
+                    bottom: 6,
+                    left: 8,
+                    right: 8,
+                }),
+            )
+            .show(ui, |ui| {
+                close = bar.ui(ui);
+            });
+        if close {
+            self.send_bar = None;
+            return;
+        }
+        let submitted = self
+            .send_bar
+            .as_mut()
+            .is_some_and(|bar| std::mem::take(&mut bar.submitted));
+        if submitted {
+            self.deliver_send_bar();
+        }
+    }
+
+    /// Queue the bar's commands for the shells it was aimed at.
+    ///
+    /// Each command goes out followed by a carriage return, which is what the
+    /// Enter key sends, so the shell treats it exactly as typed input. The
+    /// commands are queued rather than written here: the bar's delay exists so
+    /// a burst does not arrive interleaved down one connection, and honouring
+    /// it means sleeping, which cannot happen on the interface thread.
+    fn deliver_send_bar(&mut self) {
+        let Some(bar) = self.send_bar.as_ref() else {
+            return;
+        };
+        let commands = bar.commands();
+        if commands.is_empty() {
+            return;
+        }
+        let targets: Vec<usize> = match bar.target {
+            send_bar::Target::Active => vec![self.active],
+            send_bar::Target::AllLive => self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.is_live())
+                .map(|(index, _)| index)
+                .collect(),
+        };
+        // The shells are collected once, up front: the queue outlives the
+        // frame, and a tab closed in between must not take its handles with it.
+        //
+        // A view is only counted when it has a shell right now. `is_live`
+        // answers for the tab, so a split whose second view is still connecting
+        // would otherwise queue a command for a shell that does not exist, and
+        // the write would be dropped without a word.
+        let mut backends = Vec::new();
+        for index in targets {
+            let Some(tab) = self.tabs.get(index) else {
+                continue;
+            };
+            for pane in &tab.panes {
+                if pane.backend.lock().unwrap().is_some() {
+                    backends.push(pane.backend.clone());
+                }
+            }
+            // A command typed off screen is worth noticing: bring the tab's
+            // view to the prompt so its answer is visible.
+            for pane in &tab.panes {
+                pane.emu.lock().unwrap().scroll_to_bottom();
+            }
+        }
+        if backends.is_empty() {
+            log::warn!("send bar: no view has a shell to receive the command");
+            return;
+        }
+        let delay = std::time::Duration::from_millis(bar.delay_ms);
+        for command in commands {
+            self.send_queue.push_back(send_bar::Pending {
+                command,
+                backends: backends.clone(),
+                delay,
+            });
+        }
+        // The first command goes now; the rest wait their turn.
+        self.send_due = Some(std::time::Instant::now());
+        // The field keeps the caret after sending - it is where the next
+        // command gets typed - but only if it already had it: pulling focus
+        // back from a terminal the user just clicked would be worse than
+        // leaving the bar unfocused.
+        if let Some(bar) = self.send_bar.as_mut() {
+            if bar.had_focus {
+                bar.focus = true;
+            }
+        }
+        self.pump_send_queue();
+    }
+
+    /// Write one queued command when its delay has elapsed.
+    ///
+    /// Called once a frame. The interface is never blocked: a long command list
+    /// with a wide delay drains at the delay's pace while the user keeps
+    /// working, and the next command is scheduled with `request_repaint_after`
+    /// so nothing has to poll.
+    fn pump_send_queue(&mut self) {
+        let Some(due) = self.send_due else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now < due {
+            if let Some(ctx) = self.ctx.clone() {
+                ctx.request_repaint_after(due - now);
+            }
+            return;
+        }
+        let Some(pending) = self.send_queue.pop_front() else {
+            self.send_due = None;
+            return;
+        };
+        // A view can lose its shell between queueing and this tick - a
+        // reconnect replaces every handle - and the write is then skipped on
+        // purpose, because a fresh shell must not receive a command meant for
+        // the old one. What must not happen is the whole batch draining with
+        // nothing sent and no word about it, which is what used to happen.
+        let mut delivered = 0;
+        for backend in &pending.backends {
+            if let Some(backend) = backend.lock().unwrap().as_ref() {
+                backend.send(format!("{}\r", pending.command).into_bytes());
+                delivered += 1;
+            }
+        }
+        if delivered == 0 {
+            log::warn!(
+                "send bar: dropped {:?}, no view had a shell by the time it was due",
+                pending.command
+            );
+        }
+        // The next one is due after this command's own delay, which travels
+        // with the entry so closing the bar mid-drain cannot turn the rest of
+        // the batch into one burst.
+        self.send_due = if self.send_queue.is_empty() {
+            None
+        } else {
+            Some(now + pending.delay)
+        };
+        if let (Some(ctx), Some(due)) = (self.ctx.clone(), self.send_due) {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+    }
+
+    /// Show or hide the send bar.
+    fn toggle_send_bar(&mut self) {
+        self.send_bar = if self.send_bar.is_some() {
+            None
+        } else {
+            Some(send_bar::SendBar {
+                focus: true,
+                ..Default::default()
+            })
+        };
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let (good, warn, bad, idle) = theme::tones(ui);
+        let surface = ui.visuals().panel_fill;
+        let mut select = None;
+        let mut menu_action = None;
+        let mut tab_drag_maximize = false;
+        let mut sidebar_toggle = false;
+        egui::Frame::new()
+            .fill(surface)
+            .inner_margin(Margin {
+                top: 7,
+                bottom: 0,
+                left: 0,
+                right: 0,
+            })
+            .show(ui, |ui| {
+                let strip_top = ui.cursor().top();
+                let mut used_width = 0.0f32;
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            // The session list's own switch: three rules, the
+                            // shape every desktop uses for a sidebar. It acts
+                            // on the tab in front, so a wide session and a
+                            // narrow one can sit side by side.
+                            let glyph = if self.sidebar_visible() {
+                                "\u{2630}"
+                            } else {
+                                "\u{2261}"
+                            };
+                            let hint = if self.sidebar_visible() {
+                                t!("Hide the session list")
+                            } else {
+                                t!("Show the session list")
+                            };
+                            if theme::ghost(ui, glyph)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                sidebar_toggle = true;
+                            }
+                            for (index, tab) in self.tabs.iter().enumerate() {
+                                let title = tab.title();
+                                let short = crate::util::truncate_chars(&title, 24);
+                                let label = format!("{} {}", tab.session.protocol.icon(), short);
+                                let status = tab.status.lock().unwrap().clone();
+                                let dot = match &status {
+                                    Status::Running => good,
+                                    Status::Connecting => warn,
+                                    Status::Idle => idle,
+                                    Status::Failed(_) => bad,
+                                    Status::Closed(_) => idle,
+                                };
+                                let views = tab.panes.len();
+                                let (response, close_button) =
+                                    tab_button(ui, &label, dot, index == self.active, index, views);
+                                if close_button.clicked() {
+                                    menu_action = Some((index, TabMenuAction::CloseTab));
+                                } else if response.clicked() {
+                                    select = Some(index);
+                                }
+                                let menu = |ui: &mut Ui, action: &mut Option<(usize, TabMenuAction)>| {
+                                    tab_menu(ui, index, action);
+                                };
+                                // A right-click answers on either half of the tab.
+                                close_button.context_menu(|ui| menu(ui, &mut menu_action));
+                                response.context_menu(|ui| menu(ui, &mut menu_action));
+                            }
+                            if theme::ghost(ui, t!("+"))
+                                .on_hover_text(t!("New session"))
+                                .clicked()
+                            {
+                                select = Some(usize::MAX);
+                            }
+                        });
+                        // Where the tabs stopped, in screen coordinates. The
+                        // scroll area's own rect is the viewport, so the used
+                        // width is clamped to it and added to its left edge.
+                        let viewport = ui.max_rect();
+                        used_width =
+                            (viewport.left() + ui.min_rect().width()).min(viewport.right());
+                    });
+                // The empty tail of the row drags the window. Registered outside
+                // the scroll area: a scroll area claims drags for scrolling, so a
+                // strip inside it never sees the press. It starts where the tabs
+                // stopped, so clicking a title still switches tabs and only the
+                // blank at the end moves the window.
+                let row = Rect::from_min_max(
+                    Pos2::new(used_width, strip_top),
+                    Pos2::new(ui.max_rect().right(), strip_top + 29.0),
+                );
+                let dragged = caption::drag_named(ui, row, "tab-bar-drag");
+                if dragged.maximize {
+                    tab_drag_maximize = true;
+                }
+                theme::hairline(ui);
+            });
+
+        if sidebar_toggle {
+            self.toggle_sidebar();
+        }
+        if tab_drag_maximize {
+            let maximized = caption::is_maximized(ui.ctx());
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if select == Some(usize::MAX) {
+            let session = self.store.config.new_session(Protocol::Ssh);
+            self.editor = Some(
+                dialogs::SessionEditor::new(session, t!("New session"))
+                    .with_store_passwords(self.store.config.store_passwords),
+            );
+            self.editor_index = None;
+            return;
+        }
+        if let Some(index) = select {
+            self.goto_tab(index);
+        }
+        if let Some((index, action)) = menu_action {
+            self.apply_tab_menu_action(index, action);
+        }
+    }
+
+    /// What a tab strip entry's menu asked for.
+    fn apply_tab_menu_action(&mut self, index: usize, action: TabMenuAction) {
+        match action {
+            TabMenuAction::Reconnect => self.restart_tab(index),
+            TabMenuAction::Duplicate => {
+                // A duplicate is a second, independent session on the same
+                // server - not another view of the one that is already open -
+                // so it goes to its own tab.
+                let Some(session) = self.tabs.get(index).map(|tab| tab.session.clone()) else {
+                    return;
+                };
+                self.launch(session);
+            }
+            TabMenuAction::Edit => {
+                let Some(session) = self.tabs.get(index).map(|tab| tab.session.clone()) else {
+                    return;
+                };
+                let editor_index = self
+                    .store
+                    .sessions
+                    .iter()
+                    .position(|saved| saved.name == session.name && saved.host == session.host);
+                self.editor = Some(
+                    dialogs::SessionEditor::new(session, t!("Session properties"))
+                        .with_store_passwords(self.store.config.store_passwords),
+                );
+                self.editor_index = editor_index;
+            }
+            TabMenuAction::Rename => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    let name = tab.title();
+                    self.name_prompt = Some(NamePrompt {
+                        title: t!("Rename tab").to_string(),
+                        value: name,
+                        kind: NameKind::RenameTab(index),
+                    });
+                }
+            }
+            TabMenuAction::ToggleBrowser => self.toggle_browser_for(index),
+            TabMenuAction::SplitRight => self.split_tab(index, false),
+            TabMenuAction::SplitDown => self.split_tab(index, true),
+            TabMenuAction::CloseTab => self.close_tab_for_user(index),
+            TabMenuAction::CloseOtherTabs => {
+                for other in (0..self.tabs.len()).rev() {
+                    if other != index {
+                        self.close_tab(other);
+                    }
+                }
+            }
+            TabMenuAction::CloseTabsRight => {
+                let mut closing: Vec<usize> = (index + 1..self.tabs.len()).collect();
+                while let Some(other) = closing.pop() {
+                    self.close_tab(other);
+                }
+            }
+        }
+    }
+
+    /// Close a tab the user asked for, with the same confirmation a shortcut
+    /// gets.
+    fn close_tab_for_user(&mut self, index: usize) {
+        let live = self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.is_live());
+        if live && self.store.config.confirm_close {
+            self.active = index;
+            self.confirm_close = Some(index);
+            return;
+        }
+        self.close_tab(index);
+    }
+
+    fn tab_content(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() || self.active >= self.tabs.len() {
+            if self.tabs.is_empty() {
+                self.welcome(ui);
+                return;
+            }
+            self.active = 0;
+        }
+        let index = self.active;
+        let show_browser = self.tabs[index].show_browser;
+        let kind = self.tabs[index].kind;
+        let workspace_conn = self.tabs[index].conn.lock().unwrap().as_ref().cloned();
+
+        if let Some(error) = self.tabs[index]
+            .conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Connection::workspace_error)
+        {
+            let message = if error.contains("sshfs is not installed") {
+                t!("Reverse workspace unavailable: sshfs is not installed on the server")
+                    .to_string()
+            } else {
+                t!("Reverse workspace inactive: {0}", error)
+            };
+            ui.colored_label(Color32::YELLOW, message);
+        }
+
+        if let Some(info) = workspace_conn.as_ref().and_then(Connection::workspace_info) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t!("Reverse workspace"));
+                if info.mounts.len() > 1 {
+                    ui.label(t!("{0} mounts", info.mounts.len()));
+                }
+                if !info.url.is_empty() {
+                    ui.label(&info.url);
+                }
+                if !info.url.is_empty() && ui.button(t!("Copy server setup command")).clicked() {
+                    ui.ctx().copy_text(info.setup_command());
+                }
+                if info.allow_exec
+                    && ui.button(t!("Run on client")).clicked()
+                    && self.workspace_runner.is_none()
+                {
+                    if let Some(conn) = workspace_conn.clone() {
+                        self.workspace_runner = Some(WorkspaceRunner {
+                            conn,
+                            data: Arc::new(Mutex::new(WorkspaceRunData {
+                                command: String::new(),
+                                cwd: String::new(),
+                                timeout_secs: 300,
+                                job_id: None,
+                                status: String::new(),
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                exit_code: None,
+                                error: None,
+                                running: false,
+                            })),
+                        });
+                    }
+                }
+            });
+            for mount in &info.mounts {
+                // Windows canonical paths may carry the internal long-path
+                // prefix. It is useful to the filesystem but confusing in a
+                // status message, so show the configured path to the user.
+                let local_path = mount
+                    .local_path
+                    .strip_prefix("\\\\?\\")
+                    .unwrap_or(&mount.local_path);
+                if mount.mounted {
+                    ui.label(t!("Mounted {0}:{1}", local_path, mount.remote_path));
+                } else if let Some(error) = &mount.error {
+                    let message = if error.contains("sshfs is not installed") {
+                        t!(
+                            "{0} not mounted: sshfs is not installed on the server",
+                            mount.remote_path
+                        )
+                    } else {
+                        t!("{0} not mounted: {1}", mount.remote_path, error)
+                    };
+                    ui.colored_label(Color32::YELLOW, message);
+                }
+            }
+        }
+
+        if show_browser && kind == TabKind::Terminal {
+            let queue = self.queue.clone();
+            let width = self.store.config.sftp_width;
+            // The browser docks beside the terminal: the right by default, the
+            // left when the user flipped it.
+            let panel = if self.store.config.sftp_on_left {
+                egui::Panel::left("sftp-panel")
+            } else {
+                egui::Panel::right("sftp-panel")
+            };
+            let dock = panel
+                .resizable(true)
+                .default_size(width)
+                .size_range(260.0..=900.0)
+                .show(ui, |ui| {
+                    // The dock keeps the width the user left it at: the browser
+                    // is clipped to it instead of asking for a wider one.
+                    crate::ui::fill_available(ui, |ui| self.browser_pane(ui, index, &queue));
+                });
+            let docked = dock.response.rect.width().round();
+            if (self.store.config.sftp_width - docked).abs() > 1.0 {
+                self.store.config.sftp_width = docked;
+            }
+        }
+
+        match kind {
+            TabKind::Terminal => {
+                // The find bar sits above the grid, over the terminal's own tab.
+                if self.tabs[index].find.is_some() {
+                    self.find_bar(ui, index);
+                    ui.add_space(4.0);
+                }
+                let palette = self.palette.clone();
+                let font = self.font.clone();
+                let grid = self.grid;
+                let cursor_on = self.cursor_on;
+                self.split_pane(
+                    ui,
+                    index,
+                    self.tabs[index].root,
+                    &palette,
+                    &font,
+                    grid,
+                    cursor_on,
+                );
+                // Called once the terminals are done with their borrow: a shell
+                // that reports its directory (OSC 7 / OSC 9;9) drives follow
+                // mode, and the docked browser walks to that folder.
+                self.follow_cwd_tick(index);
+            }
+            TabKind::Sftp => {
+                let queue = self.queue.clone();
+                self.browser_pane(ui, index, &queue);
+            }
+            TabKind::Scp => {
+                let queue = self.queue.clone();
+                self.scp_pane(ui, index, &queue);
+            }
+        }
+    }
+
+    /// Draw one node of a tab's split tree: a view, or two halves with a
+    /// draggable divider between them.
+    ///
+    /// The halves get explicit rects inside the room the tab has, and each
+    /// split keeps its own share of the axis, so dragging one divider never
+    /// moves the others and a closed view does not shuffle the rest.
+    fn split_pane(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        node: Node,
+        palette: &Palette,
+        font: &FontId,
+        grid: Grid,
+        cursor_on: bool,
+    ) {
+        match node {
+            Node::Pane(pane) => {
+                // A tree that has lost a leaf to a half-finished repair would
+                // otherwise index past `panes` and panic. Skipping the node
+                // loses one view's drawing for a frame, which is recoverable;
+                // a panic in the middle of the frame is not.
+                if pane >= self.tabs[index].panes.len() {
+                    log::warn!("split tree points at view {pane}, which is gone");
+                    return;
+                }
+                self.terminal_view(ui, index, pane, palette, font, grid, cursor_on);
+            }
+            Node::Split(split) => {
+                let Some((uid, first, second, mut share, stacked)) = self.tabs[index]
+                    .splits
+                    .get(split)
+                    .map(|node| (node.uid, node.first, node.second, node.share, node.stacked))
+                else {
+                    return;
+                };
+                let full = ui.available_rect_before_wrap();
+                let gap = DIVIDER;
+                let axis = if stacked { full.height() } else { full.width() };
+                let usable = (axis - gap).max(2.0);
+                // A pane narrower than twice the minimum has no room to split
+                // into two halves that both clear it, so the floor shrinks with
+                // the axis. Clamping to a fixed 80 would put min above max and
+                // panic as soon as a nested split squeezed the rect.
+                let floor = 80.0f32.min(usable / 2.0);
+                let mut lead = (usable * share.clamp(0.08, 0.92)).clamp(floor, usable - floor);
+
+                // The handle is laid out before the halves so a drag is read on
+                // the same frame the pointer moved, but it is painted last.
+                let handle_rect = if stacked {
+                    Rect::from_min_size(
+                        Pos2::new(full.left(), full.top() + lead),
+                        Vec2::new(full.width(), gap),
+                    )
+                } else {
+                    Rect::from_min_size(
+                        Pos2::new(full.left() + lead, full.top()),
+                        Vec2::new(gap, full.height()),
+                    )
+                };
+                let handle = ui.interact(
+                    handle_rect,
+                    ui.id().with(("split-handle", uid)),
+                    Sense::click_and_drag(),
+                );
+                if handle.dragged() {
+                    if let Some(pos) = handle.interact_pointer_pos() {
+                        let moved = if stacked {
+                            pos.y - full.top()
+                        } else {
+                            pos.x - full.left()
+                        };
+                        lead = (moved - gap / 2.0).clamp(floor, usable - floor);
+                        share = lead / usable;
+                        if let Some(node) = self.tabs[index].splits.get_mut(split) {
+                            node.share = share;
+                        }
+                    }
+                }
+                if handle.hovered() || handle.dragged() {
+                    ui.ctx().set_cursor_icon(if stacked {
+                        egui::CursorIcon::ResizeVertical
+                    } else {
+                        egui::CursorIcon::ResizeHorizontal
+                    });
+                }
+
+                let (a, b) = if stacked {
+                    (
+                        Rect::from_min_size(full.min, Vec2::new(full.width(), lead)),
+                        Rect::from_min_size(
+                            Pos2::new(full.left(), full.top() + lead + gap),
+                            Vec2::new(full.width(), (full.height() - lead - gap).max(0.0)),
+                        ),
+                    )
+                } else {
+                    (
+                        Rect::from_min_size(full.min, Vec2::new(lead, full.height())),
+                        Rect::from_min_size(
+                            Pos2::new(full.left() + lead + gap, full.top()),
+                            Vec2::new((full.width() - lead - gap).max(0.0), full.height()),
+                        ),
+                    )
+                };
+                let down = egui::Layout::top_down(egui::Align::Min);
+                // Each half is laid out top-down inside the rect it was given,
+                // whatever the split's own orientation: the rects decide where
+                // the halves sit, the layout only decides how a pane stacks its
+                // own header above its grid.
+                crate::ui::fill_rect(ui, a, down, |ui| {
+                    self.split_pane(ui, index, first, palette, font, grid, cursor_on);
+                });
+                crate::ui::fill_rect(ui, b, down, |ui| {
+                    self.split_pane(ui, index, second, palette, font, grid, cursor_on);
+                });
+                // Advance past the whole block, so the next widget in this
+                // layout starts below (or beside) the split, not inside it.
+                ui.advance_cursor_after_rect(full);
+
+                let painter = ui.painter();
+                let line = if stacked {
+                    egui::Stroke::new(1.0, theme::border(ui))
+                } else {
+                    egui::Stroke::new(1.0, theme::border(ui))
+                };
+                if handle.hovered() || handle.dragged() {
+                    painter.rect_filled(handle_rect, CornerRadius::ZERO, theme::accent_dim(ui));
+                } else if stacked {
+                    painter.hline(handle_rect.x_range(), handle_rect.center().y, line);
+                } else {
+                    painter.vline(handle_rect.center().x, handle_rect.y_range(), line);
+                }
+            }
+        }
+    }
+
+    /// One view of one tab: the grid, and what a right click on it offers.
+    fn terminal_view(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        pane: usize,
+        palette: &Palette,
+        font: &FontId,
+        grid: Grid,
+        cursor_on: bool,
+    ) {
+        // The server can repaint the palette through OSC 4/10/11/12.
+        let mut zoom_request = 0i32;
+        let palette = self.tabs[index].panes[pane]
+            .emu
+            .lock()
+            .unwrap()
+            .effective_palette(palette);
+        let style = TermStyle {
+            font: font.clone(),
+            grid,
+            palette: &palette,
+            cursor_on,
+            pad: 10.0,
+            radius: 11.0,
+            border: theme::border(ui),
+            report_input: self.tabs[index].broadcast,
+            copy_on_select: self.store.config.copy_on_select,
+            right_click_paste: self.store.config.right_click_paste,
+        };
+        let status = self.tabs[index].panes[pane]
+            .status
+            .lock()
+            .unwrap()
+            .clone();
+        let notice = closed_notice(ui, &status, false);
+        let focused = self.tabs[index].focused == pane;
+        // How many views the tab shows decides whether this one is marked out
+        // as one view among several, with a chip that closes just this view.
+        let split = self.tabs[index].panes.len() > 1;
+        let tab = &mut self.tabs[index];
+        let view = &mut tab.panes[pane];
+        // Each shell owns its focus/IME identity even when tabs share a pane.
+        let (out, response) = ui
+            .push_id(Arc::as_ptr(&view.emu), |ui| {
+                term_widget::show(
+                    ui,
+                    &view.emu,
+                    &view.backend,
+                    &mut view.view,
+                    &style,
+                    notice.as_ref(),
+                )
+            })
+            .inner;
+
+        // The chip that names this view and closes it floats over the grid, so
+        // it costs the terminal none of its rows. Its hit target is registered
+        // after the grid, so a click there closes the view instead of moving
+        // the cursor.
+        let mut close_view = false;
+        if split {
+            let well = response.rect;
+            let close = ui
+                .interact(
+                    pane_close_rect(well),
+                    ui.id().with(("pane-close", view.uid)),
+                    Sense::click(),
+                )
+                .on_hover_text(t!("Close view"))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if close.clicked() {
+                close_view = true;
+            }
+            // While input is broadcast the whole tab is outlined in the warning
+            // tone, so nobody keeps typing into four shells by accident.
+            let broadcasting = tab.broadcast;
+            let (warn, accent) = (theme::tones(ui).1, theme::accent(ui));
+            pane_overlay(
+                ui,
+                well,
+                if broadcasting { warn } else { accent },
+                focused,
+                &(pane + 1).to_string(),
+                status_tone(ui, &status),
+                &close,
+            );
+            if broadcasting {
+                response.clone().on_hover_text(t!(
+                    "What you type here is sent to every view of this tab"
+                ));
+            }
+        }
+
+        if close_view {
+            self.close_view(index, pane);
+            return;
+        }
+
+        if let Some((rows, cols)) = out.resized {
+            if let Some(backend) = view.backend.lock().unwrap().as_ref() {
+                backend.resize(rows, cols);
+            }
+        }
+        if let Some(text) = out.copy {
+            ui.ctx().copy_text(text);
+        }
+        if out.zoom != 0 {
+            // The font size is a setting, not a per-view value: every view and
+            // every future shell uses it, which is what a user changing it
+            // means. Deferred to the end of the function, where the tab borrow
+            // has ended and `self` is free again.
+            zoom_request = out.zoom;
+        }
+        let (resize, osc52) = {
+            let mut emu = view.emu.lock().unwrap();
+            (emu.pending_resize.take(), emu.clipboard_request.take())
+        };
+        if let Some((rows, cols)) = resize {
+            if let Some(backend) = view.backend.lock().unwrap().as_ref() {
+                backend.resize(rows, cols);
+            }
+        }
+        if let Some(text) = osc52 {
+            ui.ctx().copy_text(text);
+        }
+
+        let bell = view.emu.lock().unwrap().bell;
+        if bell != view.bell_seen {
+            view.bell_seen = bell;
+            view.flash = ui.input(|i| i.time);
+        }
+        // The other views' shells, gathered while `view` is still borrowed:
+        // the send below happens after its last use, so the borrow can end.
+        let broadcast_to: Vec<Arc<Mutex<Option<Backend>>>> = if tab.broadcast && !out.typed.is_empty()
+        {
+            tab.panes
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != pane)
+                .map(|(_, other)| other.backend.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Broadcast: the bytes this view just typed go to every other view's
+        // shell as well, so one command runs everywhere at once. The other
+        // views are told to send the same keys, but their screens are not
+        // written to here - each shell echoes back what it receives, which is
+        // what keeps every view honest about its own state.
+        for backend in broadcast_to {
+            if let Some(backend) = backend.lock().unwrap().as_ref() {
+                backend.send(out.typed.clone());
+            }
+        }
+
+        // A click anywhere in a view makes it the one the keyboard talks to.
+        if response.clicked() && !focused {
+            self.tabs[index].focused = pane;
+        }
+
+        let was_open = response.context_menu_opened();
+        // With right-click-paste on, a plain right click pastes and must not
+        // also raise the menu; Shift+right-click is how the menu is reached
+        // then, which is the bargain the setting makes.
+        let menu_allowed = !self.store.config.right_click_paste
+            || ui.input(|i| i.modifiers.shift);
+        let action = if menu_allowed {
+            terminal_context_menu(&response, split)
+        } else {
+            None
+        };
+        if was_open && !response.context_menu_opened() {
+            self.tabs[index].panes[pane].view.want_focus = true;
+            ui.ctx().request_repaint();
+        }
+        if let Some(action) = action {
+            self.tabs[index].focused = pane;
+            self.apply_terminal_menu_action(ui.ctx(), index, pane, action);
+            return;
+        }
+
+        // Last, because starting the shell over replaces the screen this frame
+        // is still drawing.
+        if zoom_request != 0 {
+            self.zoom_font(zoom_request);
+        }
+        if out.restart {
+            self.restart_tab(index);
+        }
+    }
+
+    /// The find bar over the focused terminal: a needle, a match count and
+    /// previous/next/close.
+    fn find_bar(&mut self, ui: &mut Ui, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(find) = tab.find.as_mut() else {
+            return;
+        };
+        let pane = tab.focused.min(tab.panes.len().saturating_sub(1));
+        let emu = tab.panes[pane].emu.clone();
+        let mut close = false;
+        let mut step = None;
+        egui::Frame::new()
+            .fill(ui.visuals().window_fill)
+            .stroke((1.0, theme::border(ui)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut find.needle)
+                            .desired_width(200.0)
+                            .hint_text(t!("Find")),
+                    );
+                    // The bar takes the keyboard as soon as it opens, so the
+                    // needle can be typed without reaching for the mouse.
+                    if find.current.is_none() && find.needle.is_empty() && !field.has_focus() {
+                        field.request_focus();
+                    }
+                    let (total, current) = find.refresh(&mut emu.lock().unwrap());
+                    let label = match current {
+                        Some(index) if total > 0 => t!("{0} of {1}", index + 1, total),
+                        _ => t!("No matches").to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size(11.5)
+                            .color(theme::muted(ui)),
+                    );
+                    if ui
+                        .add_enabled(total > 0, egui::Button::new("\u{2191}"))
+                        .on_hover_text(t!("Previous match"))
+                        .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if ui
+                        .add_enabled(total > 0, egui::Button::new("\u{2193}"))
+                        .on_hover_text(t!("Next match"))
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                    if theme::ghost(ui, "\u{2715}")
+                        .on_hover_text(t!("Close"))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(forward) = step {
+            if let Some(find) = self.tabs[index].find.as_mut() {
+                find.step(&mut emu.lock().unwrap(), forward);
+            }
+        }
+        if close {
+            self.tabs[index].find = None;
+            let pane = self.tabs[index]
+                .focused
+                .min(self.tabs[index].panes.len().saturating_sub(1));
+            self.tabs[index].panes[pane].view.want_focus = true;
+        }
+    }
+
+    /// Open the find bar on the tab on screen, or close it if it is already
+    /// open.
+    fn toggle_find(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.find.is_some() {
+            tab.find = None;
+            return;
+        }
+        tab.find = Some(Find::new());
+        let pane = tab.focused.min(tab.panes.len().saturating_sub(1));
+        tab.panes[pane].view.want_focus = false;
+    }
+
+    fn browser_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
+        let conn = self.tabs[index].conn.lock().unwrap().clone();
+        let status = self.tabs[index].status.lock().unwrap().clone();
+        if let Some(browser) = self.ensure_browser(index) {
+            if conn.is_none() {
+                let (muted, accent) = (theme::muted(ui), theme::accent(ui));
+                theme::card_with(ui, 10).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(
+                            egui::RichText::new(t!("SFTP browser - {0}", status.label()))
+                                .size(12.0)
+                                .color(if status.is_live() { muted } else { accent }),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            browser.ui(ui, conn.as_ref(), queue);
+            if browser.swap_side {
+                browser.swap_side = false;
+                self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// The tab's browser, created on first use and seeded from the settings.
+    fn ensure_browser(&mut self, index: usize) -> Option<&mut Browser> {
+        if self.tabs[index].browser.is_none() {
+            let mut browser = Browser::new();
+            browser.follow_cwd = self.store.config.sftp_follow_cwd;
+            self.tabs[index].browser = Some(browser);
+        }
+        self.tabs[index].browser.as_mut()
+    }
+
+    /// Feed the browser the focused view's latest reported directory, and walk
+    /// it there when follow mode is on and a new one arrived. Kept out of
+    /// `terminal_view` so the two never hold the tab at the same time.
+    ///
+    /// Follow mode belongs to the docked browser, which belongs to the tab, so
+    /// it follows the view the keyboard is in: switching views is how the user
+    /// says which shell the file pane should track.
+    fn follow_cwd_tick(&mut self, index: usize) {
+        let pane = self.tabs[index].focused;
+        let (osc7_cwd, osc7_tick) = {
+            let emu = self.tabs[index].panes[pane].emu.lock().unwrap();
+            (emu.cwd.clone(), emu.cwd_tick)
+        };
+        let running = self.tabs[index].panes[pane]
+            .status
+            .lock()
+            .unwrap()
+            .is_live();
+        // Shells that never send OSC 7 are still followed: poll /proc over the
+        // same connection every two seconds while follow mode is on.
+        let wants_probe = osc7_tick == 0
+            && running
+            && self.tabs[index].show_browser
+            && self.tabs[index].follow_cwd_enabled();
+        if wants_probe {
+            self.poll_probed_cwd(index, pane);
+        }
+        let cwd = osc7_cwd.or_else(|| self.tabs[index].panes[pane].probed_cwd.clone());
+        let reported = osc7_tick > 0 || self.tabs[index].panes[pane].probed_cwd.is_some();
+
+        // Everything the browser borrow will need is read before it opens:
+        // one mutable borrow of the tab, taken once, for the whole block.
+        let tab = &mut self.tabs[index];
+        let stale =
+            osc7_tick != tab.panes[pane].osc7_seen || cwd != tab.panes[pane].probed_cwd;
+        if osc7_tick != tab.panes[pane].osc7_seen {
+            tab.panes[pane].osc7_seen = osc7_tick;
+        }
+        let follow = stale && tab.show_browser && tab.follow_cwd_enabled();
+        let conn = if follow {
+            tab.conn.lock().unwrap().clone()
+        } else {
+            None
+        };
+        if let Some(browser) = tab.browser.as_mut() {
+            browser.set_follow_context(cwd.clone(), reported);
+            if follow {
+                if let (Some(cwd), Some(conn)) = (cwd, conn) {
+                    browser.follow(&conn, cwd);
+                }
+            }
+        }
+    }
+
+    /// Ask the connection where one view's shell is, at most every 2 s.
+    /// The answer lands in that view's `probed_cwd` on a later frame.
+    fn poll_probed_cwd(&mut self, index: usize, pane: usize) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        // An answer from the probe spawned on an earlier frame, if it is in.
+        if let Some(rx) = self.tabs[index].panes[pane].probe_rx.as_mut() {
+            if let Ok(Some(cwd)) = rx.try_recv() {
+                self.tabs[index].panes[pane].probe_rx = None;
+                self.tabs[index].panes[pane].probed_cwd = Some(cwd);
+                return;
+            }
+            return; // still in flight
+        }
+        self.tabs[index].panes[pane].probe_rx = None;
+        let now = std::time::Instant::now();
+        if self.tabs[index].panes[pane]
+            .probed_at
+            .is_some_and(|at| now.duration_since(at) < INTERVAL)
+        {
+            return;
+        }
+        self.tabs[index].panes[pane].probed_at = Some(now);
+        let Some(conn) = self.tabs[index].conn.lock().unwrap().clone() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.tabs[index].panes[pane].probe_rx = Some(rx);
+        self.runtime.clone().spawn(async move {
+            let cwd = conn.probe_cwd().await;
+            let _ = tx.send(cwd);
+        });
+    }
+
+    fn scp_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
+        let conn = self.tabs[index].conn.lock().unwrap().clone();
+        let status = self.tabs[index].status.lock().unwrap().clone();
+        let session = self.tabs[index].session.clone();
+        let (good, warn, bad, idle) = theme::tones(ui);
+        let (muted, accent) = (theme::muted(ui), theme::accent(ui));
+        let color = match &status {
+            Status::Running => good,
+            Status::Connecting => warn,
+            Status::Idle => idle,
+            Status::Failed(_) => bad,
+            Status::Closed(_) => idle,
+        };
+        theme::card_with(ui, 10).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                theme::dot(ui, color);
+                ui.label(
+                    egui::RichText::new(t!("SCP"))
+                        .size(12.5)
+                        .strong()
+                        .color(accent),
+                );
+                ui.label(egui::RichText::new(status.label()).size(12.0).color(color));
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(session.target())
+                        .size(12.0)
+                        .color(muted),
+                );
+                ui.label(
+                    egui::RichText::new(match session.scp_direction {
+                        crate::config::ScpDirection::Download => t!("Download"),
+                        crate::config::ScpDirection::Upload => t!("Upload"),
+                    })
+                    .size(12.0)
+                    .color(muted),
+                );
+                if !session.remote_path.is_empty() {
+                    ui.monospace(session.remote_path);
+                }
+                if !session.local_path.is_empty() {
+                    ui.monospace(session.local_path);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        let jobs = self.queue.jobs();
+        if jobs.is_empty() {
+            ui.weak(t!("Nothing queued"));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for job in jobs {
+                    let state = job.snapshot();
+                    theme::meter(
+                        ui,
+                        state.percent() / 100.0,
+                        190.0,
+                        format!("{} {}", job.direction.arrow(), state.current),
+                        accent,
+                    );
+                }
+            });
+        }
+        if conn.is_none() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0));
+                ui.label(
+                    egui::RichText::new(t!("connecting..."))
+                        .size(12.0)
+                        .color(theme::muted(ui)),
+                );
+            });
+        }
+        ui.separator();
+        self.browser_pane(ui, index, queue);
+    }
+    fn welcome(&mut self, ui: &mut Ui) {
+        let v = ui.visuals();
+        let (raised, border, hover, muted, text) = (
+            v.window_fill,
+            v.widgets.noninteractive.bg_stroke.color,
+            v.widgets.hovered.weak_bg_fill,
+            theme::muted(ui),
+            v.text_color(),
+        );
+        // The card is a fixed width, so it has to be pushed to the middle of
+        // the panel by hand: a left-to-right layout would otherwise park it
+        // against the sidebar.
+        let full = ui.available_width();
+        let width = full.min(600.0);
+        let indent = ((full - width) / 2.0).max(0.0);
+
+        let mut action: Option<u8> = None;
+        let rows: [(&str, &str, &str); 2] = [
+            (
+                "\u{1f5a5}",
+                t!("New SSH session"),
+                t!("Host, credentials and terminal options"),
+            ),
+            (
+                "\u{2699}",
+                t!("Settings"),
+                t!("Appearance, terminal and defaults"),
+            ),
+        ];
+        // The card is content-sized, so its height is known up front and the
+        // whole block - card plus the hint line - can be centred.
+        let card_h =
+            36.0 + 44.0 + 18.0 + rows.len() as f32 * 58.0 + (rows.len() as f32 - 1.0) * 8.0;
+        let slack = (ui.available_height() - card_h - 46.0).max(0.0) / 2.0;
+        ui.add_space(slack.max(12.0));
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, card_h),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(raised)
+                        .stroke((1.0, border))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(width - 36.0);
+                            ui.horizontal(|ui| {
+                                theme::logo(ui, 44.0);
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(t!("myterm"))
+                                                .size(22.0)
+                                                .strong()
+                                                .color(text),
+                                        );
+                                        let version = format!("v{}", crate::config::APP_VERSION);
+                                        theme::badge(ui, &version, muted, hover);
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(t!("SSH / SFTP client"))
+                                            .size(12.5)
+                                            .color(muted),
+                                    );
+                                });
+                            });
+                            ui.add_space(18.0);
+                            for (index, (glyph, title, detail)) in rows.iter().enumerate() {
+                                if welcome_row(ui, width - 36.0, glyph, title, detail) {
+                                    action = Some(index as u8);
+                                }
+                                if index + 1 < rows.len() {
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        });
+                },
+            );
+        });
+
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let hint = if self.store.sessions.is_empty() {
+                t!("No saved sessions").to_string()
+            } else {
+                t!("{0} saved session(s)", self.store.sessions.len())
+            };
+            ui.label(egui::RichText::new(hint).size(12.0).color(muted));
+        });
+
+        match action {
+            Some(0) => {
+                let session = self.store.config.new_session(Protocol::Ssh);
+                self.editor = Some(
+                    dialogs::SessionEditor::new(session, t!("New session"))
+                        .with_store_passwords(self.store.config.store_passwords),
+                );
+                self.editor_index = None;
+            }
+            Some(1) => self.show_settings = true,
+            _ => {}
+        }
+    }
+}
+
+/// The version, kept out of the way in a corner.
+fn version_label(ui: &mut Ui, color: Color32) {
+    ui.label(
+        egui::RichText::new(format!("v{}", crate::config::APP_VERSION))
+            .size(11.0)
+            .color(color),
+    );
+}
+
+/// A session name made safe to use as a file name.
+///
+/// Session names are free text - Chinese, slashes, colons - and a name that
+/// contains a slash would either fail to write or land in a directory the user
+/// did not choose. Everything outside a conservative set becomes a dash.
+fn sanitize_for_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '.']).to_string();
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+/// `20261129-105412`, in local time, for a file name.
+fn timestamp_for_filename() -> String {
+    let now = std::time::SystemTime::now();
+    let since = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Local time without a timezone database: the offset the OS reports now.
+    let local = local_offset_seconds();
+    let secs = since as i64 + local;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// The local UTC offset in seconds, read from `date +%z` where it is available.
+///
+/// A timezone database is a heavy dependency for one timestamp; asking the
+/// system costs a process launch, once per export.
+fn local_offset_seconds() -> i64 {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let text = text.trim();
+            if text.len() == 5 {
+                let sign = if text.starts_with('-') { -1 } else { 1 };
+                let hours: i64 = text[1..3].parse().unwrap_or(0);
+                let minutes: i64 = text[3..5].parse().unwrap_or(0);
+                return sign * (hours * 3600 + minutes * 60);
+            }
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Days since the Unix epoch to a calendar date, the civil-from-days algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Prepend a timestamp to the line each command was typed on.
+///
+/// The buffer is plain text with no record of where a command began, so this
+/// works the other way round: for each command, find its row from the bottom
+/// and put the time before it. Commands are matched from the newest backwards,
+
+/// One tab in the strip: a status light, the title and a close box.
+///
+/// Painted by hand so the selected tab can merge into the panel below it and
+/// the close box can show up only on the tab the pointer is on. The close box
+/// is its own interactable: it lives inside the tab, and egui hands a click to
+/// the box laid out last under the pointer, which is the only way to tell the
+/// two apart. A press origin will not do - egui clears it the moment the
+/// button is released, so the very frame a click is reported has no origin.
+fn tab_button(
+    ui: &mut Ui,
+    label: &str,
+    dot: Color32,
+    selected: bool,
+    index: usize,
+    views: usize,
+) -> (Response, Response) {
+    let v = ui.visuals();
+    let (raised, hover, accent, muted, text) = (
+        v.window_fill,
+        v.widgets.hovered.weak_bg_fill,
+        theme::accent(ui),
+        theme::muted(ui),
+        v.text_color(),
+    );
+    let font = FontId::proportional(12.5);
+    let wanted = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text)
+        .size()
+        .x;
+    let width = (wanted + 58.0).clamp(112.0, 232.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
+    let close = Rect::from_min_size(
+        Pos2::new(rect.right() - 22.0, rect.center().y - 9.0),
+        Vec2::splat(17.0),
+    );
+    let close_button = ui.interact(close, ui.id().with(("tab-close", index)), Sense::click());
+    let lit = response.hovered() || close_button.hovered();
+    let top = egui::CornerRadius {
+        nw: 9,
+        ne: 9,
+        sw: 0,
+        se: 0,
+    };
+    if selected {
+        ui.painter().rect_filled(rect, top, raised);
+    } else if lit {
+        ui.painter().rect_filled(rect.shrink(1.0), top, hover);
+    }
+    if selected {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 7.0, rect.bottom() - 2.5),
+            Vec2::new(rect.width() - 14.0, 2.0),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(1), accent);
+    }
+    ui.painter().circle_filled(
+        Pos2::new(rect.left() + 12.0, rect.center().y - 1.0),
+        3.5,
+        dot,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 22.0, rect.center().y - 1.0),
+        Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        if selected { text } else { muted },
+    );
+    // A tab split into several views says so in its own corner, where the
+    // strip can be scanned without opening anything.
+    if views > 1 {
+        let badge = format!("\u{25ab}{views}");
+        let right = if lit || selected {
+            close.left() - 8.0
+        } else {
+            rect.right() - 8.0
+        };
+        ui.painter().text(
+            Pos2::new(right, rect.center().y - 1.0),
+            Align2::RIGHT_CENTER,
+            badge,
+            FontId::proportional(9.5),
+            muted,
+        );
+    }
+    if lit || selected {
+        if close_button.hovered() {
+            ui.painter().circle_filled(close.center(), 8.5, hover);
+        }
+        ui.painter().text(
+            close.center(),
+            Align2::CENTER_CENTER,
+            "\u{2715}",
+            FontId::proportional(10.5),
+            if close_button.hovered() { text } else { muted },
+        );
+    }
+    (
+        response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(label),
+        close_button
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(t!("Close tab")),
+    )
+}
+
+/// One row of the welcome card: a glyph tile, a title and a one-line pitch.
+///
+/// It is painted rather than built out of widgets so the whole row is a single
+/// hit target, and the accent border only shows when the pointer is on it.
+fn welcome_row(ui: &mut Ui, width: f32, glyph: &str, title: &str, detail: &str) -> bool {
+    let v = ui.visuals();
+    let (border, hover_border, face, hover_face, accent_dim, on_dim, muted, text) = (
+        v.widgets.noninteractive.bg_stroke.color,
+        theme::accent(ui),
+        v.widgets.inactive.weak_bg_fill,
+        v.widgets.hovered.weak_bg_fill,
+        theme::accent_dim(ui),
+        theme::accent(ui),
+        theme::muted(ui),
+        v.text_color(),
+    );
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+    let hovered = response.hovered();
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(11),
+        if hovered { hover_face } else { face },
+        (1.0, if hovered { hover_border } else { border }),
+        StrokeKind::Inside,
+    );
+    let tile = Rect::from_center_size(
+        Pos2::new(rect.left() + 29.0, rect.center().y),
+        Vec2::splat(32.0),
+    );
+    ui.painter()
+        .rect_filled(tile, CornerRadius::same(10), accent_dim);
+    ui.painter().text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(16.0),
+        on_dim,
+    );
+    let x = tile.right() + 13.0;
+    ui.painter().text(
+        Pos2::new(x, rect.center().y - 10.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.0),
+        text,
+    );
+    ui.painter().text(
+        Pos2::new(x, rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(11.5),
+        muted,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(title)
+        .clicked()
+}
+
+/// Turn the stored setting into the language to use right now.
+pub fn resolve_lang(setting: &str) -> Lang {
+    Lang::parse(setting).unwrap_or_else(i18n::detect)
+}
+
+/// Everything the status bar needs, lifted out of the active tab up front so
+/// drawing it never has to hold a borrow of the tab list.
+struct SessionBar {
+    status: Status,
+    size: String,
+    tunnels: usize,
+    target: String,
+    remote: bool,
+    monitor: bool,
+    info: Option<ServerInfo>,
+}
+
+/// The live server read-out: compact pills that stay quiet until a number
+/// is worth worrying about. Host, CPU, memory, traffic, uptime, sessions
+/// and disks, laid out left to right in that order.
+fn monitor_bar(ui: &mut Ui, info: &ServerInfo) {
+    let (good, warn, bad, dim) = theme::tones(ui);
+    let accent = theme::accent(ui);
+    let tone = |percent: f64| {
+        if percent >= 90.0 {
+            bad
+        } else if percent >= 75.0 {
+            warn
+        } else {
+            good
+        }
+    };
+    let load = format!(
+        "load {:.2} / {:.2} / {:.2}",
+        info.load[0], info.load[1], info.load[2]
+    );
+    let note = |ui: &mut Ui, text: String| -> Response {
+        ui.label(egui::RichText::new(text).size(11.5).color(dim))
+    };
+
+    egui::ScrollArea::horizontal()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if !info.hostname.is_empty() {
+                    let mut hover = load.clone();
+                    if !info.kernel.is_empty() {
+                        hover = format!("{}{}\n{}", info.os, info.kernel, hover);
+                    }
+                    ui.label(
+                        egui::RichText::new(info.hostname.clone())
+                            .size(11.5)
+                            .color(accent),
+                    )
+                    .on_hover_text(hover);
+                    ui.separator();
+                }
+                theme::meter(
+                    ui,
+                    (info.cpu / 100.0) as f32,
+                    86.0,
+                    t!("CPU {0}%", format!("{:.0}", info.cpu)),
+                    tone(info.cpu),
+                )
+                .on_hover_text(load);
+                if info.mem_total > 0 {
+                    let percent = info.mem_used as f64 / info.mem_total as f64 * 100.0;
+                    theme::meter(
+                        ui,
+                        (percent / 100.0) as f32,
+                        140.0,
+                        format!(
+                            "{} / {}",
+                            human_size(info.mem_used),
+                            human_size(info.mem_total)
+                        ),
+                        tone(percent),
+                    )
+                    .on_hover_text(t!("{0}% of RAM in use", format!("{:.0}", percent)));
+                }
+                if info.swap_total > 0 {
+                    let percent = info.swap_used as f64 / info.swap_total as f64 * 100.0;
+                    theme::meter(
+                        ui,
+                        (percent / 100.0) as f32,
+                        116.0,
+                        format!(
+                            "swap {} / {}",
+                            human_size(info.swap_used),
+                            human_size(info.swap_total)
+                        ),
+                        tone(percent),
+                    );
+                }
+                ui.separator();
+                note(ui, format!("\u{2191} {}", human_rate(info.tx)))
+                    .on_hover_text(t!("Sent since the previous sample"));
+                note(ui, format!("\u{2193} {}", human_rate(info.rx)))
+                    .on_hover_text(t!("Received since the previous sample"));
+                ui.separator();
+                note(ui, format!("\u{23f1} {}", human_uptime(info.uptime)))
+                    .on_hover_text(t!("Uptime"));
+                ui.separator();
+                if !info.users.is_empty() {
+                    note(ui, format!("\u{1f465} {}", info.users.join(" ")))
+                        .on_hover_text(t!("Logged-in accounts"));
+                    ui.separator();
+                }
+                for disk in &info.disks {
+                    ui.label(
+                        egui::RichText::new(format!("{} {:.0}%", disk.mount, disk.percent))
+                            .size(11.5)
+                            .color(tone(disk.percent)),
+                    )
+                    .on_hover_text(t!(
+                        "{0} free of {1} ({2}% used)",
+                        human_size(disk.free),
+                        human_size(disk.total),
+                        format!("{:.0}", disk.percent)
+                    ));
+                }
+            });
+        });
+}
+fn open_in_file_manager(path: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+// ---------------------------------------------------------------------------
+// Windows and modals
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Everything that floats above the panels.
+    fn dialogs(&mut self, ctx: &Context) {
+        let mut close_transfers = false;
+        let mut close_about = false;
+        egui::Area::new(egui::Id::new("dialogs"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                self.session_editor(ui);
+                self.name_prompt_ui(ui);
+                self.pending_ui(ui);
+                self.confirm_close_ui(ui);
+                self.workspace_runner_ui(ui);
+
+                if self.show_settings {
+                    let mut settings_open = true;
+                    let mut security = false;
+                    let encrypted = self.store.sessions_encrypted();
+                    if dialogs::settings_dialog(
+                        ui,
+                        &mut self.store.config,
+                        &mut settings_open,
+                        encrypted,
+                        &mut security,
+                    ) {
+                        self.dirty = true;
+                    }
+                    if security && (self.store.sessions_writable() || self.store.sessions_locked())
+                    {
+                        self.security = Some(super::security::SecurityDialog::manage(&self.store));
+                    }
+                    if !settings_open {
+                        self.show_settings = false;
+                    }
+                }
+                if self.show_transfers && dialogs::transfers_dialog(ui, &self.queue) {
+                    close_transfers = true;
+                }
+                if self.show_about {
+                    close_about = dialogs::about_dialog(ui);
+                }
+                if self.show_history {
+                    let history = self.history.clone();
+                    // The open flag must live across frames: a local `true`
+                    // reset every frame means the close box only closes the
+                    // window for the frame it was clicked in, and the next
+                    // frame opens it again.
+                    let mut open = self.show_history;
+                    let mut guard = history.lock().unwrap();
+                    let chosen = crate::ui::history_ui::history_window(
+                        ui,
+                        &mut guard,
+                        &mut open,
+                        &mut self.history_query,
+                    );
+                    drop(guard);
+                    if let Some(line) = chosen {
+                        self.insert_history_line(&line);
+                    }
+                    self.show_history = open;
+                }
+            });
+        if close_transfers {
+            self.show_transfers = false;
+        }
+        if close_about {
+            self.show_about = false;
+        }
+
+        if self.security.is_none() && self.store.needs_encryption_prompt() {
+            self.security = super::security::SecurityDialog::initial(&self.store);
+        }
+        if let Some(dialog) = &mut self.security {
+            let was_locked = self.store.sessions_locked();
+            if dialog.show(ctx, &mut self.store) {
+                self.security = None;
+                if was_locked && !self.store.sessions_locked() {
+                    self.editor = None;
+                    self.editor_index = None;
+                }
+                if !self.store.sessions_locked() {
+                    if let Some(startup) = self.deferred_startup.take() {
+                        self.startup(&startup);
+                    }
+                }
+            }
+        }
+        if self.security.is_none() && self.storage_error.is_none() {
+            if let Some(error) = &self.storage_error {
+                let mut dismiss = false;
+                egui::Modal::new(egui::Id::new("storage-error")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.label(error);
+                    if ui.button(t!("OK")).clicked() {
+                        dismiss = true;
+                    }
+                });
+                if dismiss {
+                    self.storage_error = None;
+                }
+            }
+        }
+
+        if self.dirty {
+            if let Err(err) = self.store.save() {
+                log::warn!("saving settings: {err}");
+                self.storage_error = Some(format!(
+                    "{}: {err}",
+                    t!("Could not save settings or sessions")
+                ));
+            }
+            self.dirty = false;
+        }
+    }
+
+    /// Put one command from the history window on the current command line.
+    ///
+    /// Written the way typing it would: backspaces to clear whatever is there,
+    /// then the text. Enter is left to the user, so a command picked from the
+    /// list can still be edited before it runs.
+    fn insert_history_line(&mut self, line: &str) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let pane = tab.pane_mut();
+        let typed = pane.view.line.chars().count();
+        let mut bytes = vec![0x7f; typed];
+        bytes.extend_from_slice(line.as_bytes());
+        pane.view.line.clear();
+        pane.view.line.push_str(line);
+        pane.view.suggesting = false;
+        pane.view.pick = 0;
+        pane.emu.lock().unwrap().scroll_to_bottom();
+        if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
+            backend.send(bytes);
+        }
+    }
+
+    /// Write the command history when the last write is old enough.
+    ///
+    /// Cheaper to lose than the layout - the shell on the far end keeps its own
+    /// history - so this is written every ten seconds rather than on every
+    /// command, and a failed write is a warning rather than a dialog.
+    fn autosave_history(&mut self) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+        let now = std::time::Instant::now();
+        if let Some(last) = self.history_saved {
+            if now.duration_since(last) < INTERVAL {
+                return;
+            }
+        }
+        let history = self.history.lock().unwrap();
+        if let Err(err) = history.save() {
+            log::warn!("saving the command history: {err}");
+        }
+        drop(history);
+        self.history_saved = Some(now);
+    }
+
+    /// Save the window layout when it has changed and the last save is old
+    /// enough, so a crash or a kill still leaves something to restore.
+    ///
+    /// The delay is what makes this affordable: the layout is a small file, but
+    /// writing it on every frame would be a write per keystroke on a busy
+    /// session. Five seconds bounds what a hard kill can lose to the last few
+    /// seconds of arrangement, which is far less than "everything".
+    fn autosave_layout(&mut self, ctx: &Context) {
+        let dir = crate::config::store_dir();
+        self.autosave_layout_into(ctx, &dir);
+    }
+
+    /// The autosave itself, against an explicit directory.
+    ///
+    /// Split from [`Self::autosave_layout`] so a test can drive it without
+    /// touching the user's real layout file, and without setting a
+    /// process-wide environment variable that other tests would see.
+    fn autosave_layout_into(&mut self, ctx: &Context, dir: &std::path::Path) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        if !self.store.config.restore_tabs {
+            return;
+        }
+        // An empty window is never written. A launch that has not restored its
+        // tabs yet looks exactly like a user who closed every tab, and writing
+        // "no tabs" over the layout the user wants back loses it for good. The
+        // cost of the other mistake - a last tab closed just before a crash
+        // comes back once - is far smaller than losing the whole layout.
+        //
+        // This is checked every call, not only on the first frame: the restore
+        // can be delayed behind an unlock prompt, and five seconds later the
+        // first-frame-only guard would have let the empty write through.
+        if self.tabs.is_empty() {
+            self.layout_saved = Some(std::time::Instant::now());
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = self.layout_saved {
+            let wait = INTERVAL.saturating_sub(now.duration_since(last));
+            if !wait.is_zero() {
+                // Wake up when the save is due; otherwise this would only run
+                // when something else happened to repaint.
+                ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        let state = self.window_state();
+        let signature = layout_signature(&state);
+        if signature == self.layout_signature && self.layout_saved.is_some() {
+            self.layout_saved = Some(now);
+            return;
+        }
+        match state.save_to(dir) {
+            Ok(()) => {
+                self.layout_signature = signature;
+                self.layout_saved = Some(now);
+            }
+            Err(err) => log::warn!("saving the window layout: {err}"),
+        }
+    }
+
+    fn workspace_runner_ui(&mut self, ctx: &Context) {
+        let Some(runner) = &self.workspace_runner else {
+            return;
+        };
+        let data = runner.data.clone();
+        let mut close = false;
+        egui::Modal::new(egui::Id::new("workspace-runner")).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.heading(t!("Run on client"));
+            let mut start = None;
+            {
+                let mut state = data.lock().unwrap();
+                ui.label(t!("Command"));
+                ui.add_enabled(
+                    !state.running,
+                    egui::TextEdit::singleline(&mut state.command).hint_text("python src/main.py"),
+                );
+                ui.label(t!("Working directory (relative to shared folder)"));
+                ui.add_enabled(
+                    !state.running,
+                    egui::TextEdit::singleline(&mut state.cwd).hint_text("."),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(t!("Timeout (seconds)"));
+                    ui.add_enabled(
+                        !state.running,
+                        egui::DragValue::new(&mut state.timeout_secs).range(1..=3600),
+                    );
+                    if ui
+                        .add_enabled(
+                            !state.running && !state.command.trim().is_empty(),
+                            egui::Button::new(t!("Run")),
+                        )
+                        .clicked()
+                    {
+                        state.error = None;
+                        state.stdout.clear();
+                        state.stderr.clear();
+                        state.status = t!("starting...").to_string();
+                        state.running = true;
+                        start =
+                            Some((state.command.clone(), state.cwd.clone(), state.timeout_secs));
+                    }
+                    if ui.button(t!("Close")).clicked() && !state.running {
+                        close = true;
+                    }
+                });
+                if let Some(error) = &state.error {
+                    ui.colored_label(Color32::YELLOW, error);
+                }
+                if !state.status.is_empty() {
+                    ui.label(format!(
+                        "{} {}",
+                        state.status,
+                        state
+                            .exit_code
+                            .map(|code| format!("(exit {code})"))
+                            .unwrap_or_default()
+                    ));
+                }
+                ui.columns(2, |columns| {
+                    columns[0].label(t!("Output"));
+                    columns[0].add(
+                        egui::TextEdit::multiline(&mut state.stdout)
+                            .desired_rows(12)
+                            .interactive(false),
+                    );
+                    columns[1].label(t!("Errors"));
+                    columns[1].add(
+                        egui::TextEdit::multiline(&mut state.stderr)
+                            .desired_rows(12)
+                            .interactive(false),
+                    );
+                });
+            }
+            if let Some((command, cwd, timeout)) = start {
+                let conn = runner.conn.clone();
+                let repaint = ctx.clone();
+                let state = data.clone();
+                tokio::spawn(async move {
+                    let result = conn.run_workspace(&command, &cwd, timeout).await;
+                    match result {
+                        Ok(id) => {
+                            state.lock().unwrap().job_id = Some(id);
+                            loop {
+                                match conn.workspace_job(id).await {
+                                    Ok(value) => {
+                                        let done = value
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("failed")
+                                            != "running";
+                                        let mut current = state.lock().unwrap();
+                                        current.status = value
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("failed")
+                                            .into();
+                                        current.stdout = value
+                                            .get("stdout")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .into();
+                                        current.stderr = value
+                                            .get("stderr")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .into();
+                                        current.exit_code = value
+                                            .get("exit_code")
+                                            .and_then(Value::as_i64)
+                                            .map(|v| v as i32);
+                                        if done {
+                                            current.running = false;
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        state.lock().unwrap().error = Some(format!("{error:#}"));
+                                        state.lock().unwrap().running = false;
+                                        break;
+                                    }
+                                }
+                                repaint.request_repaint();
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            }
+                        }
+                        Err(error) => {
+                            state.lock().unwrap().error = Some(format!("{error:#}"));
+                            state.lock().unwrap().running = false;
+                        }
+                    }
+                    repaint.request_repaint();
+                });
+            }
+        });
+        if close {
+            self.workspace_runner = None;
+        }
+    }
+    fn session_editor(&mut self, ui: &mut Ui) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        match editor.show(ui) {
+            dialogs::EditorOutcome::Keep => {}
+            dialogs::EditorOutcome::Save(session) => {
+                if !self.store.sessions_writable() {
+                    self.storage_error = Some(
+                        t!("Session is temporary because sessions.toml is locked or unreadable")
+                            .into(),
+                    );
+                }
+                match self.editor_index {
+                    Some(index) => {
+                        if let Some(existing) = self.store.sessions.get_mut(index) {
+                            *existing = session;
+                        }
+                    }
+                    None => self.store.sessions.push(session),
+                }
+                self.editor = None;
+                self.editor_index = None;
+                self.dirty = true;
+            }
+            dialogs::EditorOutcome::Cancel => {
+                self.editor = None;
+                self.editor_index = None;
+            }
+        }
+    }
+
+    fn name_prompt_ui(&mut self, ui: &mut Ui) {
+        let Some(prompt) = &mut self.name_prompt else {
+            return;
+        };
+        let title = prompt.title.clone();
+        let mut ok = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::new("name-prompt"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(t!("Name:"));
+                    let field =
+                        ui.add_sized([230.0, 0.0], egui::TextEdit::singleline(&mut prompt.value));
+                    if !field.has_focus() {
+                        field.request_focus();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        ok = true;
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, t!("OK")).clicked() {
+                        ok = true;
+                    }
+                    if ui.button(t!("Cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel || !open {
+            self.name_prompt = None;
+            return;
+        }
+        if !ok {
+            return;
+        }
+
+        let Some(done) = self.name_prompt.take() else {
+            return;
+        };
+        let value = done.value.trim().to_string();
+        match done.kind {
+            NameKind::NewFolder => {
+                let mut session = self.store.config.new_session(Protocol::Ssh);
+                session.folder = value;
+                self.editor = Some(
+                    dialogs::SessionEditor::new(session, t!("New session"))
+                        .with_store_passwords(self.store.config.store_passwords),
+                );
+                self.editor_index = None;
+            }
+            NameKind::RenameFolder(old) => {
+                if !value.is_empty() && value != old {
+                    self.store.rename_folder(&old, &value);
+                    self.dirty = true;
+                }
+            }
+            NameKind::RenameTab(index) => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    // An empty name hands the tab back to its session's name.
+                    tab.title_override = (!value.is_empty()).then_some(value);
+                }
+            }
+        }
+    }
+    /// The credential / host-key question the engine is waiting on.
+    fn pending_ui(&mut self, ui: &mut Ui) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let answer = match &pending.request.challenge {
+            Challenge::HostKey(info) => {
+                let info = info.clone();
+                dialogs::host_key_dialog(ui, &info).map(Reply::TrustKey)
+            }
+            other => {
+                let other = other.clone();
+                dialogs::challenge_dialog(ui, &other, &mut pending.buffer)
+            }
+        };
+        if let Some(reply) = answer {
+            let pending = self.pending.take().expect("pending just checked");
+            let _ = pending.request.reply.send(reply);
+        }
+    }
+
+    fn confirm_close_ui(&mut self, ui: &mut Ui) {
+        let Some(index) = self.confirm_close else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+        let mut open = true;
+        egui::Window::new(t!("Close this session?"))
+            .id(egui::Id::new("confirm-close"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(300.0);
+                ui.label(t!("The connection is still open. Close the tab anyway?"));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::danger(ui, t!("Close")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(t!("Keep")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if let Some(yes) = decision {
+            self.confirm_close = None;
+            if yes {
+                self.close_tab(index);
+            }
+        } else if !open {
+            self.confirm_close = None;
+        }
+    }
+
+    fn apply_terminal_menu_action(
+        &mut self,
+        ctx: &Context,
+        index: usize,
+        pane: usize,
+        action: TerminalMenuAction,
+    ) {
+        match action {
+            TerminalMenuAction::Copy => self.copy_selection_of(index, ctx),
+            TerminalMenuAction::Paste => self.paste_into(index),
+            TerminalMenuAction::SelectAll => {
+                if let Some(view) = self.tabs.get_mut(index).and_then(|tab| tab.panes.get_mut(pane))
+                {
+                    let (rows, cols) = view.emu.lock().unwrap().size();
+                    view.view.selection = Some(term_widget::Selection {
+                        start: (0, 0),
+                        end: (rows.saturating_sub(1), cols.saturating_sub(1)),
+                    });
+                }
+            }
+            TerminalMenuAction::ScrollToBottom => {
+                if let Some(view) = self.tabs[index].panes.get(pane) {
+                    view.emu.lock().unwrap().scroll_to_bottom();
+                }
+            }
+            TerminalMenuAction::Find => {
+                self.active = index;
+                self.toggle_find();
+            }
+            TerminalMenuAction::ToggleBrowser => self.toggle_browser_for(index),
+            TerminalMenuAction::CloseTab => self.close_tab(index),
+            TerminalMenuAction::CloseView => self.close_view(index, pane),
+            TerminalMenuAction::CloseOtherViews => self.close_other_views(index, pane),
+            TerminalMenuAction::CloseViewsAfter => self.close_views_after(index, pane),
+            TerminalMenuAction::SplitRight => self.split_tab(index, false),
+            TerminalMenuAction::SplitDown => self.split_tab(index, true),
+            TerminalMenuAction::ToggleBroadcast => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.broadcast = !tab.broadcast;
+                }
+            }
+            TerminalMenuAction::Reconnect => self.restart_tab(index),
+            TerminalMenuAction::CopyConnection => {
+                if let Some(tab) = self.tabs.get(index) {
+                    if let Some(text) = connection_string(&tab.session) {
+                        ctx.copy_text(text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `ssh` command line that opens the tab's session from a shell.
+///
+/// Only the parts a shell needs to reproduce the connection belong here: the
+/// password and the key file stay in the application, which is where the user
+/// put them. Every value is quoted, because a host or user name can arrive from
+/// `--host` on the command line and a copied line is one paste away from
+/// running whatever it contains.
+fn connection_string(session: &Session) -> Option<String> {
+    if !session.protocol.is_remote() {
+        return None;
+    }
+    let host = session.host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let mut line = String::from("ssh ");
+    if session.port != 22 {
+        line.push_str(&format!("-p {} ", session.port));
+    }
+    if !session.private_key.trim().is_empty() {
+        line.push_str(&format!("-i {} ", shell_quote(session.private_key.trim())));
+    }
+    let user = session.username.trim();
+    let target = if user.is_empty() {
+        shell_quote(host)
+    } else {
+        shell_quote(&format!("{user}@{host}"))
+    };
+    line.push_str(&target);
+    Some(line)
+}
+
+/// Quote one argument for a POSIX shell only when it needs it.
+fn shell_quote(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_-./:@%+=".contains(ch));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalMenuAction {
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    ScrollToBottom,
+    ToggleBrowser,
+    CopyConnection,
+    Reconnect,
+    SplitRight,
+    SplitDown,
+    ToggleBroadcast,
+    CloseView,
+    CloseOtherViews,
+    CloseViewsAfter,
+    CloseTab,
+}
+
+fn terminal_context_menu(response: &egui::Response, split: bool) -> Option<TerminalMenuAction> {
+    let mut action = None;
+    response.context_menu(|ui| {
+        for (index, group) in [
+            vec![
+                (t!("Copy\tCtrl+Shift+C"), TerminalMenuAction::Copy),
+                (t!("Paste\tCtrl+Shift+V"), TerminalMenuAction::Paste),
+            ],
+            vec![
+                (t!("Select all"), TerminalMenuAction::SelectAll),
+                (
+                    t!("Find in terminal\tCtrl+Shift+G"),
+                    TerminalMenuAction::Find,
+                ),
+                (t!("Scroll to bottom"), TerminalMenuAction::ScrollToBottom),
+            ],
+            vec![
+                (
+                    t!("Toggle SFTP browser\tCtrl+Shift+B"),
+                    TerminalMenuAction::ToggleBrowser,
+                ),
+                (t!("Reconnect\tCtrl+Shift+R"), TerminalMenuAction::Reconnect),
+                (
+                    t!("Copy SSH connection"),
+                    TerminalMenuAction::CopyConnection,
+                ),
+            ],
+            vec![
+                (
+                    t!("Split right\tCtrl+Shift+D"),
+                    TerminalMenuAction::SplitRight,
+                ),
+                (
+                    t!("Split down\tCtrl+Shift+E"),
+                    TerminalMenuAction::SplitDown,
+                ),
+                (
+                    t!("Broadcast input\tCtrl+Shift+I"),
+                    TerminalMenuAction::ToggleBroadcast,
+                ),
+            ],
+            vec![
+                (
+                    t!("Close view\tCtrl+Shift+X"),
+                    TerminalMenuAction::CloseView,
+                ),
+                (
+                    t!("Close other views"),
+                    TerminalMenuAction::CloseOtherViews,
+                ),
+                (
+                    t!("Close views to the right"),
+                    TerminalMenuAction::CloseViewsAfter,
+                ),
+            ],
+            vec![(
+                t!("Close tab\tCtrl+Shift+W"),
+                TerminalMenuAction::CloseTab,
+            )],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                ui.separator();
+            }
+            for (label, item) in group {
+                // A tab with one view has nothing to close separately.
+                if !split && matches!(item, TerminalMenuAction::CloseView) {
+                    continue;
+                }
+                if ui.button(label).clicked() {
+                    action = Some(item);
+                    ui.close();
+                }
+            }
+        }
+    });
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn jumpserver_handoff_adds_selected_tabs_and_restores_existing_window() {
+        use super::*;
+        use crate::instance::{Instance, Launch};
+        use crate::startup::Args;
+        use clap::Parser;
+
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let name = format!(r"\\.\pipe\myterm-ui-test-{}", std::process::id());
+        let Launch::Window(instance) =
+            Instance::start_at(&name, &Args::try_parse_from(["myterm"]).unwrap()).unwrap()
+        else {
+            panic!("expected a window")
+        };
+        app = app.with_instance(instance);
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let original = app.tabs[0].emu.clone();
+        // This reserved local port is not accepting connections; the test
+        // exercises tab creation without contacting an external SSH server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = format!("--port={}", listener.local_addr().unwrap().port());
+        for sftp in [false, true] {
+            let mut argv = vec![
+                "myterm",
+                "--jumpserver",
+                "--host=127.0.0.1",
+                &port,
+                "--username=JMS-test",
+                "--password=temporary",
+            ];
+            if sftp {
+                argv.push("--sftp");
+            }
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(matches!(
+                Instance::start_at(&name, &args).unwrap(),
+                Launch::Forwarded
+            ));
+        }
+        let mut output = ctx.run_ui(Default::default(), |_| app.poll_launches(&ctx));
+        output.textures_delta.clear();
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active, 2);
+        assert!(Arc::ptr_eq(&original, &app.tabs[0].emu));
+        assert!(matches!(app.tabs[1].kind, TabKind::Terminal));
+        assert!(matches!(app.tabs[2].kind, TabKind::Sftp));
+        assert!(app.tabs[2].browser.is_some());
+        for tab in &app.tabs[1..] {
+            assert!(tab.session.jumpserver);
+            assert_eq!(tab.session.password, "temporary");
+            assert!(!tab.session.use_agent);
+            assert!(!tab.session.auto_tunnels);
+        }
+        assert!(app.store.sessions.is_empty());
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Minimized(false))));
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Focus)));
+        drop(listener);
+    }
+
+    /// A session name becomes a file name without a slash in it, and a name
+    /// that is all punctuation still leaves something to write to.
+    #[test]
+    fn a_session_name_becomes_a_usable_file_name() {
+        assert_eq!(sanitize_for_filename("prod-01"), "prod-01");
+        assert_eq!(sanitize_for_filename("a/b:c"), "a-b-c");
+        assert_eq!(sanitize_for_filename("生产环境"), "生产环境");
+        assert_eq!(sanitize_for_filename("///"), "session");
+        assert_eq!(sanitize_for_filename(""), "session");
+        // Long names are cut so the timestamp still shows in the listing.
+        let long = sanitize_for_filename(&"x".repeat(200));
+        assert!(long.chars().count() <= 60);
+    }
+
+    /// The exported file is named after the clock, and the day-to-date
+    /// conversion is checked against days whose date is not in doubt.
+    #[test]
+    fn the_export_name_carries_a_readable_time() {
+        let name = timestamp_for_filename();
+        assert_eq!(name.len(), 15, "YYYYMMDD-HHMMSS: {name}");
+        assert_eq!(name.chars().nth(8), Some('-'));
+
+        // Days whose dates are stated in the standard, not worked out here.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(1), (1970, 1, 2));
+        assert_eq!(civil_from_days(365), (1971, 1, 1));
+        // 2000-03-01 is 11017 days after the epoch, the day after a leap day
+        // in a century year that was a leap year.
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+
+    fn test_app() -> (super::App, tempfile::TempDir) {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path(), false);
+        let palette = store.config.palette();
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let (prompter, prompts) = Prompter::channel();
+        let ctx = Context::default();
+        let app = App {
+            #[cfg(windows)]
+            instance: None,
+            store,
+            palette,
+            runtime,
+            ctx: Some(ctx.clone()),
+            tabs: Vec::new(),
+            active: 0,
+            sidebar: Sidebar::default(),
+            queue: Queue::new(),
+            prompter,
+            prompts,
+            pending: None,
+            editor: None,
+            editor_index: None,
+            confirm_close: None,
+            name_prompt: None,
+            workspace_runner: None,
+            show_settings: false,
+            security: None,
+            deferred_startup: None,
+            storage_error: None,
+            show_transfers: false,
+            send_bar: None,
+            send_queue: Default::default(),
+            send_due: None,
+            show_about: false,
+            history: Arc::new(Mutex::new(crate::history::History::default())),
+            history_saved: None,
+            show_history: false,
+            history_query: String::new(),
+            fullscreen: false,
+            focus_saved: None,
+            grid: Grid::default(),
+            spacing: 0.0,
+            scale: 0.0,
+            font: FontId::monospace(14.0),
+            cursor_on: true,
+            blink_at: 0.0,
+            uid: 0,
+            notice: None,
+            dirty: false,
+            layout_saved: None,
+            layout_signature: 0,
+        };
+        (app, dir)
+    }
+
+    /// The `ssh` line a tab copies must reach the same host as the session
+    /// without carrying the password or the key's contents along.
+    #[test]
+    fn copying_a_connection_describes_the_session_and_nothing_private() {
+        use super::*;
+        let mut session = Session::new(Protocol::Ssh);
+        session.username = "deploy".into();
+        session.host = "10.0.0.4".into();
+        session.port = 2222;
+        session.password = "hunter2".into();
+        let line = connection_string(&session).unwrap();
+        assert_eq!(line, "ssh -p 2222 deploy@10.0.0.4");
+        assert!(!line.contains("hunter2"), "the password must stay here");
+
+        session.port = 22;
+        session.private_key = r"C:\keys\prod key".into();
+        let line = connection_string(&session).unwrap();
+        assert_eq!(line, "ssh -i 'C:\\keys\\prod key' deploy@10.0.0.4");
+
+        // A session with no host has no connection to describe.
+        session.host.clear();
+        assert_eq!(connection_string(&session), None);
+        let local = Session::new(Protocol::Local);
+        assert_eq!(connection_string(&local), None);
+    }
+
+    /// Splitting a tab must keep every view alive and give each one its own
+    /// screen, and closing views must leave the survivors reachable.
+    #[test]
+    fn splits_keep_every_view_and_close_back_down_to_one() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        // A connection slot that is empty makes the split views wait, which is
+        // what happens on a tab that has not finished connecting.
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), 1);
+        assert_eq!(tab.focused, 0);
+
+        app.split_tab(0, false);
+        app.split_tab(0, true);
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), 3);
+        assert_eq!(tab.focused, 2, "a new view takes the keyboard");
+        // Every view is a screen of its own.
+        let screens: Vec<_> = tab.panes.iter().map(|pane| pane.emu.clone()).collect();
+        assert_eq!(
+            screens
+                .iter()
+                .map(|emu| Arc::as_ptr(emu) as usize)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
+        );
+        // The tree holds both splits and both orientations.
+        assert_eq!(tab.splits.len(), 2);
+        assert_eq!(tab.splits.iter().filter(|s| s.stacked).count(), 1);
+
+        // Closing the focused view hands the keyboard to a survivor.
+        app.close_view(0, 2);
+        assert_eq!(app.tabs[0].panes.len(), 2);
+        assert!(app.tabs[0].focused < 2);
+        app.close_view(0, 1);
+        assert_eq!(app.tabs[0].panes.len(), 1);
+        assert_eq!(app.tabs[0].focused, 0);
+        // The last view is the tab, and a live tab asks before it goes.
+        app.store.config.confirm_close = true;
+        app.close_view(0, 0);
+        assert_eq!(app.tabs.len(), 1, "a live last view must ask first");
+        assert_eq!(app.confirm_close, Some(0));
+        // Once the tab is no longer live, closing its last view closes it.
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Closed(Some(0));
+        app.confirm_close = None;
+        app.close_view(0, 0);
+        assert!(app.tabs.is_empty(), "a tab cannot outlive its last view");
+        ctx.request_repaint();
+    }
+
+    /// Closing every view but one must not leave dangling nodes in the tree.
+    #[test]
+    fn closing_other_views_leaves_a_single_clean_view() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        for _ in 0..3 {
+            app.split_tab(0, false);
+        }
+        assert_eq!(app.tabs[0].panes.len(), 4);
+        app.close_other_views(0, 1);
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), 1);
+        assert_eq!(tab.focused, 0);
+        assert!(tab.splits.is_empty(), "no splits are left to draw");
+        assert_eq!(tab.root, Node::Pane(0));
+    }
+
+    /// "Close views to the right" keeps the clicked view and everything that
+    /// comes before it, from the last view backwards.
+    #[test]
+    fn closing_views_to_the_right_keeps_the_earlier_ones() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        for _ in 0..3 {
+            app.split_tab(0, false);
+        }
+        app.close_views_after(0, 1);
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), 2);
+        assert_eq!(tab.focused, 1);
+        assert_eq!(tab.splits.len(), 1);
+    }
+
+    /// A tab renamed from its menu shows the name the user gave it, and the
+    /// session keeps its own.
+    #[test]
+    fn a_renamed_tab_keeps_the_session_name_behind_it() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.name = "production".into();
+        app.new_tab(session);
+        assert_eq!(app.tabs[0].title(), "production");
+        app.tabs[0].title_override = Some("logs".into());
+        assert_eq!(app.tabs[0].title(), "logs");
+        assert_eq!(app.tabs[0].session.name, "production");
+    }
+
+    /// A split tab has to draw every view beside or below its siblings, inside
+    /// the room the tab was given. The rects are taken from the terminals the
+    /// views actually painted into, so a layout that stacks a header beside its
+    /// own grid or lets one view cover another shows up here.
+    #[test]
+    fn a_split_tab_draws_every_view_inside_its_own_half() {
+        use super::*;
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.store.config.show_sidebar = false;
+        app.store.config.show_statusbar = false;
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        // Two views: one on each side of a vertical divider.
+        app.split_tab(0, false);
+        assert_eq!(app.tabs[0].panes.len(), 2);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let mut sizes = Vec::new();
+        for index in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(index as f64 / 10.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+            sizes = app.tabs[0]
+                .panes
+                .iter()
+                .map(|pane| pane.emu.lock().unwrap().size())
+                .collect();
+        }
+        // Both views are laid out and neither is squeezed to nothing: a tab
+        // that failed to split would leave one view at its configured size and
+        // the other at a handful of columns.
+        for (rows, cols) in &sizes {
+            assert!(*rows >= 4, "a view has no rows: {sizes:?}");
+            assert!(*cols >= 20, "a view has no columns: {sizes:?}");
+        }
+        // Side by side, each view gets about half the width of the tab.
+        assert!(
+            (sizes[0].1 as i32 - sizes[1].1 as i32).abs() <= 6,
+            "a vertical split must halve the width: {sizes:?}"
+        );
+        assert_eq!(
+            sizes[0].0, sizes[1].0,
+            "a vertical split must not change the height: {sizes:?}"
+        );
+    }
+
+    /// A stacked split halves the height instead, and leaves the width alone.
+    #[test]
+    fn a_stacked_split_draws_its_views_one_above_the_other() {
+        use super::*;
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.store.config.show_sidebar = false;
+        app.store.config.show_statusbar = false;
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.split_tab(0, true);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let mut sizes = Vec::new();
+        for index in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(index as f64 / 10.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+            sizes = app.tabs[0]
+                .panes
+                .iter()
+                .map(|pane| pane.emu.lock().unwrap().size())
+                .collect();
+        }
+        for (rows, cols) in &sizes {
+            assert!(*rows >= 4, "a view has no rows: {sizes:?}");
+            assert!(*cols >= 40, "a stacked view should keep the full width: {sizes:?}");
+        }
+        assert_eq!(
+            sizes[0].1, sizes[1].1,
+            "a stacked split must not change the width: {sizes:?}"
+        );
+        assert!(
+            (sizes[0].0 as i32 - sizes[1].0 as i32).abs() <= 6,
+            "a stacked split must halve the height: {sizes:?}"
+        );
+    }
+
+    /// Closing a view in the middle must leave a tree that still draws every
+    /// survivor exactly once. `remove_pane` uses `swap_remove`, which moves the
+    /// last view into the hole, so both the pane numbers and the split numbers
+    /// have to be rewritten together.
+    #[test]
+    fn closing_a_middle_view_leaves_every_survivor_drawable() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        for _ in 0..4 {
+            app.split_tab(0, false);
+        }
+        let before: Vec<u64> = app.tabs[0].panes.iter().map(|pane| pane.uid).collect();
+        app.close_view(0, 1);
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), 4);
+
+        let mut drawn = Vec::new();
+        let mut stack = vec![tab.root];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Pane(index) => drawn.push(index),
+                Node::Split(index) => {
+                    stack.push(tab.splits[index].second);
+                    stack.push(tab.splits[index].first);
+                }
+            }
+        }
+        drawn.sort_unstable();
+        assert_eq!(drawn, vec![0, 1, 2, 3], "every survivor must appear once");
+        // Splits referenced by the tree must all exist, and no split may point
+        // at a view that is not there.
+        for split in &tab.splits {
+            for node in [split.first, split.second] {
+                match node {
+                    Node::Pane(index) => assert!(index < tab.panes.len()),
+                    Node::Split(index) => assert!(index < tab.splits.len()),
+                }
+            }
+        }
+        // Only the closed view's uid is gone; the others kept their identity.
+        let after: Vec<u64> = tab.panes.iter().map(|pane| pane.uid).collect();
+        let removed = before[1];
+        assert!(!after.contains(&removed), "the closed view is still there");
+        for uid in before.iter().filter(|uid| **uid != removed) {
+            assert!(after.contains(uid), "view {uid} was lost");
+        }
+    }
+
+    /// Whatever order the user closes views in, the tree has to stay a tree:
+    /// every view drawn exactly once, and no node pointing outside its table.
+    #[test]
+    fn every_closing_order_keeps_the_split_tree_well_formed() {
+        use super::*;
+        for split_at in 0..6usize {
+            for close_at in 0..6usize {
+                let (mut app, _dir) = test_app();
+                app.new_tab(app.store.config.new_session(Protocol::Ssh));
+                for _ in 0..5 {
+                    app.split_tab(0, false);
+                }
+                if split_at != close_at {
+                    // Close a view that is not the one holding the keyboard.
+                    app.tabs[0].focused = split_at.min(5);
+                    app.close_view(0, close_at.min(5));
+                }
+                let tab = &app.tabs[0];
+                let mut seen = std::collections::HashSet::new();
+                let mut stack = vec![tab.root];
+                while let Some(node) = stack.pop() {
+                    match node {
+                        Node::Pane(index) => {
+                            assert!(index < tab.panes.len(), "{split_at}/{close_at}");
+                            assert!(seen.insert(index), "a view is drawn twice");
+                        }
+                        Node::Split(index) => {
+                            assert!(index < tab.splits.len(), "{split_at}/{close_at}");
+                            stack.push(tab.splits[index].second);
+                            stack.push(tab.splits[index].first);
+                        }
+                    }
+                }
+                assert_eq!(
+                    seen.len(),
+                    tab.panes.len(),
+                    "views {split_at}/{close_at} missing from the layout"
+                );
+                assert!(tab.focused < tab.panes.len());
+            }
+        }
+    }
+
+    /// Broadcast input must reach the other views' shells, and only theirs:
+    /// with it off nothing is repeated, and with it on the view that was typed
+    /// into does not get the bytes twice.
+    #[test]
+    fn broadcast_input_repeats_a_keystroke_in_the_other_views_once() {
+        use super::*;
+        use crate::ssh::client::TermInput;
+        use eframe::App as _;
+
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.store.config.show_sidebar = false;
+        app.store.config.show_statusbar = false;
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.split_tab(0, false);
+        app.split_tab(0, false);
+        app.tabs[0].focused = 0;
+
+        // Three shells that record what they are sent.
+        let mut rx = Vec::new();
+        for pane in 0..3 {
+            let (handle, receiver) = crate::ssh::client::TerminalHandle::test_channel();
+            *app.tabs[0].panes[pane].backend.lock().unwrap() = Some(Backend::Ssh(handle));
+            rx.push(receiver);
+        }
+        let typed = |ch: &str| vec![egui::Event::Text(ch.to_string())];
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let run = |app: &mut App, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), frame);
+                    app.ui(ui, frame);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        // Settle the layout so the focused view really holds the keyboard.
+        run(&mut app, &mut frame, vec![]);
+        run(&mut app, &mut frame, vec![]);
+        for receiver in &mut rx {
+            while receiver.try_recv().is_ok() {}
+        }
+        // Focus view 0 by hand: a click would need a real pointer position.
+        app.tabs[0].panes[0].view.want_focus = true;
+
+        // Broadcast off: only the typed-into view hears about it.
+        app.tabs[0].broadcast = false;
+        run(&mut app, &mut frame, typed("a"));
+        let mut heard = Vec::new();
+        for receiver in &mut rx {
+            let mut bytes = Vec::new();
+            while let Ok(TermInput::Data(data)) = receiver.try_recv() {
+                bytes.extend(data);
+            }
+            heard.push(bytes);
+        }
+        assert!(
+            !heard.iter().all(|bytes| bytes.is_empty()),
+            "the focused view must receive what was typed"
+        );
+        assert_eq!(
+            heard.iter().filter(|bytes| !bytes.is_empty()).count(),
+            1,
+            "with broadcast off exactly one view may hear the keys: {heard:?}"
+        );
+
+        // Broadcast on: every view hears them, and the typed-into view once.
+        app.tabs[0].broadcast = true;
+        run(&mut app, &mut frame, typed("b"));
+        let mut heard = Vec::new();
+        for receiver in &mut rx {
+            let mut bytes = Vec::new();
+            while let Ok(TermInput::Data(data)) = receiver.try_recv() {
+                bytes.extend(data);
+            }
+            heard.push(bytes);
+        }
+        assert!(
+            heard.iter().all(|bytes| bytes == b"b"),
+            "every view gets exactly one copy: {heard:?}"
+        );
+    }
+
+    /// The find bar has to find what is on screen and put the terminal back
+    /// where it was when it closes.
+    #[test]
+    fn the_find_bar_finds_text_and_closes_back_to_the_terminal() {
+        use super::*;
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        // A screen with something to look for.
+        app.tabs[0]
+            .panes[0]
+            .emu
+            .lock()
+            .unwrap()
+            .feed(b"one marker here\r\ntwo\r\nthree marker here\r\n");
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
+        let run = |app: &mut App, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), frame);
+                    app.ui(ui, frame);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        app.toggle_find();
+        assert!(app.tabs[0].find.is_some(), "the bar did not open");
+        // Type a needle through the bar's own state, then let a frame draw it.
+        app.tabs[0].find.as_mut().unwrap().needle = "marker".into();
+        run(&mut app, &mut frame, vec![]);
+        let find = app.tabs[0].find.as_ref().unwrap();
+        assert_eq!(find.hits.len(), 2, "the bar found the wrong number of hits");
+
+        // Stepping moves to the other match and stays inside the list.
+        run(&mut app, &mut frame, vec![]);
+        let before = app.tabs[0].find.as_ref().unwrap().current;
+        {
+            let emu = app.tabs[0].panes[0].emu.clone();
+            let find = app.tabs[0].find.as_mut().unwrap();
+            find.step(&mut emu.lock().unwrap(), true);
+        }
+        assert_ne!(
+            before,
+            app.tabs[0].find.as_ref().unwrap().current,
+            "stepping did not move"
+        );
+
+        // Closing hands the keyboard back to the grid.
+        app.toggle_find();
+        assert!(app.tabs[0].find.is_none());
+        run(&mut app, &mut frame, vec![]);
+        assert!(
+            app.tabs[0].panes[0].view.want_focus
+                || app.tabs[0].panes[0].emu.lock().unwrap().size().0 > 0,
+            "the terminal did not come back after the bar closed"
+        );
+    }
+
+    /// Shortcuts that act on "the tab on screen" must survive a window with no
+    /// tab in it: Ctrl+Shift+X on a fresh start used to index straight into an
+    /// empty vector.
+    #[test]
+    fn commands_that_need_a_tab_do_nothing_without_one() {
+        let (mut app, _dir) = test_app();
+        assert!(app.tabs.is_empty());
+        // None of these may panic on an empty window.
+        app.close_focused_view();
+        app.toggle_find();
+        app.reconnect_active();
+        app.close_active_tab();
+        app.toggle_browser();
+        app.cycle_view(1);
+        app.restart_tab(0);
+        assert!(app.tabs.is_empty(), "a command invented a tab");
+        assert!(app.confirm_close.is_none());
+    }
+
+    /// A split squeezed below twice the minimum width must lay out, not panic.
+    /// `f32::clamp` panics when the floor it is given is above the ceiling,
+    /// which is what a fixed 80 pt floor did in a narrow nested split.
+    #[test]
+    fn a_split_in_a_narrow_window_still_lays_out() {
+        use super::*;
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        // Three levels of splits, then a window too small to give each half
+        // 80 pt.
+        app.split_tab(0, false);
+        app.split_tab(0, false);
+        app.split_tab(0, true);
+        let mut frame = eframe::Frame::_new_kittest();
+        for width in [760.0f32, 500.0, 320.0, 240.0] {
+            for index in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 420.0),
+                        )),
+                        time: Some(index as f64 / 10.0),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.logic(ui.ctx(), &mut frame);
+                        app.ui(ui, &mut frame);
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            assert_eq!(app.tabs[0].panes.len(), 4, "views were lost at {width}px");
+        }
+    }
+
+    /// The copied `ssh` line must not be a way to run something else: a host
+    /// that arrives from `--host` is a user-supplied string.
+    #[test]
+    fn a_copied_connection_quotes_every_field() {
+        use super::*;
+        let mut session = Session::new(Protocol::Ssh);
+        session.username = "deploy".into();
+        session.host = "example.com".into();
+        assert_eq!(
+            connection_string(&session).unwrap(),
+            "ssh deploy@example.com",
+            "a plain target gains no quotes"
+        );
+
+        session.host = "evil; rm -rf ~".into();
+        let line = connection_string(&session).unwrap();
+        assert!(
+            line.contains("'deploy@evil; rm -rf ~'"),
+            "the target must be quoted: {line}"
+        );
+        assert!(
+            !line.contains("; rm -rf ~ ")
+                && line.matches(';').count() == 1
+                && line.contains('\''),
+            "an unquoted metacharacter could run: {line}"
+        );
+
+        session.username.clear();
+        session.host = "my host".into();
+        assert_eq!(
+            connection_string(&session).unwrap(),
+            "ssh 'my host'",
+            "a bare host with a space is quoted too"
+        );
+    }
+
+    /// Restoring puts the tabs back but dials nothing: every view comes up
+    /// idle, so opening the program never starts eight SSH handshakes.
+    #[test]
+    fn restored_tabs_come_back_idle_and_keep_their_split() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.name = "prod".into();
+        session.host = "10.0.0.7".into();
+        let state = WindowState {
+            active: 0,
+            tabs: vec![
+                TabState {
+                    session,
+                    panes: vec![PaneState::default(), PaneState::default()],
+                    focused: 1,
+                    title: Some("logs".into()),
+                    show_browser: true,
+                },
+                TabState::default(),
+            ],
+        };
+        app.restore(state);
+        assert_eq!(app.tabs.len(), 2, "both tabs came back");
+        let tab = &app.tabs[0];
+        assert_eq!(tab.title(), "logs", "the rename survived");
+        // The panel the tab had open is remembered, but not opened yet: a
+        // restored tab is idle, and an empty file browser beside an empty
+        // terminal is not what the user left.
+        assert!(tab.wants_browser, "the panel preference was lost");
+        assert!(!tab.show_browser, "an idle tab opened its panel");
+        assert_eq!(tab.panes.len(), 2, "the split survived");
+        assert_eq!(tab.focused, 1);
+        // Nothing connected: no backend, and the status says why it is blank.
+        for pane in &tab.panes {
+            assert!(
+                pane.backend.lock().unwrap().is_none(),
+                "a restored view must not hold a shell"
+            );
+            assert!(
+                matches!(*pane.status.lock().unwrap(), Status::Idle),
+                "a restored view must be idle"
+            );
+            assert!(!pane.wants_shell, "nothing may be queued to connect");
+        }
+        assert!(!tab.is_live(), "an idle tab is not a live one");
+    }
+
+    /// A tab that comes back with three views or more must come back as a tree
+    /// that draws all of them. Rebuilding the splits by hand put every one at
+    /// `first = Pane(0)`, which orphaned the middle views.
+    /// The send bar puts a command into the shells it was aimed at, and only
+    /// those: "current tab" must never reach a second shell.
+    #[test]
+    fn the_send_bar_delivers_to_the_tabs_it_was_aimed_at() {
+        use super::*;
+        use crate::ssh::client::TermInput;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut rx = Vec::new();
+        for index in 0..2 {
+            let (handle, receiver) = crate::ssh::client::TerminalHandle::test_channel();
+            *app.tabs[index].pane().backend.lock().unwrap() = Some(Backend::Ssh(handle));
+            *app.tabs[index].pane().status.lock().unwrap() = Status::Running;
+            rx.push(receiver);
+        }
+
+        // Current tab only. The bar queues; draining the queue is what writes,
+        // and the delay between commands is part of what is being tested.
+        app.active = 1;
+        app.send_bar = Some(send_bar::SendBar {
+            text: "uptime\n\ndf -h\n".into(),
+            // Deliberately not the default, to prove the field is read.
+            target: send_bar::Target::Active,
+            delay_ms: 0,
+            ..Default::default()
+        });
+        app.deliver_send_bar();
+        let heard = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<TermInput>| {
+            let mut out = String::new();
+            while let Ok(TermInput::Data(data)) = rx.try_recv() {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+            out
+        };
+        // The first command went out with `deliver_send_bar`; the rest are due.
+        let first = heard(&mut rx[1]);
+        assert_eq!(first, "uptime\r", "the first command goes immediately");
+        while !app.send_queue.is_empty() {
+            app.send_due = Some(std::time::Instant::now());
+            app.pump_send_queue();
+        }
+        assert_eq!(heard(&mut rx[1]), "df -h\r", "the second follows");
+        assert!(
+            heard(&mut rx[0]).is_empty(),
+            "the tab that was not aimed at must stay quiet"
+        );
+
+        // Every live tab.
+        app.send_bar = Some(send_bar::SendBar {
+            text: "whoami".into(),
+            target: send_bar::Target::AllLive,
+            delay_ms: 0,
+            ..Default::default()
+        });
+        app.deliver_send_bar();
+        assert_eq!(heard(&mut rx[0]), "whoami\r");
+        assert_eq!(heard(&mut rx[1]), "whoami\r");
+    }
+
+    /// A tab with no connection is not "live", so a send to every tab must not
+    /// count it.
+    #[test]
+    fn the_send_bar_skips_tabs_that_are_not_connected() {
+        use super::*;
+        use crate::ssh::client::TermInput;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        *app.tabs[0].pane().backend.lock().unwrap() = Some(Backend::Ssh(handle));
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
+        // Tab 1 stays Connecting, which is not live.
+        app.send_bar = Some(send_bar::SendBar {
+            text: "ls".into(),
+            target: send_bar::Target::AllLive,
+            ..Default::default()
+        });
+        app.deliver_send_bar();
+        assert!(matches!(rx.try_recv(), Ok(TermInput::Data(_))));
+        assert!(rx.try_recv().is_err(), "only the live tab was sent to");
+    }
+
+    /// The delay is the point of the setting: a second command must wait for
+    /// it rather than arriving on the same keystroke as the first.
+    #[test]
+    fn the_send_bar_waits_out_its_delay_between_commands() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        *app.tabs[0].pane().backend.lock().unwrap() = Some(Backend::Ssh(handle));
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
+        app.send_bar = Some(send_bar::SendBar {
+            text: "one\ntwo".into(),
+            target: send_bar::Target::Active,
+            delay_ms: 5_000,
+            ..Default::default()
+        });
+        app.deliver_send_bar();
+        // The first is out immediately.
+        assert!(matches!(rx.try_recv(), Ok(crate::ssh::client::TermInput::Data(_))));
+        assert!(
+            rx.try_recv().is_err(),
+            "the second must wait for the delay, not follow at once"
+        );
+        // Looking again before the delay is up still sends nothing.
+        app.pump_send_queue();
+        assert!(rx.try_recv().is_err(), "the delay was not respected");
+        assert_eq!(app.send_queue.len(), 1, "the second command is still queued");
+    }
+
+    #[test]
+    fn a_restored_tab_with_many_views_draws_every_one() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        for count in 2..=5usize {
+            let (mut app, _dir) = test_app();
+            app.restore(WindowState {
+                active: 0,
+                tabs: vec![TabState {
+                    session: app.store.config.new_session(Protocol::Ssh),
+                    panes: (0..count).map(|_| PaneState::default()).collect(),
+                    focused: count - 1,
+                    title: None,
+                    show_browser: false,
+                }],
+            });
+            let tab = &app.tabs[0];
+            assert_eq!(tab.panes.len(), count, "{count} views came back");
+            assert_eq!(tab.focused, count - 1, "{count} views keep the focus");
+            // Walk the tree and count the leaves: every view must be reachable.
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![tab.root];
+            while let Some(node) = stack.pop() {
+                match node {
+                    Node::Pane(index) => {
+                        assert!(index < tab.panes.len(), "{count} views: out of range");
+                        assert!(seen.insert(index), "{count} views: a view is drawn twice");
+                    }
+                    Node::Split(index) => {
+                        assert!(index < tab.splits.len(), "{count} views: bad split");
+                        stack.push(tab.splits[index].second);
+                        stack.push(tab.splits[index].first);
+                    }
+                }
+            }
+            assert_eq!(
+                seen.len(),
+                count,
+                "{count} views restored, only {} drawn",
+                seen.len()
+            );
+        }
+    }
+
+    /// A layout file is plain text and can be hand-edited or truncated, so the
+    /// number of views it asks for is capped rather than trusted: every extra
+    /// view is a shell and an emulator before the first frame is drawn.
+    #[test]
+    fn a_layout_cannot_ask_for_more_views_than_the_cap() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        let (mut app, _dir) = test_app();
+        app.restore(WindowState {
+            active: 0,
+            tabs: vec![TabState {
+                session: app.store.config.new_session(Protocol::Ssh),
+                panes: (0..200).map(|_| PaneState::default()).collect(),
+                focused: 199,
+                title: None,
+                show_browser: false,
+            }],
+        });
+        let tab = &app.tabs[0];
+        assert_eq!(tab.panes.len(), MOST_VIEWS, "the cap was not applied");
+        assert!(tab.focused < tab.panes.len(), "focus points past the views");
+        // The tree still has to be whole: one leaf per view, none twice.
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![tab.root];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Pane(index) => {
+                    assert!(index < tab.panes.len(), "out of range");
+                    assert!(seen.insert(index), "a view is drawn twice");
+                }
+                Node::Split(index) => {
+                    assert!(index < tab.splits.len(), "bad split");
+                    stack.push(tab.splits[index].second);
+                    stack.push(tab.splits[index].first);
+                }
+            }
+        }
+        assert_eq!(seen.len(), MOST_VIEWS, "a view was orphaned");
+    }
+
+    /// A terminal is the program most likely to be killed rather than quit, so
+    /// the layout is written while it runs: an unchanged window writes nothing,
+    /// and a changed one is on disk within the autosave interval.
+    #[test]
+    fn the_layout_is_autosaved_while_the_window_is_open() {
+        use super::*;
+        let (mut app, dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+
+        let path = dir.path().join("window.toml");
+        // The first call has nothing saved yet, so it writes.
+        app.layout_saved = None;
+        app.autosave_layout_into(&ctx, dir.path());
+        assert!(path.exists(), "the first autosave did not write a layout");
+        let first = std::fs::read(&path).unwrap();
+
+        // The same window, called again immediately: the interval has not
+        // elapsed, so nothing is written - and nothing is *changed*, which is
+        // what would be visible to the user.
+        app.autosave_layout_into(&ctx, dir.path());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "an idle window rewrote its layout"
+        );
+
+        // A new tab changes the signature, and the interval is forced past so
+        // the write is not skipped for a timing reason.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        app.autosave_layout_into(&ctx, dir.path());
+        assert_ne!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "a new tab did not reach the layout file"
+        );
+    }
+
+    /// A launch that has not restored its tabs yet must not record "no tabs":
+    /// the layout on disk is the thing the user wants back, and the first frame
+    /// arrives before an encrypted session store has been unlocked.
+    #[test]
+    fn an_empty_first_frame_does_not_wipe_the_saved_layout() {
+        use super::*;
+        let (mut app, dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let path = dir.path().join("window.toml");
+        // What the previous run left behind.
+        std::fs::write(&path, b"active = 0\ntabs = []\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        app.tabs.clear();
+        app.layout_saved = None;
+        app.autosave_layout_into(&ctx, dir.path());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the first frame wiped the layout it was meant to restore"
+        );
+
+        // Once a tab exists - its own, or a restored one - saving is normal
+        // again; an empty window is only protected until something has loaded.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        app.autosave_layout_into(&ctx, dir.path());
+        assert_ne!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a loaded window never saved"
+        );
+    }
+
+    /// The layout file must never carry a credential: it is plain text, while
+    /// sessions.toml can be encrypted, so writing a password here would defeat
+    /// the vault. JumpServer tabs hold a gateway token and are skipped whole.
+    #[test]
+    fn the_saved_layout_carries_no_credentials() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.name = "prod".into();
+        session.password = "hunter2".into();
+        app.new_tab(session);
+        // A gateway tab's password is a live token, not a saved one.
+        let mut gateway = app.store.config.new_session(Protocol::Ssh);
+        gateway.jumpserver = true;
+        gateway.password = "gateway-token".into();
+        app.new_tab(gateway);
+
+        let state = app.window_state();
+        assert_eq!(state.tabs.len(), 1, "the gateway tab must not be stored");
+        for tab in &state.tabs {
+            assert!(
+                tab.session.password.is_empty(),
+                "the layout carried a password"
+            );
+        }
+        assert_eq!(state.tabs[0].session.name, "prod", "the session itself is kept");
+    }
+
+    #[test]
+    fn typing_keeps_the_native_window_layout_stable() {
+        use super::*;
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.store.config.show_server_monitor = true;
+        let session = app.store.config.new_session(Protocol::Ssh);
+        app.new_tab(session);
+        app.tabs[0].monitor.set_test_info(ServerInfo {
+            hostname: "production-server-long-hostname".into(),
+            mem_total: 32 * 1024 * 1024 * 1024,
+            mem_used: 16 * 1024 * 1024 * 1024,
+            users: vec!["admin".repeat(8)],
+            ..Default::default()
+        });
+        *app.tabs[0].status.lock().unwrap() = Status::Running;
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        *app.tabs[0].backend.lock().unwrap() = Some(Backend::Ssh(handle));
+        let mut frame = eframe::Frame::_new_kittest();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            let mut positions = Vec::new();
+            for index in 0..20 {
+                let events = if index > 3 {
+                    vec![egui::Event::Text("a".into())]
+                } else {
+                    vec![]
+                };
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 760.0),
+                        )),
+                        time: Some(index as f64 / 10.0),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.logic(ui.ctx(), &mut frame);
+                        app.ui(ui, &mut frame);
+                    },
+                );
+                output.textures_delta.clear();
+                if index > 3 {
+                    assert!(
+                        output.viewport_output[&egui::ViewportId::ROOT]
+                            .commands
+                            .iter()
+                            .all(|cmd| !matches!(
+                                cmd,
+                                egui::ViewportCommand::InnerSize(_)
+                                    | egui::ViewportCommand::OuterPosition(_)
+                                    | egui::ViewportCommand::Decorations(_)
+                                    | egui::ViewportCommand::StartDrag
+                                    | egui::ViewportCommand::BeginResize(_)
+                            )),
+                        "typing must not move, resize or reframe the window"
+                    );
+                }
+                let ime = output.platform_output.ime.expect("terminal lost focus");
+                positions.push((
+                    ime.rect.top(),
+                    ime.rect.bottom(),
+                    app.tabs[0].emu.lock().unwrap().size(),
+                ));
+                while let Ok(crate::ssh::client::TermInput::Data(data)) = rx.try_recv() {
+                    app.tabs[0].emu.lock().unwrap().feed(&data);
+                }
+            }
+            assert!(
+                positions[4..].iter().all(|pos| *pos == positions[4]),
+                "layout changes at {scale}x: {positions:?}"
+            );
+        }
+    }
+
+    use super::*;
+
+    // The coverage probe is the whole basis for choosing a face, so it has to see
+    // the glyphs a face does own. Asking `has_glyph` instead reported none of
+    // them, which quietly left the terminal on the embedded fallback no matter
+    // what a machine had installed.
+    #[test]
+    fn the_coverage_probe_sees_the_glyphs_a_face_owns() {
+        // egui's own face ships with the binary, so this says nothing about
+        // whatever fonts the machine running the test happens to have.
+        let embedded = FontDefinitions::default();
+        let hack = &embedded.font_data["Hack"];
+        let covered = face_coverage("Hack", hack, &grid_glyphs());
+        assert!(covered > 0, "the probe sees no glyph in the embedded face");
+        assert!(
+            covered < grid_glyphs().len(),
+            "the probe claims the embedded face paints every grid glyph"
+        );
+    }
+
+    /// A terminal face that has to borrow grid glyphs from a fallback paints
+    /// them at another advance, and the columns drift. Either the face covers the
+    /// whole grid, or egui's own embedded one - which is the same on every machine
+    /// - is left to paint it.
+    #[test]
+    fn the_terminal_font_covers_the_grid_or_defers_to_the_embedded_one() {
+        let mut fonts = FontDefinitions::default();
+        install_terminal_font(&mut fonts, "", 14.0);
+        let head = fonts.families[&FontFamily::Monospace]
+            .first()
+            .cloned()
+            .expect("the monospace family must not be empty");
+        let grid = grid_glyphs();
+        let covered = face_coverage(&head, &fonts.font_data[&head], &grid) == grid.len();
+        assert!(
+            covered || head == "Hack",
+            "{head} cannot paint the terminal grid"
+        );
+    }
+
+    /// Whatever heads the family has to paint the glyphs that meet a neighbour
+    /// itself, and may only borrow the ones that stand alone in their cell. A
+    /// chosen face like Consolas is kept on those terms; an unasked-for one is
+    /// not, and egui's embedded face is the last resort, borrowed glyphs and all.
+    #[test]
+    fn the_terminal_font_owns_the_glyphs_that_join_a_row() {
+        for family in ["", "Consolas", "Cascadia Mono", "no-such-font"] {
+            let mut fonts = FontDefinitions::default();
+            install_terminal_font(&mut fonts, family, 14.0);
+            let head = fonts.families[&FontFamily::Monospace]
+                .first()
+                .cloned()
+                .expect("the monospace family must not be empty");
+            if head == "Hack" {
+                continue;
+            }
+            let joined = joined_glyphs();
+            let data = fonts.font_data[&head].as_ref().clone();
+            assert_eq!(
+                face_coverage(&head, &data, &joined),
+                joined.len(),
+                "{head} was chosen for {family:?} but cannot paint box drawing"
+            );
+        }
+    }
+
+    /// A borrowed glyph is laid out at the partner's own advance, so the partner
+    /// is scaled onto the head's column: without that, every eighth block in a
+    /// progress bar lands a fraction of a cell off the grid.
+    #[test]
+    fn borrowed_grid_glyphs_cost_one_column() {
+        let mut fonts = FontDefinitions::default();
+        // The embedded proportional face is a head that owns the Latin letters
+        // and precious little of the grid, so the borrow happens on every
+        // platform the test runs on, whatever fonts the machine has.
+        let head = "Ubuntu-Light";
+        let data = fonts.font_data[head].as_ref().clone();
+        install_head(&mut fonts, head, data.clone());
+        let size = 14.0;
+        install_grid_partner(&mut fonts, head, size).expect("egui embeds a grid partner");
+
+        let column = advance(&fonts, 'M', size);
+        assert!(column > 0.0, "the head face painted nothing");
+
+        let font = FontId::monospace(size);
+        let borrowed: Vec<char> = measure(&lone_face(head, &data), |fonts| {
+            grid_glyphs()
+                .into_iter()
+                .filter(|ch| fonts.glyph_width(&font, *ch) <= 0.0)
+                .collect()
+        });
+        assert!(!borrowed.is_empty(), "the head face owned the grid");
+
+        // What the shaper charges, not what `FontsView::glyph_width` reports:
+        // that helper prices a glyph at the face's own size and ignores
+        // `FontTweak::scale`, which is the very thing being checked here.
+        let off_grid: Vec<(char, f32)> = measure(&fonts, |fonts| {
+            borrowed
+                .iter()
+                .map(|ch| {
+                    let width = fonts
+                        .layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    (*ch, width)
+                })
+                .filter(|(_, width)| *width <= 0.0 || (width - column).abs() > 0.1)
+                .collect()
+        });
+        assert!(
+            off_grid.is_empty(),
+            "borrowed glyphs came in off the {column:.2} pt column: {off_grid:?}"
+        );
+    }
+
+    /// What a terminal would say about a session, drawn from a real `Ui`
+    /// because the colours it writes the reason in come from the theme it is
+    /// painted in.
+    fn noticed(status: &Status, local: bool) -> Option<term_widget::Notice> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut notice = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            notice = closed_notice(ui, status, local);
+        });
+        // There is no renderer here to apply the font texture to.
+        output.textures_delta.clear();
+        notice
+    }
+
+    /// The grey dot in a corner is not enough. A session that has stopped has to
+    /// be explained where the user is looking, in words that fit why it stopped,
+    /// with the button that starts it over.
+    #[test]
+    fn a_session_that_stopped_explains_itself() {
+        for status in [Status::Connecting, Status::Running] {
+            assert!(
+                noticed(&status, false).is_none(),
+                "{status:?} is not over yet",
+            );
+        }
+
+        let peer =
+            noticed(&Status::Closed(None), false).expect("a peer that hung up is worth mentioning");
+        let shell =
+            noticed(&Status::Closed(None), true).expect("a shell that exited is worth mentioning");
+        assert_ne!(peer.text, shell.text, "a shell is not a peer");
+        assert_ne!(peer.action, shell.action, "reconnecting is not reopening");
+
+        let ended =
+            noticed(&Status::Closed(Some(3)), false).expect("an exit code is worth mentioning");
+        assert!(
+            ended.text.contains('3'),
+            "{} says nothing about the exit code",
+            ended.text
+        );
+        let clean =
+            noticed(&Status::Closed(Some(0)), false).expect("a clean exit is worth mentioning");
+        let failed = noticed(&Status::Failed("no route to host".to_string()), false)
+            .expect("a session that never started is worth mentioning");
+        assert_eq!(
+            failed.text, "no route to host",
+            "the reason a session failed is the error itself",
+        );
+        assert_ne!(clean.tone, failed.tone, "a courtesy is not a failure");
+        assert_ne!(ended.tone, failed.tone, "an exit code is not a failure");
+    }
+
+    /// The default shortcut table, for the tests that prove a key maps to a
+    /// command.
+    fn defaults() -> crate::shortcuts::Bindings {
+        crate::shortcuts::Bindings::resolve(&Default::default())
+    }
+
+    fn mods(ctrl: bool, shift: bool, alt: bool) -> egui::Modifiers {
+        egui::Modifiers {
+            ctrl,
+            shift,
+            alt,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    /// A shell binds almost every bare `Ctrl` chord, so the application must
+    /// leave them alone.
+    #[test]
+    fn bare_ctrl_chords_reach_the_shell() {
+        for key in [
+            egui::Key::T,
+            egui::Key::N,
+            egui::Key::W,
+            egui::Key::A,
+            egui::Key::B,
+            egui::Key::C,
+            egui::Key::H,
+            egui::Key::K,
+            egui::Key::L,
+            egui::Key::R,
+            egui::Key::U,
+            egui::Key::Z,
+        ] {
+            assert_eq!(
+                match_shortcut(&defaults(), key, mods(true, false, false)),
+                None,
+                "Ctrl+{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn application_shortcuts_use_ctrl_shift_or_alt() {
+        use egui::Key as K;
+        assert!(matches!(
+            match_shortcut(&defaults(), K::T, mods(true, true, false)),
+            Some(Shortcut::NewTab)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::W, mods(true, true, false)),
+            Some(Shortcut::CloseTab)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::C, mods(true, true, false)),
+            Some(Shortcut::Copy)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::V, mods(true, true, false)),
+            Some(Shortcut::Paste)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::R, mods(true, true, false)),
+            Some(Shortcut::Reconnect)
+        ));
+        // The strip is stepped with `Alt+]` and `Alt+[`; a bare `Ctrl+Tab`
+        // belongs to the shell.
+        assert!(matches!(
+            match_shortcut(&defaults(), K::CloseBracket, mods(false, false, true)),
+            Some(Shortcut::NextTab)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::OpenBracket, mods(false, false, true)),
+            Some(Shortcut::PrevTab)
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::Num3, mods(false, false, true)),
+            Some(Shortcut::GotoTab(2))
+        ));
+        assert!(matches!(
+            match_shortcut(&defaults(), K::Num0, mods(false, false, true)),
+            Some(Shortcut::GotoTab(9))
+        ));
+    }
+
+    /// Alt alone is how readline moves by words; only arrows and digits are ours.
+    #[test]
+    fn alt_letters_are_left_to_the_shell() {
+        for key in [egui::Key::B, egui::Key::F, egui::Key::D, egui::Key::T] {
+            assert_eq!(
+                match_shortcut(&defaults(), key, mods(false, false, true)),
+                None,
+                "Alt+{key:?}"
+            );
+        }
+    }
+
+    fn draw_terminal_menu(
+        ctx: &Context,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> (
+        Option<egui::Rect>,
+        Option<TerminalMenuAction>,
+        egui::FullOutput,
+    ) {
+        let mut rect = None;
+        let mut action = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.interact(
+                    screen,
+                    ui.id().with("terminal"),
+                    egui::Sense::click_and_drag(),
+                );
+                action = terminal_context_menu(&response, true);
+                if response.context_menu_opened() {
+                    rect = ctx
+                        .read_response(egui::Popup::default_response_id(&response))
+                        .map(|popup| popup.rect);
+                }
+            },
+        );
+        output.textures_delta.clear();
+        (rect, action, output)
+    }
+
+    fn menu_click(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    }
+
+    #[test]
+    fn terminal_context_menu_closes_on_action_outside_click_and_escape() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let ctx = Context::default();
+        let open = || {
+            draw_terminal_menu(&ctx, screen, vec![]);
+            let click = menu_click(screen.center(), egui::PointerButton::Secondary);
+            draw_terminal_menu(&ctx, screen, click);
+            let (rect, action, output) = draw_terminal_menu(&ctx, screen, vec![]);
+            assert!(rect.is_some(), "the right click must open the menu");
+            assert_eq!(action, None);
+            output
+        };
+
+        let output = open();
+        let copy = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == t!("Copy\tCtrl+Shift+C") => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("Copy was not rendered");
+        let click = menu_click(copy, egui::PointerButton::Primary);
+        let (rect, action, _) = draw_terminal_menu(&ctx, screen, click);
+        assert_eq!(action, Some(TerminalMenuAction::Copy));
+        assert!(rect.is_none());
+
+        open();
+        let click = menu_click(egui::pos2(20.0, 20.0), egui::PointerButton::Primary);
+        let (rect, action, _) = draw_terminal_menu(&ctx, screen, click);
+        assert!(rect.is_none());
+        assert_eq!(action, None);
+
+        open();
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (rect, action, _) = draw_terminal_menu(&ctx, screen, vec![escape]);
+        assert!(rect.is_none());
+        assert_eq!(action, None);
+    }
+
+    #[test]
+    fn terminal_menu_stays_inside_the_viewport_at_the_edges() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        for pos in [
+            screen.right_bottom() - Vec2::splat(2.0),
+            egui::pos2(30.0, 598.0),
+        ] {
+            let ctx = Context::default();
+            draw_terminal_menu(&ctx, screen, vec![]);
+            draw_terminal_menu(
+                &ctx,
+                screen,
+                menu_click(pos, egui::PointerButton::Secondary),
+            );
+            draw_terminal_menu(&ctx, screen, vec![]);
+            let rect = draw_terminal_menu(&ctx, screen, vec![]).0.unwrap();
+            assert!(
+                screen.expand(1.0).contains_rect(rect),
+                "menu at {pos:?} is clipped: {rect:?}"
+            );
+        }
+    }
+}

@@ -1,0 +1,10 @@
+/target
+/target-win
+/build
+/dist
+
+# 交接文档（含服务器信息，不入库）
+/CONTEXT.md
+
+# 开发工具的工作区，不属于源码
+/.zcode/

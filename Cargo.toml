@@ -1,0 +1,81 @@
+[package]
+name = "myterm"
+version = "0.7.2"
+edition = "2021"
+description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
+
+[lib]
+name = "myterm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "myterm"
+path = "src/main.rs"
+
+[dependencies]
+# Both renderers are built in: wgpu (Vulkan/GL) is the fast path, and glow
+# (plain OpenGL) is the fallback for machines whose Mesa predates what wgpu's
+# GL backend needs. Kylin V10 ships Mesa 20, which cannot create the compute
+# pipelines wgpu wants, so without glow the application simply could not start
+# on its own target platform.
+#
+# The default feature set also pulls in winit's wayland backend, which
+# wayland-sys resolves through pkg-config: it probes for libwayland-client at
+# build time and panics when the headers are missing, even on a build that will
+# only ever open an X11 window. Kylin, UOS and the distros this ships to are
+# X11 desktops, so the wayland path is left out rather than dragging a
+# toolchain dependency that cannot be satisfied in the release container.
+eframe = { version = "0.36", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "links",
+    "web_screen_reader",
+    "x11",
+] }
+egui = "0.36"
+egui_extras = "0.36"
+
+russh = { version = "0.64", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-sftp = "3.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
+vt100 = "0.16"
+
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+env_logger = "0.11"
+log = "0.4"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+arboard = "3"
+rfd = "0.15"
+serde_json = "1"
+ring = "0.17"
+zeroize = "1"
+tempfile = "3"
+
+# The application icon is a bitmap: `src/icon.rs` decodes it and shrinks it for
+# the window, the brand mark, and - through the build script - the .ico.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+winit = "0.30"
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 16
+
+# The glow renderer is what runs on Kylin V10, and upstream's EGL fallback does
+# not reach EGL there (see vendor/README.md). One line is changed in a vendored
+# copy; everything else comes from crates.io.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }

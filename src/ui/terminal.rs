@@ -1,0 +1,3352 @@
+//! The terminal widget: paints a `vt100` screen and turns egui input into PTY
+//! bytes. Transport agnostic - the same widget drives SSH shells and local
+//! pseudo-consoles.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use egui::text::{LayoutJob, TextFormat};
+use egui::{
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, EventFilter, FontId, Layout, Modifiers,
+    Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+};
+use vt100::{Color, MouseProtocolMode};
+
+use crate::config::Palette;
+use crate::ssh::Backend;
+use crate::terminal::{
+    encode_mouse, Emulator, InputEncoder, KeyCode, Mods, MouseReport, TermState, MOUSE_LEFT,
+    MOUSE_MIDDLE, MOUSE_RELEASE, MOUSE_RIGHT, MOUSE_WHEEL_DOWN, MOUSE_WHEEL_UP,
+};
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// A cell selection, inclusive on both ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+}
+
+impl Selection {
+    fn normalized(self) -> Self {
+        if (self.start.0, self.start.1) <= (self.end.0, self.end.1) {
+            self
+        } else {
+            Self {
+                start: self.end,
+                end: self.start,
+            }
+        }
+    }
+
+    /// True when the drag never covered a single cell.
+    fn is_empty(self) -> bool {
+        let s = self.normalized();
+        s.start == s.end
+    }
+
+    fn contains(self, row: u16, col: u16) -> bool {
+        let s = self.normalized();
+        if row < s.start.0 || row > s.end.0 {
+            return false;
+        }
+        if s.start.0 == s.end.0 {
+            return col >= s.start.1 && col <= s.end.1;
+        }
+        if row == s.start.0 {
+            col >= s.start.1
+        } else if row == s.end.0 {
+            col <= s.end.1
+        } else {
+            true
+        }
+    }
+}
+
+/// Per-tab widget state.
+pub struct State {
+    pub selection: Option<Selection>,
+    pub dragging: bool,
+    pub reported_button: Option<u16>,
+    pub last_cell: Option<(u16, u16)>,
+    /// Ask the grid for the keyboard as soon as it is drawn again, used to
+    /// hand focus back after the right-click menu ate the click.
+    pub want_focus: bool,
+    /// Focus once the shell, rather than just authentication, is ready.
+    connected_focus: bool,
+    /// The id the grid's own response was given on the last frame, so the
+    /// application can tell "the terminal has the keyboard" from "a text field
+    /// does" without knowing how the id is derived.
+    pub focused_id: Option<egui::Id>,
+    ime: Composition,
+    /// Expected glyph advances, kept so that every cell can be dropped back
+    /// onto its own column.
+    guesses: Guesses,
+    /// What has been typed since the shell last saw an Enter.
+    ///
+    /// The emulator cannot answer this: after a keystroke the character exists
+    /// only on the far side of the wire, and reading it back off the screen
+    /// would mean knowing where the prompt ended. Keeping our own copy is what
+    /// makes a suggestion drop-down possible at all.
+    pub line: String,
+    /// The history the drop-down reads, shared by every session.
+    pub history: Option<std::sync::Arc<Mutex<crate::history::History>>>,
+    /// Whether the drop-down may open at all; the history is recorded either
+    /// way.
+    pub suggest: bool,
+    /// Which suggestion the arrow keys are standing on, and whether the list is
+    /// showing at all.
+    pub pick: usize,
+    pub suggesting: bool,
+    /// A suggestion picked this frame, to be written to the shell by the
+    /// caller that owns the backend.
+    pub apply: Option<String>,
+    /// Whether the clock gutter is drawn to the left of the grid.
+    ///
+    /// The times themselves are recorded either way - the emulator keeps one
+    /// per row - so this only decides whether the column is on screen.
+    pub show_marks: bool,
+}
+
+#[derive(Default)]
+struct Composition {
+    text: String,
+    active_range: Option<std::ops::Range<usize>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            dragging: false,
+            reported_button: None,
+            last_cell: None,
+            want_focus: false,
+            connected_focus: false,
+            focused_id: None,
+            ime: Composition::default(),
+            guesses: Guesses::default(),
+            line: String::new(),
+            history: None,
+            // Suggesting is the default; the setting turns it off.
+            suggest: true,
+            pick: 0,
+            suggesting: false,
+            apply: None,
+            show_marks: false,
+        }
+    }
+}
+
+/// Colours and metrics for one frame.
+pub struct Style<'a> {
+    pub font: FontId,
+    /// What a cell costs, and where the glyphs of a row sit inside it.
+    pub grid: Grid,
+    pub palette: &'a Palette,
+    /// Cursor phase, driven by the blink timer.
+    pub cursor_on: bool,
+    /// Air between the well wall and the first cell, in points.
+    pub pad: f32,
+    /// Corner radius of the well the grid sits in.
+    pub radius: f32,
+    /// Hairline around the well.
+    pub border: Color32,
+    /// Report what the user typed, so the owner can repeat it in the tab's
+    /// other views (broadcast input).
+    pub report_input: bool,
+    /// Put a fresh selection on the clipboard as soon as the drag ends.
+    pub copy_on_select: bool,
+    /// Right-click pastes, Shift+right-click opens the menu. The PuTTY habit,
+    /// and the reason the menu is reachable another way.
+    pub right_click_paste: bool,
+}
+
+/// The grid a terminal paints into: what one cell costs, and where the glyphs of
+/// a row sit inside the band it owns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Grid {
+    /// The box one character cell takes, in points.
+    pub cell: Vec2,
+    /// Points from the top of a row band to the top of the box its glyphs are
+    /// laid out in.
+    pub inset: f32,
+    /// Points from the top of a row band to the baseline those glyphs are drawn
+    /// on, which is where an underline is struck.
+    pub baseline: f32,
+    /// Points from that baseline to the bottom of the ink that hangs below it.
+    pub descent: f32,
+}
+
+/// The ascenders, descenders and rules that say how tall a row of ink is.
+const INK_PROBE: &str = "Hxlp|_";
+
+impl Grid {
+    /// The grid for one terminal face at one size.
+    ///
+    /// The width is the advance and nothing else: every column is placed from
+    /// this number, so it has to be the width the shaper itself charges for a
+    /// glyph. The height is the text box as `line_spacing` wants it. Latin asks
+    /// for little; a page of Chinese fills its box from edge to edge, and the
+    /// same row height reads as lines pressed against each other.
+    ///
+    /// What a row centres on the band is the ink of a face, not the box its
+    /// glyphs are laid out in. egui keeps a face's whole line gap under the
+    /// descent, so a row that centres its box parks the letters wherever that
+    /// gap happens to leave them. A face that keeps the gap below, as Consolas
+    /// does, then writes its text a couple of points above the block cursor -
+    /// which fills the cell, the way a terminal cursor does - and the two read
+    /// as two different lines.
+    pub fn measure(ctx: &Context, font: &FontId, line_spacing: f32) -> Self {
+        let (advance, glyph_box, ascent, ink) = ctx.fonts_mut(|fonts| {
+            let advance = fonts.glyph_width(font, 'M');
+            let laid = fonts.layout_no_wrap("M".to_string(), font.clone(), Color32::WHITE);
+            let ascent = laid
+                .rows
+                .first()
+                .and_then(|row| row.glyphs.first())
+                .map(|glyph| glyph.pos.y)
+                .unwrap_or(0.0);
+            let ink = fonts
+                .layout_no_wrap(INK_PROBE.to_string(), font.clone(), Color32::WHITE)
+                .mesh_bounds;
+            (advance, laid.size(), ascent, ink)
+        });
+        let box_height = glyph_box.y;
+        let width = if advance > 0.0 { advance } else { glyph_box.x };
+        if width <= 0.0 || box_height <= 0.0 {
+            return Self {
+                cell: Vec2::new(8.0, 16.0),
+                inset: 1.0,
+                baseline: 12.0,
+                descent: 3.0,
+            };
+        }
+        let ascent = if ascent > 0.0 {
+            ascent
+        } else {
+            box_height * 0.75
+        };
+        let height = box_height * line_spacing.clamp(0.6, 3.0);
+        let inked = ink.max.y > ink.min.y;
+        // The middle of the ink sits `(min.y + max.y) / 2` below the top of the
+        // box it is painted in, so a box this far below the top of the band puts
+        // that middle in the middle of the band. A face whose probe inked
+        // nothing has no ink to aim at and falls back on its box.
+        let inset = if inked {
+            (height - ink.min.y - ink.max.y) * 0.5
+        } else {
+            (height - box_height) * 0.5
+        };
+        Self {
+            cell: Vec2::new(width, height),
+            inset,
+            baseline: inset + ascent,
+            descent: if inked {
+                (ink.max.y - ascent).max(1.0)
+            } else {
+                (height - inset - ascent).max(1.0)
+            },
+        }
+    }
+}
+
+/// What the widget asks of its owner after a frame.
+#[derive(Default)]
+pub struct Output {
+    /// The grid changed size; the backend must be told.
+    pub resized: Option<(u16, u16)>,
+    /// Text to put on the system clipboard.
+    pub copy: Option<String>,
+    /// The notice asked for the session to be started again.
+    pub restart: bool,
+    /// The bytes this widget just wrote to its own shell, so a tab that
+    /// broadcasts its input can repeat them in its other views.
+    pub typed: Vec<u8>,
+    /// A URL was clicked: the grid must not also treat the press as the start
+    /// of a selection.
+    pub link_clicked: bool,
+    /// Alt+wheel asked for a font size change, in points.
+    ///
+    /// Zero for none. Kept as a request rather than applied here because the
+    /// font size is the application's setting, shared by every view.
+    pub zoom: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Input plumbing
+// ---------------------------------------------------------------------------
+
+fn send(backend: &Arc<Mutex<Option<Backend>>>, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(b) = backend.lock().unwrap().as_ref() {
+        b.send(bytes);
+    }
+}
+
+/// Scroll back to the live prompt, then write.
+fn type_into(emu: &Arc<Mutex<Emulator>>, backend: &Arc<Mutex<Option<Backend>>>, bytes: Vec<u8>) {
+    emu.lock().unwrap().scroll_to_bottom();
+    send(backend, bytes);
+}
+
+/// Handle a key that the suggestion list owns, when it is open.
+///
+/// Returns true when the key was consumed, which keeps it from reaching the
+/// shell: an Up that opened a suggestion must not also walk the shell's own
+/// history, or the two lists would move at once.
+fn take_suggestion_key(st: &mut State, event: &egui::Event) -> bool {
+    if !st.suggesting {
+        // Closed: every key belongs to the shell, including the arrows, which
+        // is what keeps the shell's own history working.
+        return false;
+    }
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    if modifiers.ctrl || modifiers.alt || modifiers.command {
+        // Ctrl+C and friends still belong to the shell; only the bare keys that
+        // navigate a list are taken.
+        return false;
+    }
+    match key {
+        egui::Key::ArrowDown => {
+            st.pick = st.pick.saturating_add(1) % crate::history::SUGGESTIONS;
+            true
+        }
+        egui::Key::ArrowUp => {
+            st.pick = st
+                .pick
+                .checked_sub(1)
+                .unwrap_or(crate::history::SUGGESTIONS - 1);
+            true
+        }
+        // Tab and Enter both take the highlighted line: Tab is what a shell's
+        // own completion answers to, and Enter is what the eye expects after
+        // walking a list. The command is inserted, not run - a second Enter
+        // sends it, which is how every completion behaves.
+        egui::Key::Tab | egui::Key::Enter => {
+            if let Some(history) = &st.history {
+                let line = st.line.clone();
+                let found = history.lock().unwrap().matches(&line, crate::history::SUGGESTIONS);
+                if let Some(picked) = found.get(st.pick.min(found.len().saturating_sub(1))) {
+                    st.apply = Some(picked.clone());
+                }
+            }
+            true
+        }
+        egui::Key::Escape => {
+            st.suggesting = false;
+            st.pick = 0;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn mods_of(m: &Modifiers) -> Mods {
+    Mods {
+        ctrl: m.ctrl,
+        alt: m.alt,
+        shift: m.shift,
+    }
+}
+
+/// Follow the line being typed, so a suggestion list knows what to match on.
+///
+/// This is deliberately a small model of a shell's line editor, not a faithful
+/// one. It tracks the two things a suggestion needs - the text so far, and when
+/// the line is finished - and treats everything else as the shell's business.
+/// A user who moves the caret into the middle of a line will make this buffer
+/// disagree with what is on screen; the caller checks that before showing
+/// anything, so a disagreement costs a suggestion rather than sending the wrong
+/// command.
+fn track_line(st: &mut State, event: &egui::Event) {
+    match event {
+        egui::Event::Text(text) => {
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    st.line.push(ch);
+                }
+            }
+        }
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            let ctrl = modifiers.ctrl || modifiers.command;
+            match key {
+                egui::Key::Enter => {
+                    // The shell has the line now; the next one starts empty.
+                    // When it ran is recorded by the emulator, one time per
+                    // row, so nothing extra is kept here.
+                    if let Some(history) = &st.history {
+                        let line = st.line.clone();
+                        if !line.trim().is_empty() {
+                            history.lock().unwrap().push(&line);
+                        }
+                    }
+                    st.line.clear();
+                    st.suggesting = false;
+                    st.pick = 0;
+                }
+                egui::Key::Backspace => {
+                    st.line.pop();
+                }
+                // Ctrl+C and Ctrl+U both throw the line away in every shell
+                // worth the name.
+                _ if ctrl && matches!(key, egui::Key::C | egui::Key::U) => {
+                    st.line.clear();
+                    st.suggesting = false;
+                    st.pick = 0;
+                }
+                _ => {}
+            }
+        }
+        egui::Event::Paste(text) => {
+            // A pasted multi-line block ends in a command as surely as Enter
+            // does, but splitting it here would need the shell's own quoting
+            // rules; only a single line is followed.
+            if !text.contains('\n') {
+                st.line.push_str(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour mapping
+// ---------------------------------------------------------------------------
+
+fn ansi(palette: &Palette, index: u8, bold: bool) -> Color32 {
+    let idx = if bold && index < 8 { index + 8 } else { index };
+    match idx {
+        0..=15 => {
+            let [r, g, b] = palette.ansi[idx as usize];
+            Color32::from_rgb(r, g, b)
+        }
+        16..=231 => {
+            let n = idx - 16;
+            let steps: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let (r, g, b) = (n / 36, (n % 36) / 6, n % 6);
+            Color32::from_rgb(steps[r as usize], steps[g as usize], steps[b as usize])
+        }
+        _ => {
+            let v = (8 + (idx as u16 - 232) * 10).min(255) as u8;
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+fn resolve(color: Color, palette: &Palette, foreground: bool, bold: bool) -> Color32 {
+    match color {
+        Color::Default => {
+            if foreground {
+                rgb(palette.foreground)
+            } else {
+                rgb(palette.background)
+            }
+        }
+        Color::Idx(index) => ansi(palette, index, bold),
+        Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+/// Everything that distinguishes one run of cells from the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    fg: Color32,
+    bg: Color32,
+    bold: bool,
+    italic: bool,
+    dim: bool,
+    underline: bool,
+    selected: bool,
+    /// True when the cell is drawn by a glyph meant to fill it, which is
+    /// laid out with the other such glyphs of the row: see [`fills_cell`].
+    fills: bool,
+}
+
+/// The two jobs the glyphs of one row are laid out in: the letters, and the
+/// glyphs that are drawn as their whole cell.
+const LETTERS: usize = 0;
+const CELLS: usize = 1;
+
+/// Which of the two a run of cells belongs to.
+fn the_job(fills: bool) -> usize {
+    if fills {
+        CELLS
+    } else {
+        LETTERS
+    }
+}
+
+/// Whether `ch` is drawn as the cell it stands in rather than as a mark on the
+/// baseline.
+///
+/// The blocks and shades a progress bar is built from are cut to fill a cell
+/// from floor to ceiling, which is more than a line of text asks for: Consolas
+/// inks the shade behind a bar a sixth of a row past the top of it and still
+/// stops short of the floor. Laid out beside the letters they bleed into the rows
+/// either side, so a dashboard bar arrives with its background painted across
+/// the words above it. They are grouped and drawn apart instead, standing on the
+/// floor of their own row.
+fn fills_cell(ch: char) -> bool {
+    (0x2580..=0x259f).contains(&(ch as u32))
+}
+
+/// Whether a glyph that fills its cell hangs from the ceiling of it rather than
+/// standing on the floor.
+///
+/// Four glyphs of the block range are drawn from the top of the cell down: the
+/// upper half block, the upper eighth, and the two quadrants that have nothing
+/// under the middle line. For those the edge that has to meet the cell is the
+/// top one. Every other block, shade, eighth and quadrant is bounded below by
+/// the floor of the cell, which is where the row has to put it.
+fn hangs_from_the_ceiling(ch: char) -> bool {
+    matches!(ch, '\u{2580}' | '\u{2594}' | '\u{2598}' | '\u{259d}')
+}
+
+/// How far a group of cells may be laid out before the pen is snapped back onto
+/// the grid, in points.
+const MAX_DRIFT: f32 = 0.25;
+
+/// The advance each character is expected to cost, in points.
+///
+/// Only the tables inside the font know that, and a character the terminal face
+/// does not own is not in them: it comes from a fallback face, or from the box
+/// egui paints when no face has it at all. A guess is good enough to decide where
+/// a group of cells ends, which is all it is used for - the width a group actually
+/// takes is measured before the pen moves on.
+#[derive(Default)]
+struct Guesses {
+    size: f32,
+    advances: HashMap<char, f32>,
+}
+
+impl Guesses {
+    /// The advance `ch` is expected to cost at `font.size`, looked up once.
+    fn guess(&mut self, ctx: &Context, font: &FontId, ch: char) -> f32 {
+        if self.size != font.size {
+            self.size = font.size;
+            self.advances.clear();
+        }
+        if let Some(advance) = self.advances.get(&ch) {
+            return *advance;
+        }
+        let advance = ctx.fonts_mut(|fonts| fonts.glyph_width(font, ch));
+        self.advances.insert(ch, advance);
+        advance
+    }
+}
+
+/// Append one run of cells to whichever of the two jobs it belongs to, closing a
+/// group as soon as the glyphs drift off the grid so that a wide fallback glyph,
+/// or a missing one, cannot take the rest of the row with it.
+#[allow(clippy::too_many_arguments)]
+fn append_cells(
+    jobs: &mut [LayoutJob; 2],
+    fills: bool,
+    guesses: &mut Guesses,
+    ctx: &Context,
+    font: &FontId,
+    cell_x: f32,
+    cells: &[(char, u16)],
+    format: TextFormat,
+) {
+    let mut text = String::new();
+    let mut guessed = 0.0;
+    let mut allotted = 0.0;
+    for &(ch, count) in cells {
+        let advance = guesses.guess(ctx, font, ch);
+        let budget = cell_x * f32::from(count);
+        // Nothing is known about a character the tables have no advance for.
+        let unknown = advance <= 0.0;
+        if !text.is_empty()
+            && (unknown || (guessed + advance - allotted - budget).abs() > MAX_DRIFT)
+        {
+            close_group(jobs, fills, ctx, &text, allotted, &format);
+            text.clear();
+            guessed = 0.0;
+            allotted = 0.0;
+        }
+        text.push(ch);
+        guessed += advance.max(0.0);
+        allotted += budget;
+        if unknown {
+            close_group(jobs, fills, ctx, &text, allotted, &format);
+            text.clear();
+            guessed = 0.0;
+            allotted = 0.0;
+        }
+    }
+    if !text.is_empty() {
+        close_group(jobs, fills, ctx, &text, allotted, &format);
+    }
+}
+
+/// Lay `text` out once to learn how wide it really is, then append it with just
+/// enough space in front of its neighbour to leave the pen on a cell boundary.
+///
+/// Only one of the two jobs gets the glyphs; the other is walked past all the
+/// same, because the two pens have to go on agreeing about where a column is.
+fn close_group(
+    jobs: &mut [LayoutJob; 2],
+    fills: bool,
+    ctx: &Context,
+    text: &str,
+    allotted: f32,
+    format: &TextFormat,
+) {
+    let mut measured = LayoutJob::default();
+    measured.append(text, 0.0, format.clone());
+    let width = ctx.fonts_mut(|fonts| fonts.layout_job(measured)).size().x;
+    jobs[the_job(fills)].append(text, allotted - width, format.clone());
+    jobs[the_job(!fills)].append("", allotted, format.clone());
+}
+
+/// egui centres fallback faces within the primary face's line box. A terminal
+/// instead needs one baseline, even when Chinese or emoji come from another
+/// face. Move both the glyph positions and their already tessellated vertices;
+/// changing only the positions would leave the painted text where it was.
+/// Keep egui's cached galley untouched, and avoid a copy for aligned Latin rows.
+fn align_baseline(galley: &mut Arc<egui::Galley>, baseline: f32) {
+    if galley.rows.iter().all(|row| {
+        row.glyphs
+            .iter()
+            .all(|glyph| (glyph.pos.y - baseline).abs() < 0.001)
+    }) {
+        return;
+    }
+    let galley = Arc::make_mut(galley);
+    galley.mesh_bounds = Rect::NOTHING;
+    for placed in &mut galley.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        for index in 0..row.glyphs.len() {
+            let glyph = row.glyphs[index];
+            let shift = baseline - glyph.pos.y;
+            let start = glyph.first_vertex as usize;
+            // Whitespace has no vertices; its range ends at the next glyph's
+            // start just like any other glyph. Decorations are painted apart.
+            let end = row
+                .glyphs
+                .get(index + 1)
+                .map_or(row.visuals.glyph_vertex_range.end, |next| {
+                    next.first_vertex as usize
+                });
+            for vertex in &mut row.visuals.mesh.vertices[start..end] {
+                vertex.pos.y += shift;
+            }
+            row.glyphs[index].pos.y = baseline;
+        }
+        row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
+        galley.mesh_bounds |= row.visuals.mesh_bounds.translate(placed.pos.to_vec2());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Paint the time each visible row was written, in the gutter left of the grid.
+///
+/// The stamps live beside the grid rather than inside it, so the text a program
+/// wrote is exactly what is on screen - writing into the grid would corrupt
+/// output a program may read back. A row with no stamp is left blank rather
+/// than filled with a guess.
+fn paint_stamps(
+    painter: &Painter,
+    well: Rect,
+    cells: Rect,
+    style: &Style<'_>,
+    stamps: &std::collections::VecDeque<std::time::SystemTime>,
+    rows: u16,
+    scroll_offset: usize,
+) {
+    if stamps.is_empty() || style.grid.cell.x <= 0.0 {
+        return;
+    }
+    let cell = style.grid.cell;
+    let colour = rgb(style.palette.foreground).gamma_multiply(0.45);
+    // The newest stamp is the row the shell last wrote. The view may be
+    // scrolled back, so the page starts that many stamps from the end.
+    let total = stamps.len();
+    let page_end = total.saturating_sub(scroll_offset);
+    let page_start = page_end.saturating_sub(rows as usize);
+    for (index, at) in stamps.iter().skip(page_start).take(rows as usize).enumerate() {
+        let y = cells.min.y + index as f32 * cell.y + cell.y * 0.5;
+        painter.text(
+            Pos2::new(well.left() + 2.0, y),
+            Align2::LEFT_CENTER,
+            format!("[{}]", clock_of(*at)),
+            FontId::proportional(9.5),
+            colour,
+        );
+    }
+}
+
+/// `10:03:35` in local time.
+fn clock_of(at: std::time::SystemTime) -> String {
+    let since = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+        + local_hour_offset() * 3600;
+    let rem = since.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// The local UTC offset in whole hours, read once.
+///
+/// A timezone database is a heavy dependency for a column of clock times;
+/// asking the system costs one process launch for the life of the program.
+fn local_hour_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let text = text.trim();
+                if text.len() == 5 {
+                    let sign = if text.starts_with('-') { -1 } else { 1 };
+                    let hours: i64 = text[1..3].parse().unwrap_or(0);
+                    return sign * hours;
+                }
+            }
+            0
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    })
+}
+
+fn paint(
+    painter: &Painter,
+    ctx: &Context,
+    rect: Rect,
+    term: &Emulator,
+    style: &Style<'_>,
+    guesses: &mut Guesses,
+    selection: Option<Selection>,
+    rows: u16,
+    cols: u16,
+    scroll_offset: usize,
+    focused: bool,
+) {
+    let default_bg = rgb(style.palette.background);
+    let default_fg = rgb(style.palette.foreground);
+    let selection_bg = rgb(style.palette.selection);
+    let cell = style.grid.cell;
+    // A row is usually taller than the text in it. The glyphs keep their own
+    // height and take the middle of the band - the middle of their ink, not of
+    // the box egui laid them out in - so the block cursor, which fills the
+    // cell, has the text it stands for in the middle of it.
+    let inset = style.grid.inset;
+    let screen = term.screen();
+    let mut cells: Vec<(char, u16)> = Vec::new();
+
+    for row in 0..rows {
+        let y = rect.min.y + row as f32 * cell.y;
+        let mut jobs = [LayoutJob::default(), LayoutJob::default()];
+        let mut col = 0u16;
+        while col < cols {
+            let Some(first) = screen.cell(row, col) else {
+                col += 1;
+                continue;
+            };
+            let run = run_style(first, style.palette, selection, row, col);
+            let start = col;
+            cells.clear();
+            while col < cols {
+                let Some(c) = screen.cell(row, col) else {
+                    break;
+                };
+                if c.is_wide_continuation() {
+                    // The glyph was already emitted by the cell on its left.
+                    col += 1;
+                    continue;
+                }
+                if run_style(c, style.palette, selection, row, col) != run {
+                    break;
+                }
+                // A wide glyph owns its own cell and the one that follows it.
+                let wide = col.checked_add(1).is_some_and(|next| {
+                    screen
+                        .cell(row, next)
+                        .is_some_and(|following| following.is_wide_continuation())
+                });
+                let count = if wide { 2 } else { 1 };
+                match c.contents().chars().next() {
+                    Some(ch) => cells.push((ch, count)),
+                    None => cells.push((' ', count)),
+                }
+                col += count;
+            }
+            if cells.is_empty() {
+                continue;
+            }
+
+            let x = rect.min.x + start as f32 * cell.x;
+            let width = (col - start) as f32 * cell.x;
+            let box_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, cell.y));
+            if run.selected {
+                painter.rect_filled(box_rect, 0.0, selection_bg);
+            } else if run.bg != default_bg {
+                painter.rect_filled(box_rect, 0.0, run.bg);
+            }
+            if run.underline {
+                // Struck just under the letters rather than at the foot of the
+                // cell, so it stays with the text as the row grows taller.
+                painter.hline(
+                    x..=x + width,
+                    y + style.grid.baseline + style.grid.descent * 0.5,
+                    Stroke::new(1.0, run.fg),
+                );
+            }
+
+            let font_id = style.font.clone();
+            let color = if run.selected { default_bg } else { run.fg };
+            let color = if run.dim {
+                color.linear_multiply(0.65)
+            } else {
+                color
+            };
+            append_cells(
+                &mut jobs,
+                run.fills,
+                guesses,
+                ctx,
+                &style.font,
+                cell.x,
+                &cells,
+                TextFormat {
+                    font_id,
+                    color,
+                    italics: run.italic,
+                    ..TextFormat::default()
+                },
+            );
+        }
+
+        // The glyphs that fill a cell reach past the row they stand in, and a bar
+        // whose ink is let out of its row paints its background across the words
+        // above it and the words below. Every terminal cuts a cell to the grid it
+        // is drawn on, and so does this one - of those glyphs alone, because a
+        // row of letters is measured to sit in the middle of the band and asks to
+        // be allowed past it when the band is squeezed shorter than the face.
+        let band = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(rect.width(), cell.y));
+        for fills in [false, true] {
+            let job = std::mem::take(&mut jobs[the_job(fills)]);
+            if job.text.is_empty() {
+                continue;
+            }
+            // Whatever stands on the floor of a cell among them decides which
+            // edge of the row the run is measured from: a run of nothing but
+            // upper halves has no bottom edge to aim at.
+            let on_the_floor = job.text.chars().any(|ch| !hangs_from_the_ceiling(ch));
+            let mut galley = painter.layout_job(job);
+            if !fills {
+                align_baseline(&mut galley, style.grid.baseline - inset);
+            }
+            // The glyphs that fill a cell are measured against the cell rather
+            // than against the line they stand in: left on the baseline an eighth
+            // block hangs into the row below, and a bar misses the floor.
+            let ink = galley.mesh_bounds;
+            let at = match (fills, on_the_floor, ink.is_finite()) {
+                (true, true, true) => Pos2::new(rect.min.x, y + cell.y - ink.max.y),
+                (true, false, true) => Pos2::new(rect.min.x, y - ink.min.y),
+                _ => Pos2::new(rect.min.x, y + inset),
+            };
+            if fills {
+                painter.with_clip_rect(band).galley(at, galley, default_fg);
+            } else {
+                painter.galley(at, galley, default_fg);
+            }
+        }
+    }
+
+    // The cursor belongs to the live screen, not to scrollback.
+    let state = term.state();
+    if scroll_offset == 0 && !state.hide_cursor && (style.cursor_on || !focused) {
+        let (crow, ccol) = term.cursor();
+        if crow < rows && ccol < cols {
+            let at = Rect::from_min_size(
+                Pos2::new(
+                    rect.min.x + ccol as f32 * cell.x,
+                    rect.min.y + crow as f32 * cell.y,
+                ),
+                cell,
+            )
+            .shrink(1.0);
+            let color = rgb(style.palette.cursor);
+            if focused {
+                painter.rect_filled(at, 0.0, color);
+            } else {
+                painter.rect_stroke(at, 0.0, Stroke::new(1.0, color), StrokeKind::Middle);
+            }
+        }
+    }
+}
+
+fn run_style(
+    c: &vt100::Cell,
+    palette: &Palette,
+    selection: Option<Selection>,
+    row: u16,
+    col: u16,
+) -> Run {
+    // Resolve defaults and bold against their original roles before swapping:
+    // inverse default ink must become the default ground, not light ink again.
+    let fg = resolve(c.fgcolor(), palette, true, c.bold());
+    let bg = resolve(c.bgcolor(), palette, false, false);
+    let (fg, bg) = if c.inverse() { (bg, fg) } else { (fg, bg) };
+    Run {
+        fg,
+        bg,
+        bold: c.bold(),
+        italic: c.italic(),
+        dim: c.dim(),
+        underline: c.underline(),
+        selected: selection.is_some_and(|s| s.contains(row, col)),
+        fills: c.contents().chars().next().is_some_and(fills_cell),
+    }
+}
+// ---------------------------------------------------------------------------
+// Widget
+// ---------------------------------------------------------------------------
+
+/// The strip a finished session is announced in, in points.
+const STRIP: f32 = 30.0;
+
+/// How many columns the timestamp gutter takes from the left of the grid.
+///
+/// `[10:03:35] ` is ten characters, plus one for the gap before the text.
+const GUTTER_COLS: f32 = 11.0;
+
+/// What a terminal says about a session that is no longer running.
+///
+/// A grid that only stops moving is easily mistaken for one that is still
+/// thinking, so a dead session gets the bottom of the well to say so in, and
+/// the button that starts the whole thing over.
+pub struct Notice {
+    /// Why the session is over: drawn in `tone`.
+    pub text: String,
+    /// Label of the button that opens the session again.
+    pub action: Option<String>,
+    /// The colour of the message: grey for a clean exit, red for a failure.
+    pub tone: Color32,
+}
+
+/// Draw one terminal and read its input.
+///
+/// `notice` is what the owner of the session wants said about it no longer
+/// running. It gets the bottom strip of the well, and its button comes back as
+/// [`Output::restart`].
+pub fn show(
+    ui: &mut Ui,
+    emu: &Arc<Mutex<Emulator>>,
+    backend: &Arc<Mutex<Option<Backend>>>,
+    st: &mut State,
+    style: &Style<'_>,
+    notice: Option<&Notice>,
+) -> (Output, egui::Response) {
+    let mut out = Output::default();
+
+    // ---- geometry -------------------------------------------------------
+    // A session that is over gets the bottom of the well to say so in. The strip
+    // comes off the grid rather than being painted over it: a reason with a row
+    // of glyphs through it is worth less than a row of scrollback. A window too
+    // short to spare one is a window with the notice left out rather than one
+    // whose grid is squeezed to nothing.
+    let room = ui.available_size_before_wrap();
+    let notice = notice.filter(|_| room.y > 5.0 * STRIP);
+    let strip = if notice.is_some() { STRIP } else { 0.0 };
+    let available = room - Vec2::new(2.0 * style.pad, 2.0 * style.pad + strip);
+    // The gutter comes out of the width before the column count is worked out,
+    // so the shell is told a width that matches what is actually painted.
+    let gutter_width = if st.show_marks {
+        GUTTER_COLS * style.grid.cell.x
+    } else {
+        0.0
+    };
+    let fits = Vec2::new(
+        (available.x - gutter_width).max(style.grid.cell.x),
+        available.y,
+    );
+    let (want_cols, want_rows) = fit(fits, style.grid.cell);
+    let (rows, cols) = {
+        let mut term = emu.lock().unwrap();
+        if (want_cols, want_rows) != term.size() {
+            out.resized = Some(term.resize(want_rows, want_cols));
+        }
+        term.size()
+    };
+
+    let span = Vec2::new(
+        cols as f32 * style.grid.cell.x,
+        rows as f32 * style.grid.cell.y,
+    );
+    let size = Vec2::new(
+        span.x.min(available.x).max(style.grid.cell.x),
+        span.y.min(available.y).max(style.grid.cell.y),
+    ) + Vec2::new(2.0 * style.pad, 2.0 * style.pad + strip);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let menu_open = response.context_menu_opened() || response.secondary_clicked();
+    let ready = backend.lock().unwrap().is_some();
+    let can_focus =
+        ui.is_enabled() && !menu_open && ui.memory(|mem| mem.is_above_modal_layer(ui.layer_id()));
+    if can_focus
+        && (st.want_focus
+            || (ready && !st.connected_focus)
+            || response.clicked_by(egui::PointerButton::Primary))
+    {
+        st.want_focus = false;
+        st.connected_focus |= ready;
+        response.request_focus();
+    }
+    let focused = can_focus && response.has_focus();
+    st.focused_id = Some(response.id);
+    if !focused || response.gained_focus() {
+        st.ime = Composition::default();
+    }
+    // The cells live inside a rounded well: the padding keeps the first column
+    // off the border and the radius keeps the corner from cutting glyphs.
+    let well = Rect::from_min_size(
+        rect.min + Vec2::splat(style.pad),
+        rect.size() - Vec2::splat(2.0 * style.pad),
+    );
+    // The notice takes the last `strip` points of the well and the cells stop
+    // above it, so a pointer reaching for the button cannot select a cell that
+    // is no longer there. The wheel still scrolls from anywhere in the widget,
+    // notice included.
+    let cells = Rect::from_min_size(well.min, well.size() - Vec2::new(0.0, strip));
+    // The timestamp gutter takes columns off the left of the well. The grid is
+    // drawn to the right of it and the shell is told a correspondingly narrower
+    // width, so nothing is ever painted over a glyph: the terminal really is
+    // that many columns narrower while the times are showing.
+    let gutter = if st.show_marks {
+        GUTTER_COLS * style.grid.cell.x
+    } else {
+        0.0
+    };
+    let cells = Rect::from_min_size(
+        Pos2::new(cells.left() + gutter, cells.top()),
+        Vec2::new((cells.width() - gutter).max(style.grid.cell.x), cells.height()),
+    );
+    ui.painter().rect(
+        rect,
+        style.radius,
+        rgb(style.palette.background),
+        (1.0, style.border),
+        StrokeKind::Inside,
+    );
+
+    // A terminal owns its keys: Tab is shell completion, the arrows are history
+    // and cursor movement, Escape cancels. Tell egui not to spend them on
+    // keyboard focus navigation while this grid holds the focus.
+    if focused {
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                response.id,
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
+
+    if let Some(notice) = notice {
+        out.restart = notice_strip(ui, notice, style, well, strip);
+    }
+    // ---- scrollbar ------------------------------------------------------
+    // A terminal with history needs a thumb that says how much of it there is
+    // and where in it the user is standing: without one, scrolling back looks
+    // exactly like a screen that stopped updating.
+    if scrollbar(ui, emu, cells, style, rows) {
+        ui.ctx().request_repaint();
+    }
+    let term_state = emu.lock().unwrap().state();
+
+    // ---- pointer --------------------------------------------------------
+    let pointer = ui.input(|i| i.pointer.clone());
+    let hover = response.hover_pos();
+    if response.middle_clicked() {
+        if let Some(text) = clipboard_text() {
+            type_into(emu, backend, InputEncoder(term_state).paste(&text));
+        }
+    }
+
+    let modifiers = ui.input(|i| i.modifiers);
+    // Right-click pastes when the setting says so; Shift+right-click is the
+    // way back to the menu, which is why the menu keeps working either way.
+    if style.right_click_paste && !modifiers.shift && response.secondary_clicked() {
+        if let Some(text) = clipboard_text() {
+            type_into(emu, backend, InputEncoder(term_state).paste(&text));
+        }
+    }
+    // A press belongs to us only when it started inside the grid; a release
+    // belongs to us whenever we are still holding our own drag state.
+    let started_inside = !menu_open && pointer.press_origin().is_some_and(|p| rect.contains(p));
+    let active_cell = pointer
+        .interact_pos()
+        .or(hover)
+        .and_then(|p| cell_at(cells, style.grid.cell, p));
+
+    // ---- links ----------------------------------------------------------
+    // A URL under the pointer turns into a hand, and Ctrl+click opens it. The
+    // click is only taken when it really is a link, so Ctrl+click still starts
+    // a selection anywhere else on the grid.
+    let link = hover.and_then(|pos| link_at(emu, cells, style.grid.cell, pos));
+    if let Some(link) = &link {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        response.clone().on_hover_text(&link.url);
+        if modifiers.ctrl && pointer.primary_clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+            out.link_clicked = true;
+        }
+    }
+    let _ = &link;
+
+    if started_inside && !out.link_clicked {
+        if let Some(cell) = active_cell {
+            let mods = mods_of(&modifiers);
+            if pointer.primary_pressed() {
+                st.selection = None;
+                st.reported_button = None;
+                st.dragging = false;
+                if term_state.mouse_mode != MouseProtocolMode::None {
+                    st.reported_button = Some(MOUSE_LEFT);
+                    st.last_cell = Some(cell);
+                    type_report(
+                        backend,
+                        &term_state,
+                        MouseReport::Press { button: MOUSE_LEFT },
+                        cell,
+                        mods,
+                    );
+                } else {
+                    st.selection = Some(Selection {
+                        start: cell,
+                        end: cell,
+                    });
+                    st.dragging = true;
+                }
+            } else {
+                let button = if pointer.secondary_pressed() {
+                    Some(MOUSE_RIGHT)
+                } else if pointer.button_pressed(egui::PointerButton::Middle) {
+                    Some(MOUSE_MIDDLE)
+                } else {
+                    None
+                };
+                if let Some(button) = button {
+                    if term_state.mouse_mode != MouseProtocolMode::None {
+                        st.reported_button = Some(button);
+                        st.last_cell = Some(cell);
+                        type_report(
+                            backend,
+                            &term_state,
+                            MouseReport::Press { button },
+                            cell,
+                            mods,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if st.dragging || st.reported_button.is_some() {
+        // Keep tracking even if the pointer wanders off the last row.
+        if let Some(cell) = active_cell {
+            if let Some(button) = st.reported_button {
+                if st.last_cell != Some(cell) {
+                    st.last_cell = Some(cell);
+                    type_report(
+                        backend,
+                        &term_state,
+                        MouseReport::Drag { button },
+                        cell,
+                        mods_of(&modifiers),
+                    );
+                }
+            } else if let Some(sel) = &mut st.selection {
+                sel.end = cell;
+            }
+        }
+    }
+
+    if pointer.any_released() && (st.dragging || st.reported_button.is_some()) {
+        let mods = mods_of(&modifiers);
+        if let Some(button) = st.reported_button.take() {
+            if let Some(cell) = st.last_cell.take() {
+                type_report(backend, &term_state, MouseReport::Release, cell, mods);
+                let _ = button;
+            }
+        } else if let Some(sel) = st.selection.take() {
+            if sel.is_empty() {
+                // A plain click: clear the old selection.
+            } else {
+                st.selection = Some(sel);
+                // The selection stays on screen either way; the setting only
+                // decides whether letting go of the drag also copies it.
+                if style.copy_on_select {
+                    let text = emu.lock().unwrap().text_between(sel.start, sel.end);
+                    if !text.is_empty() {
+                        out.copy = Some(text);
+                    }
+                }
+            }
+        }
+        st.dragging = false;
+    }
+    // ---- wheel ----------------------------------------------------------
+    let hovered = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+    if hovered {
+        let scroll = ui.input(|i| i.smooth_scroll_delta).y;
+        if scroll.abs() > 1.0 {
+            // Alt turns the wheel into a font size control, the gesture every
+            // browser and editor uses. Without the modifier the wheel is
+            // scrollback, and it is not taken from the program underneath:
+            // vim and tmux want Alt+wheel too, but they cannot have it while
+            // the grid holds the pointer - the user's expectation at a prompt
+            // is the editor's, and the shell never sees wheel events anyway
+            // unless the program asked for mouse reporting.
+            if ui.input(|i| i.modifiers.alt) {
+                // One point per notch, read from the wheel events themselves.
+                // `smooth_scroll_delta` carries inertia, so a single flick fed
+                // this branch for several frames and took the font from 14 to
+                // 35 points in one gesture.
+                let notches: i32 = ui.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::MouseWheel { delta, .. } => {
+                                Some(delta.y.signum() as i32)
+                            }
+                            _ => None,
+                        })
+                        .sum()
+                });
+                out.zoom += notches;
+            } else {
+                let lines = (scroll / style.grid.cell.y).trunc() as isize;
+                if lines != 0 {
+                    emu.lock().unwrap().scroll(lines);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+
+    // ---- keyboard -------------------------------------------------------
+    if focused {
+        keyboard(ui, emu, backend, st, term_state, &mut out, style.report_input);
+    }
+
+    // Paint after input so a drag's new endpoint is visible in this frame,
+    // even when the pointer stops moving before the next repaint.
+    {
+        let term = emu.lock().unwrap();
+        paint(
+            &ui.painter_at(rect),
+            ui.ctx(),
+            cells,
+            &term,
+            style,
+            &mut st.guesses,
+            st.selection,
+            rows,
+            cols,
+            term.scroll_offset,
+            focused,
+        );
+        if st.show_marks {
+            paint_stamps(
+                &ui.painter_at(rect),
+                well,
+                cells,
+                style,
+                term.stamps(),
+                rows,
+                term.scroll_offset,
+            );
+        }
+        if focused && ui.memory(|mem| mem.owns_ime_events(response.id)) {
+            ime_output(ui, cells, term.cursor(), style, &st.ime);
+        }
+        if focused {
+            suggestions(
+                ui,
+                cells,
+                term.cursor(),
+                style,
+                st,
+                term_state,
+                term.scroll_offset,
+            );
+        }
+    }
+
+    // A suggestion clicked this frame is written now rather than next frame:
+    // the list is drawn after the keyboard has been read, so waiting would
+    // leave the click looking unresponsive. Done outside the emulator lock
+    // above, because writing to the shell takes it again.
+    if let Some(line) = st.apply.take() {
+        let mut bytes = vec![0x7f; st.line.chars().count()];
+        st.line.clear();
+        st.suggesting = false;
+        st.pick = 0;
+        bytes.extend_from_slice(line.as_bytes());
+        st.line.push_str(&line);
+        type_into(emu, backend, bytes.clone());
+        if style.report_input {
+            out.typed = bytes;
+        }
+    }
+
+    (out, response)
+}
+
+/// Preedit stays local; the shell only receives the committed UTF-8 text.
+/// Publish the live cursor position so the OS can place its candidate window.
+/// Draw the history suggestions under the cursor.
+///
+/// The list is anchored one cell below the caret, the way a shell's own
+/// completion appears, and it is drawn as its own layer so it can hang over
+/// the rows below without disturbing the grid.
+///
+/// It stays shut unless every one of these holds: the shell is not running a
+/// full-screen program (whose screen the list would scribble over), something
+/// has been typed, the list has something to offer, and nothing is scrolling
+/// back to look at history.
+fn suggestions(
+    ui: &Ui,
+    cells: Rect,
+    (row, col): (u16, u16),
+    style: &Style<'_>,
+    st: &mut State,
+    term_state: TermState,
+    scroll_offset: usize,
+) {
+    st.suggesting = false;
+    // A full-screen program owns every cell of the screen; a list drawn over it
+    // would be scribbling inside someone else's picture. Scrolled-back output
+    // is the same problem in a quieter form: the caret is not where the list
+    // would be anchored.
+    if term_state.alternate_screen || scroll_offset > 0 {
+        st.pick = 0;
+        return;
+    }
+    if !st.suggest {
+        st.pick = 0;
+        return;
+    }
+    let Some(history) = &st.history else {
+        return;
+    };
+    if st.line.trim().is_empty() {
+        return;
+    }
+    let matches = history.lock().unwrap().matches(&st.line, crate::history::SUGGESTIONS);
+    if matches.is_empty() {
+        st.pick = 0;
+        return;
+    }
+    st.suggesting = true;
+    let pick = st.pick.min(matches.len() - 1);
+    st.pick = pick;
+
+    let cell = style.grid.cell;
+    let anchor = Pos2::new(
+        (cells.left() + col as f32 * cell.x).min(cells.right() - cell.x),
+        (cells.top() + (row + 1) as f32 * cell.y).min(cells.bottom()),
+    );
+    let to_global = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    let anchor = to_global * anchor;
+
+    let mut apply = None;
+    egui::Area::new(egui::Id::new(("history-suggest", ui.id())))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(anchor)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(4, 4))
+                .show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    for (index, line) in matches.iter().enumerate() {
+                        let chosen = index == pick;
+                        let text = egui::RichText::new(line).monospace().size(12.0);
+                        if ui.selectable_label(chosen, text).clicked() {
+                            apply = Some(line.clone());
+                        }
+                    }
+                });
+        });
+    if let Some(line) = apply {
+        st.apply = Some(line);
+    }
+}
+
+fn ime_output(
+    ui: &Ui,
+    cells: Rect,
+    (row, col): (u16, u16),
+    style: &Style<'_>,
+    composition: &Composition,
+) {
+    let cell = style.grid.cell;
+    let origin = Pos2::new(
+        (cells.left() + col as f32 * cell.x).min(cells.right() - cell.x),
+        (cells.top() + row as f32 * cell.y).min(cells.bottom() - cell.y),
+    );
+    let mut cursor = Rect::from_min_size(origin, Vec2::new(1.0, cell.y));
+    if !composition.text.is_empty() {
+        let mut job = LayoutJob::default();
+        for (index, ch) in composition.text.chars().enumerate() {
+            let selected = composition
+                .active_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&index));
+            job.append(
+                &ch.to_string(),
+                0.0,
+                TextFormat {
+                    font_id: style.font.clone(),
+                    color: rgb(if selected {
+                        style.palette.background
+                    } else {
+                        style.palette.foreground
+                    }),
+                    background: rgb(if selected {
+                        style.palette.foreground
+                    } else {
+                        style.palette.background
+                    }),
+                    underline: Stroke::new(1.0, rgb(style.palette.cursor)),
+                    ..Default::default()
+                },
+            );
+        }
+        let painter = ui.painter_at(cells);
+        let mut galley = painter.layout_job(job);
+        align_baseline(&mut galley, style.grid.baseline - style.grid.inset);
+        let at = Pos2::new(
+            origin
+                .x
+                .min((cells.right() - galley.size().x).max(cells.left())),
+            origin.y + style.grid.inset,
+        );
+        let cursor_char = composition
+            .active_range
+            .as_ref()
+            .map_or_else(|| composition.text.chars().count(), |range| range.end);
+        cursor.min.x = (at.x
+            + galley
+                .pos_from_cursor(egui::text::CCursor::new(cursor_char))
+                .left())
+        .clamp(cells.left(), cells.right() - 1.0);
+        cursor.max.x = cursor.min.x + 1.0;
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(at.x, origin.y),
+                Vec2::new(galley.size().x, cell.y),
+            ),
+            0.0,
+            rgb(style.palette.background),
+        );
+        painter.galley(at, galley, rgb(style.palette.foreground));
+    }
+    let to_global = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    ui.output_mut(|out| {
+        out.ime = Some(egui::output::IMEOutput {
+            purpose: egui::IMEPurpose::Terminal,
+            // egui-winit 0.36 forwards `rect`, not `cursor_rect`, to winit.
+            // Sending the entire terminal made Windows exclude the whole
+            // screen when positioning IME UI on every keyboard event.
+            rect: to_global * cursor,
+            cursor_rect: to_global * cursor,
+            should_interrupt_composition: false,
+        });
+    });
+}
+
+/// Paint the strip a finished session is announced in, and report whether its
+/// button was pressed.
+///
+/// The reason the grid stopped moving and the way to start it again belong
+/// together, so the strip lives inside the well rather than in a bar nobody
+/// looks at. The message is one line and truncates: the strip is only so tall,
+/// and the beginning of a long reason is more use than all of a short one
+/// pushed off the edge.
+fn notice_strip(ui: &mut Ui, notice: &Notice, style: &Style<'_>, well: Rect, strip: f32) -> bool {
+    let band = Rect::from_min_size(
+        Pos2::new(well.min.x, well.max.y - strip),
+        Vec2::new(well.width(), strip),
+    );
+    if band.width() <= 0.0 || band.height() <= 0.0 {
+        return false;
+    }
+    let painter = ui.painter_at(band);
+    painter.hline(band.x_range(), band.min.y, Stroke::new(1.0, style.border));
+
+    // The button is measured before the message is laid out, so the two cannot
+    // land on top of one another however long either of them turns out to be.
+    // The button paints its text at the same size the probe does, plus the
+    // horizontal padding of a themed button: 32 pt of room is that, generously.
+    let action = notice
+        .action
+        .as_ref()
+        .map(|label| (label, label_width(&painter, label) + 32.0));
+    let inset = 12.0;
+    let room = (band.width() - 2.0 * inset - action.as_ref().map_or(0.0, |(_, w)| *w)).max(0.0);
+    let message = Rect::from_min_size(
+        Pos2::new(band.min.x + inset, band.min.y),
+        Vec2::new(room, strip),
+    );
+    let _ = ui
+        .new_child(
+            UiBuilder::new()
+                .id_salt("notice message")
+                .max_rect(message)
+                .layout(Layout::left_to_right(Align::Center)),
+        )
+        .add(
+            egui::Label::new(
+                RichText::new(notice.text.as_str())
+                    .size(12.5)
+                    .color(notice.tone),
+            )
+            .truncate()
+            .selectable(false),
+        );
+
+    let Some((label, width)) = action else {
+        return false;
+    };
+    // The button owns only its own end of the band. Giving it the whole width -
+    // which it used to have - put its hit area under the message as well, so a
+    // press meant for the message landed on the button and the other way round.
+    let box_ = Rect::from_min_max(
+        Pos2::new((band.max.x - inset - width).max(band.min.x), band.min.y),
+        Pos2::new(band.max.x - inset, band.max.y),
+    );
+    ui.new_child(
+        UiBuilder::new()
+            .id_salt("notice action")
+            .max_rect(box_)
+            .layout(Layout::right_to_left(Align::Center)),
+    )
+    .add(egui::Button::new(RichText::new(label.as_str()).size(12.5)).small())
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .clicked()
+}
+
+/// How wide the label of the notice's button is, at the size the button draws it.
+fn label_width(painter: &Painter, label: &str) -> f32 {
+    painter
+        .layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(12.5),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+}
+
+/// How many cells fit in `available`.
+pub fn fit(available: Vec2, cell: Vec2) -> (u16, u16) {
+    if cell.x <= 0.0 || cell.y <= 0.0 {
+        return (80, 24);
+    }
+    let cols = (available.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
+    let rows = (available.y / cell.y).floor().clamp(2.0, 1000.0) as u16;
+    (cols, rows)
+}
+
+/// Grid coordinates of a pixel position.
+fn cell_at(rect: Rect, cell: Vec2, pos: Pos2) -> Option<(u16, u16)> {
+    if !rect.contains(pos) || cell.x <= 0.0 || cell.y <= 0.0 {
+        return None;
+    }
+    let col = ((pos.x - rect.min.x) / cell.x).floor();
+    let row = ((pos.y - rect.min.y) / cell.y).floor();
+    if col < 0.0 || row < 0.0 {
+        return None;
+    }
+    Some((row as u16, col as u16))
+}
+
+/// A URL found on a row of the grid.
+struct Link {
+    /// The whole address, as it would be opened.
+    url: String,
+}
+
+/// The URL under the pointer, if there is one.
+///
+/// A terminal cannot tell a link from any other text, so this reads the row
+/// the pointer is on and looks for an address the way a reader would: `http(s)`
+/// or `ftp` up to the next space, with trailing punctuation that belongs to the
+/// sentence rather than to the address trimmed off.
+fn link_at(emu: &Arc<Mutex<Emulator>>, cells: Rect, cell: Vec2, pos: Pos2) -> Option<Link> {
+    let (row, col) = cell_at(cells, cell, pos)?;
+    // The row is collected one column at a time, so a wide character - which
+    // occupies two grid columns but one string position - cannot shift the
+    // mapping between what the pointer is over and what the scan found.
+    let mut columns: Vec<String> = Vec::new();
+    {
+        let term = emu.lock().unwrap();
+        let (_, cols) = term.size();
+        for column in 0..cols {
+            columns.push(match term.screen().cell(row, column) {
+                Some(cell) if !cell.contents().is_empty() => cell.contents().to_string(),
+                _ => " ".to_string(),
+            });
+        }
+    }
+    url_at(&columns, col as usize).map(|url| Link { url })
+}
+
+/// The URL covering `column` in a row given one cell per grid column, if any.
+///
+/// Takes the row as cells rather than as a string because a grid column and a
+/// string byte are not the same thing: an ideograph is one cell, two columns
+/// wide, and several bytes. Working in cells keeps the answer aligned with what
+/// the pointer is over.
+///
+/// Split out from the pointer path so the test exercises the same scan the
+/// application runs rather than a copy of it.
+fn url_at(columns: &[String], column: usize) -> Option<String> {
+    // The row as text, plus the grid column each *character* of it came from.
+    //
+    // Every column contributes exactly one character here - a blank cell
+    // becomes a space - so the text and `starts` stay index-aligned and a byte
+    // offset into the text can be turned back into the column the pointer is
+    // over. Skipping the spaces instead would break that alignment, which is
+    // the bug this function used to have.
+    let mut text = String::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (index, cell) in columns.iter().enumerate() {
+        let ch = if cell == " " {
+            ' '
+        } else {
+            cell.chars().next().unwrap_or(' ')
+        };
+        text.push(ch);
+        starts.push(index);
+    }
+    let trimmed = text.trim_end();
+    let mut search_from = 0;
+    while let Some(at) = ["https://", "http://", "ftp://"]
+        .iter()
+        .filter_map(|scheme| trimmed[search_from..].find(scheme).map(|i| (i + search_from, *scheme)))
+        .min_by_key(|(start, _)| *start)
+    {
+        let (start, scheme) = at;
+        let rest = &trimmed[start..];
+        // The address ends at the first space, which is where the column pad
+        // above turns an empty cell back into one.
+        let end = rest.find(' ').unwrap_or(rest.len());
+        let raw = &rest[..end];
+        // A full stop, comma or closing bracket after a URL is punctuation,
+        // not part of it - unless the address itself balances the bracket.
+        let url = trim_sentence_punctuation(raw, scheme);
+        if url.len() > scheme.len() {
+            // `start` is a byte offset into `text`, but `starts` is indexed by
+            // character: the two only agree while the row before the link is
+            // pure ASCII. An ideograph before the link is three bytes and one
+            // character, so the byte offset would land past the end of the URL
+            // and the link would never answer. Count the characters instead.
+            let first = text[..start].chars().count();
+            let last = first + url.chars().count().saturating_sub(1);
+            let (Some(&from), Some(&to)) = (starts.get(first), starts.get(last)) else {
+                break;
+            };
+            if (from..=to).contains(&column) {
+                return Some(url.to_string());
+            }
+        }
+        search_from = start + scheme.len();
+        if search_from >= trimmed.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// Drop the punctuation that ends a sentence rather than a URL.
+fn trim_sentence_punctuation<'a>(url: &'a str, scheme: &str) -> &'a str {
+    let mut end = url.len();
+    loop {
+        let candidate = &url[..end];
+        let drop = candidate
+            .chars()
+            .last()
+            .is_some_and(|last| match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | ']' | '}' => true,
+                ')' => {
+                    // Keep it when the address opened one: a Wikipedia link.
+                    candidate.matches(')').count() > candidate.matches('(').count()
+                }
+                _ => false,
+            });
+        if !drop || end <= scheme.len() {
+            break;
+        }
+        end -= candidate.chars().last().map_or(1, char::len_utf8);
+    }
+    &url[..end]
+}
+
+/// The history thumb down the right edge of the grid.
+///
+/// It only appears once there is anything to scroll back through, so a fresh
+/// screen keeps every pixel. Dragging it walks the scrollback; clicking beside
+/// it jumps the view to that point.
+fn scrollbar(ui: &mut Ui, emu: &Arc<Mutex<Emulator>>, cells: Rect, style: &Style<'_>, rows: u16) -> bool {
+    let (history, offset) = {
+        let mut term = emu.lock().unwrap();
+        (term.history_len(), term.scroll_offset)
+    };
+    if history == 0 {
+        return false;
+    }
+    let width = 4.0;
+    let track = Rect::from_min_max(
+        Pos2::new(cells.right() - width - 1.0, cells.top()),
+        Pos2::new(cells.right() - 1.0, cells.bottom()),
+    );
+    if track.height() <= 4.0 {
+        return false;
+    }
+    // The thumb is as tall as the live screen is of the whole buffer, and its
+    // position is how far back the view is standing. The minimum shrinks with
+    // the track: a grid too short to spare 14 points would otherwise be asked
+    // to clamp into an inverted range, which panics.
+    let total = (history + rows as usize).max(1) as f32;
+    let floor = 14.0f32.min(track.height());
+    let thumb_h = (track.height() * (rows as f32 / total)).clamp(floor, track.height());
+    let scrollable = track.height() - thumb_h;
+    let progress = if history == 0 {
+        0.0
+    } else {
+        (offset as f32 / history as f32).clamp(0.0, 1.0)
+    };
+    let thumb = Rect::from_min_size(
+        Pos2::new(track.left(), track.top() + scrollable * progress),
+        Vec2::new(track.width(), thumb_h),
+    );
+    let accent = crate::ui::theme::accent(ui);
+    let idle = crate::ui::theme::muted(ui).gamma_multiply(0.55);
+    let response = ui.interact(
+        track.expand2(Vec2::new(4.0, 0.0)),
+        ui.id().with("scrollbar"),
+        Sense::click_and_drag(),
+    );
+    if response.dragged() || response.dragged_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.y - track.top() - thumb_h / 2.0) / scrollable).clamp(0.0, 1.0);
+            let target = (fraction * history as f32).round() as usize;
+            emu.lock().unwrap().scroll_to(target);
+            return true;
+        }
+    }
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.y - track.top()) / track.height()).clamp(0.0, 1.0);
+            let target = (fraction * history as f32).round() as usize;
+            emu.lock().unwrap().scroll_to(target);
+            return true;
+        }
+    }
+    let _ = style;
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(2), idle.gamma_multiply(0.35));
+    ui.painter().rect_filled(
+        thumb,
+        CornerRadius::same(2),
+        if response.hovered() || response.dragged() {
+            accent
+        } else {
+            idle
+        },
+    );
+    false
+}
+
+fn type_report(
+    backend: &Arc<Mutex<Option<Backend>>>,
+    state: &TermState,
+    report: MouseReport,
+    (row, col): (u16, u16),
+    mods: Mods,
+) {
+    if let Some(bytes) = encode_mouse(*state, report, row, col, mods) {
+        send(backend, bytes);
+    }
+}
+
+/// Read the system clipboard (used by middle-click and Shift+Insert).
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut clip| clip.get_text().ok())
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard
+// ---------------------------------------------------------------------------
+
+fn keyboard(
+    ui: &mut Ui,
+    emu: &Arc<Mutex<Emulator>>,
+    backend: &Arc<Mutex<Option<Backend>>>,
+    st: &mut State,
+    state: TermState,
+    out: &mut Output,
+    broadcast: bool,
+) {
+    let mut events = ui.input(|i| i.events.clone());
+    let bytes = keyboard_events(&mut events, emu, st, state, out);
+    ui.input_mut(|i| i.events = events);
+    if !bytes.is_empty() {
+        type_into(emu, backend, bytes.clone());
+        if broadcast {
+            out.typed = bytes;
+        }
+    }
+}
+
+fn keyboard_events(
+    events: &mut Vec<egui::Event>,
+    emu: &Arc<Mutex<Emulator>>,
+    st: &mut State,
+    state: TermState,
+    out: &mut Output,
+) -> Vec<u8> {
+    let encoder = InputEncoder(state);
+    // IME and key events can arrive in either order within a frame. Reserve
+    // the whole batch for composition, including the key that accepts/cancels
+    // a candidate, so Enter cannot accidentally execute the shell command.
+    let composing = !st.ime.text.is_empty()
+        || events.iter().any(|event| {
+            matches!(event,
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text))
+                if !text.is_empty())
+        });
+    // `Event::Text` already carries the keyboard layout and the shift state, so
+    // printable keys must not be encoded a second time from their key event.
+    let text_seen = events.iter().any(
+        |event| matches!(event, egui::Event::Text(text) if text.chars().any(|c| !c.is_control())),
+    );
+    let mut keep = Vec::new();
+    let mut bytes = Vec::new();
+    for event in std::mem::take(events) {
+        // While the list is open the arrow keys belong to it, not to the
+        // shell. When it is closed nothing is intercepted, so Up and Down keep
+        // reaching the shell's own history - the suggestion list adds to that
+        // behaviour rather than replacing it.
+        if st.suggesting && take_suggestion_key(st, &event) {
+            continue;
+        }
+        track_line(st, &event);
+        match event {
+            egui::Event::Ime(event) => match event {
+                egui::ImeEvent::Preedit {
+                    text,
+                    active_range_chars,
+                } => {
+                    st.ime.text = text;
+                    st.ime.active_range = active_range_chars;
+                }
+                egui::ImeEvent::Commit(text) => {
+                    bytes.extend_from_slice(text.as_bytes());
+                    st.ime = Composition::default();
+                }
+                _ => {}
+            },
+            egui::Event::Key { .. } | egui::Event::Text(_) if composing => {}
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let mods = mods_of(&modifiers);
+                let copy_shortcut = (mods.ctrl && key == egui::Key::Insert)
+                    || (modifiers.command && modifiers.shift && key == egui::Key::C);
+                let paste_shortcut = (mods.shift && key == egui::Key::Insert)
+                    || (modifiers.command && modifiers.shift && key == egui::Key::V);
+                if copy_shortcut {
+                    if let Some(sel) = st.selection {
+                        let text = emu.lock().unwrap().text_between(sel.start, sel.end);
+                        if !text.is_empty() {
+                            out.copy = Some(text);
+                        }
+                    }
+                } else if paste_shortcut {
+                    if let Some(text) = clipboard_text() {
+                        bytes.extend(encoder.paste(&text));
+                    }
+                } else if let Some(seq) = map_key(key, mods, text_seen, &encoder) {
+                    bytes.extend(seq);
+                } else {
+                    keep.push(egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat: false,
+                        physical_key: None,
+                    });
+                }
+            }
+            egui::Event::Text(ref text) => {
+                let first = text.chars().next();
+                if text.chars().count() == 1 && first.is_some_and(|c| !c.is_control()) {
+                    bytes.extend(
+                        encoder
+                            .encode(KeyCode::Char(first.unwrap()), Mods::default())
+                            .unwrap_or_default(),
+                    );
+                } else if text.chars().count() > 1 {
+                    bytes.extend_from_slice(text.as_bytes());
+                } else {
+                    keep.push(event.clone());
+                }
+            }
+            egui::Event::Paste(ref text) => {
+                bytes.extend(encoder.paste(text));
+            }
+            egui::Event::Copy | egui::Event::Cut => match st.selection {
+                Some(sel) => {
+                    let text = emu.lock().unwrap().text_between(sel.start, sel.end);
+                    if text.is_empty() {
+                        bytes.push(0x03);
+                    } else {
+                        out.copy = Some(text);
+                    }
+                }
+                None => bytes.push(0x03),
+            },
+            _ => keep.push(event.clone()),
+        }
+    }
+
+    *events = keep;
+    bytes
+}
+
+/// Map one physical key to bytes, or `None` to let `Event::Text` handle it.
+fn map_key(key: egui::Key, mods: Mods, text_seen: bool, encoder: &InputEncoder) -> Option<Vec<u8>> {
+    use egui::Key as K;
+    let code = match key {
+        K::ArrowUp => KeyCode::Up,
+        K::ArrowDown => KeyCode::Down,
+        K::ArrowLeft => KeyCode::Left,
+        K::ArrowRight => KeyCode::Right,
+        K::Home => KeyCode::Home,
+        K::End => KeyCode::End,
+        K::PageUp => KeyCode::PageUp,
+        K::PageDown => KeyCode::PageDown,
+        K::Insert => KeyCode::Insert,
+        K::Delete => KeyCode::Delete,
+        K::Enter => KeyCode::Enter,
+        // Shift+Tab is reverse completion in zsh/fish and undo in readline-ish
+        // shells; plain Tab is the classic completion key.
+        K::Tab if mods.shift => KeyCode::BackTab,
+        K::Tab => KeyCode::Tab,
+        K::Backspace => KeyCode::Backspace,
+        K::Escape => KeyCode::Escape,
+        K::F1 => KeyCode::F(1),
+        K::F2 => KeyCode::F(2),
+        K::F3 => KeyCode::F(3),
+        K::F4 => KeyCode::F(4),
+        K::F5 => KeyCode::F(5),
+        K::F6 => KeyCode::F(6),
+        K::F7 => KeyCode::F(7),
+        K::F8 => KeyCode::F(8),
+        K::F9 => KeyCode::F(9),
+        K::F10 => KeyCode::F(10),
+        K::F11 => KeyCode::F(11),
+        K::F12 => KeyCode::F(12),
+        other => {
+            // Printable keys are the text events' job. Only a Ctrl/Alt chord
+            // needs the key event (Ctrl+A, Alt+B, ...), and even then a text
+            // event for the same press wins so nothing is sent twice.
+            let ch = printable_of(other)?;
+            if mods.ctrl || mods.alt {
+                if text_seen {
+                    return None;
+                }
+                return encoder.encode(KeyCode::Char(ch), mods);
+            }
+            return None;
+        }
+    };
+    encoder.encode(code, mods)
+}
+
+/// The unshifted character a key produces, used for Ctrl/Alt chords only.
+fn printable_of(key: egui::Key) -> Option<char> {
+    use egui::Key as K;
+    let letter = match key {
+        K::A => 'a',
+        K::B => 'b',
+        K::C => 'c',
+        K::D => 'd',
+        K::E => 'e',
+        K::F => 'f',
+        K::G => 'g',
+        K::H => 'h',
+        K::I => 'i',
+        K::J => 'j',
+        K::K => 'k',
+        K::L => 'l',
+        K::M => 'm',
+        K::N => 'n',
+        K::O => 'o',
+        K::P => 'p',
+        K::Q => 'q',
+        K::R => 'r',
+        K::S => 's',
+        K::T => 't',
+        K::U => 'u',
+        K::V => 'v',
+        K::W => 'w',
+        K::X => 'x',
+        K::Y => 'y',
+        K::Z => 'z',
+        K::Num0 => '0',
+        K::Num1 => '1',
+        K::Num2 => '2',
+        K::Num3 => '3',
+        K::Num4 => '4',
+        K::Num5 => '5',
+        K::Num6 => '6',
+        K::Num7 => '7',
+        K::Num8 => '8',
+        K::Num9 => '9',
+        K::Space => ' ',
+        K::Minus => '-',
+        K::Period => '.',
+        K::Comma => ',',
+        K::Slash => '/',
+        K::Backslash => '\\',
+        K::Semicolon => ';',
+        K::Quote => '\'',
+        K::OpenBracket => '[',
+        K::CloseBracket => ']',
+        K::Backtick => '`',
+        K::Equals => '=',
+        _ => return None,
+    };
+    Some(letter)
+}
+
+/// Mouse wheel buttons, re-exported for the caller's context menu.
+pub const WHEEL: [u16; 2] = [MOUSE_WHEEL_UP, MOUSE_WHEEL_DOWN];
+/// The release code, used by the mouse protocol.
+pub const RELEASE: u16 = MOUSE_RELEASE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Typing is followed until Enter, which files the line in the history and
+    /// starts a new one; Backspace and Ctrl+C take it back.
+    #[test]
+    fn the_typed_line_is_followed_until_enter() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let mut st = State::default();
+        st.history = Some(history.clone());
+
+        for ch in "ls -l".chars() {
+            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+        }
+        assert_eq!(st.line, "ls -l");
+
+        // Backspace takes one character, as a shell does before the prompt.
+        track_line(
+            &mut st,
+            &egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(st.line, "ls -");
+
+        // Enter files it and clears the buffer.
+        track_line(&mut st, &key_event(egui::Key::Enter, Modifiers::default()));
+        assert!(st.line.is_empty(), "the next line starts empty");
+        assert_eq!(
+            history.lock().unwrap().recent().next().map(String::as_str),
+            Some("ls -"),
+            "the finished line should be in the history"
+        );
+    }
+
+    /// Ctrl+C throws the line away without recording it, and a line holding
+    /// only blanks is not worth keeping.
+    #[test]
+    fn a_cancelled_or_blank_line_is_not_recorded() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let mut st = State::default();
+        st.history = Some(history.clone());
+
+        for ch in "rm -rf /".chars() {
+            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+        }
+        track_line(
+            &mut st,
+            &key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() }),
+        );
+        assert!(st.line.is_empty(), "Ctrl+C clears the line");
+        assert_eq!(history.lock().unwrap().len(), 0, "nothing was recorded");
+
+        for ch in "   ".chars() {
+            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+        }
+        track_line(&mut st, &key_event(egui::Key::Enter, Modifiers::default()));
+        assert_eq!(history.lock().unwrap().len(), 0, "blanks are not commands");
+    }
+
+    /// The arrow keys belong to the list only while it is open: with it shut,
+    /// Up must reach the shell's own history untouched.
+    #[test]
+    fn the_arrows_only_move_the_list_while_it_is_open() {
+        let mut st = State::default();
+        st.suggesting = false;
+        let up = key_event(egui::Key::ArrowUp, Modifiers::default());
+        assert!(!take_suggestion_key(&mut st, &up), "closed: the shell gets it");
+
+        st.suggesting = true;
+        assert!(take_suggestion_key(&mut st, &up), "open: the list takes it");
+        assert_eq!(st.pick, crate::history::SUGGESTIONS - 1, "Up wraps to the end");
+
+        let down = key_event(egui::Key::ArrowDown, Modifiers::default());
+        assert!(take_suggestion_key(&mut st, &down));
+        assert_eq!(st.pick, 0, "Down wraps back to the start");
+
+        // Escape shuts the list and is swallowed, so it does not also reach
+        // whatever program is running.
+        let escape = key_event(egui::Key::Escape, Modifiers::default());
+        assert!(take_suggestion_key(&mut st, &escape));
+        assert!(!st.suggesting);
+
+        // A Ctrl chord is not the list's business.
+        st.suggesting = true;
+        let ctrl_c = key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() });
+        assert!(!take_suggestion_key(&mut st, &ctrl_c));
+    }
+
+    fn key_event(key: egui::Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A URL is read off the row it sits on, and the punctuation that ends a
+    /// sentence is not part of it - otherwise every link in prose would open
+    /// the wrong page.
+    /// One cell per grid column, the way the pointer path builds a row.
+    fn cells(line: &str) -> Vec<String> {
+        line.chars().map(|ch| ch.to_string()).collect()
+    }
+
+    /// The grid column a substring starts at.
+    ///
+    /// Counted in characters, not bytes, because a row is one cell per column:
+    /// an ideograph before the needle is three bytes and one cell.
+    fn column_of(line: &str, needle: &str) -> usize {
+        let at = line.find(needle).expect("the test line contains the needle");
+        line[..at].chars().count()
+    }
+
+    /// The column the scheme itself starts at, given a line holding a URL.
+    ///
+    /// The last run of ASCII letters and digits before "://" is the scheme's
+    /// name; the column that name begins at is where a pointer on the link
+    /// would be.
+    fn scheme_column(line: &str) -> usize {
+        let slashes = column_of(line, "://");
+        let name = line[..line.find("://").expect("the test line holds a URL")]
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_ascii_alphanumeric())
+            .count();
+        slashes - name
+    }
+
+    #[test]
+    fn a_url_is_found_up_to_its_punctuation() {
+        let cases = [
+            ("see https://example.com/docs for more", "https://example.com/docs"),
+            ("https://example.com/a.", "https://example.com/a"),
+            ("(https://example.com/x)", "https://example.com/x"),
+            ("https://en.wikipedia.org/wiki/Rust_(language)", "https://en.wikipedia.org/wiki/Rust_(language)"),
+            ("http://localhost:8080/path?q=1,", "http://localhost:8080/path?q=1"),
+            ("ftp://files.example.org/pub", "ftp://files.example.org/pub"),
+        ];
+        for (line, want) in cases {
+            // Point at the first column of the scheme itself, which is what a
+            // pointer sitting on the link would report.
+            let row = cells(line);
+            let found = url_at(&row, scheme_column(line));
+            assert_eq!(found.as_deref(), Some(want), "line: {line:?}");
+        }
+        assert_eq!(url_at(&cells("no link here"), 0), None);
+        assert_eq!(url_at(&cells("https://"), 0), None, "a bare scheme is not a link");
+    }
+
+    /// A row with ideographs before the link: a wide character occupies two
+    /// grid columns, so a byte offset would point at the wrong column and the
+    /// link would only answer when the pointer was several cells away.
+    #[test]
+    fn a_url_after_wide_characters_is_hit_at_its_own_columns() {
+        // Each character is one cell in this test, so the ideographs count as
+        // one column each and the URL starts at column 3.
+        let line = "中文 https://a.example/x";
+        let row = cells(line);
+        let start = scheme_column(line);
+        assert_eq!(start, 3, "the test line is not shaped as expected");
+        assert_eq!(
+            url_at(&row, start).as_deref(),
+            Some("https://a.example/x"),
+            "the scheme's own column must find the link"
+        );
+        assert_eq!(
+            url_at(&row, start - 1),
+            None,
+            "the space before it is not part of the link"
+        );
+        // Every column the address covers answers, and the last one too.
+        for column in start..start + "https://a.example/x".chars().count() {
+            assert_eq!(
+                url_at(&row, column).as_deref(),
+                Some("https://a.example/x"),
+                "column {column} is inside the link"
+            );
+        }
+        assert_eq!(
+            url_at(&row, start + "https://a.example/x".chars().count()),
+            None,
+            "the column after the link is not part of it"
+        );
+    }
+
+    #[test]
+    fn inverse_colours_swap_resolved_defaults_and_preserve_background_intensity() {
+        let palette = Palette::preset("Classic");
+        let mut parser = vt100::Parser::new(1, 8, 0);
+        parser.process(b"\x1b[36;7mA\x1b[0;1;32;7mB\x1b[0;1;46;7mC\x1b[0;7mD");
+        let screen = parser.screen();
+        let runs: Vec<_> = (0..4)
+            .map(|col| run_style(screen.cell(0, col).unwrap(), &palette, None, 0, col))
+            .collect();
+        assert_eq!(runs[0].fg, rgb(palette.background));
+        assert_eq!(runs[0].bg, rgb(palette.ansi[6]));
+        assert_eq!(runs[1].fg, rgb(palette.background));
+        assert_eq!(runs[1].bg, rgb(palette.ansi[10]));
+        assert_eq!(runs[2].fg, rgb(palette.ansi[6]));
+        assert_eq!(runs[2].bg, rgb(palette.foreground));
+        assert_eq!(runs[3].fg, rgb(palette.background));
+        assert_eq!(runs[3].bg, rgb(palette.foreground));
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn preedit(text: &str) -> egui::Event {
+        egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: Some(0..text.chars().count()),
+        })
+    }
+
+    fn input_bytes(st: &mut State, events: Vec<egui::Event>) -> Vec<u8> {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let mut events = events;
+        keyboard_events(
+            &mut events,
+            &emu,
+            st,
+            TermState {
+                bracketed_paste: true,
+                ..Default::default()
+            },
+            &mut Output::default(),
+        )
+    }
+
+    #[test]
+    fn ime_candidates_stay_local_and_commit_utf8_once() {
+        let mut st = State::default();
+        assert!(input_bytes(&mut st, vec![key(egui::Key::N), preedit("ni hao")]).is_empty());
+        assert_eq!(st.ime.text, "ni hao");
+        for key in [
+            egui::Key::Enter,
+            egui::Key::Backspace,
+            egui::Key::ArrowDown,
+            egui::Key::Space,
+            egui::Key::Num1,
+        ] {
+            assert!(input_bytes(&mut st, vec![self::key(key)]).is_empty());
+        }
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("你好、日本語、한글🙂".into()));
+        assert_eq!(
+            input_bytes(&mut st, vec![preedit(""), key(egui::Key::Enter), commit]),
+            "你好、日本語、한글🙂".as_bytes(),
+        );
+        assert!(st.ime.text.is_empty());
+        assert_eq!(input_bytes(&mut st, vec![key(egui::Key::Enter)]), b"\r");
+    }
+
+    #[test]
+    fn ime_commit_before_accept_key_does_not_execute_command() {
+        let mut st = State::default();
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("中文".into())),
+                    key(egui::Key::Enter),
+                ]
+            ),
+            "中文".as_bytes()
+        );
+        assert_eq!(
+            input_bytes(&mut st, vec![key(egui::Key::Backspace)]),
+            b"\x7f"
+        );
+    }
+
+    #[test]
+    fn cancelling_composition_restores_normal_terminal_keys() {
+        let mut st = State::default();
+        input_bytes(&mut st, vec![preedit("zhong")]);
+        assert!(input_bytes(&mut st, vec![key(egui::Key::Escape), preedit("")]).is_empty());
+        assert!(st.ime.text.is_empty());
+        assert_eq!(
+            input_bytes(&mut st, vec![key(egui::Key::ArrowUp)]),
+            b"\x1b[A"
+        );
+    }
+
+    #[test]
+    fn unicode_typing_and_bracketed_paste_remain_distinct() {
+        let mut st = State::default();
+        assert_eq!(
+            input_bytes(&mut st, vec![egui::Event::Text("é".into())]),
+            "é".as_bytes()
+        );
+        assert_eq!(
+            input_bytes(&mut st, vec![egui::Event::Text("中文🙂".into())]),
+            "中文🙂".as_bytes()
+        );
+        assert_eq!(
+            input_bytes(&mut st, vec![egui::Event::Paste("中文".into())]),
+            "\x1b[200~中文\x1b[201~".as_bytes()
+        );
+    }
+
+    fn terminal_frame(
+        ctx: &Context,
+        st: &mut State,
+        emu: &Arc<Mutex<Emulator>>,
+        backend: &Arc<Mutex<Option<Backend>>>,
+        events: Vec<egui::Event>,
+        other_focus: bool,
+    ) -> egui::FullOutput {
+        let palette = Palette::default();
+        let font = FontId::monospace(16.0);
+        let style = Style {
+            grid: measured_grid(&font, 1.0),
+            font,
+            palette: &palette,
+            cursor_on: true,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if other_focus {
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("other-input")));
+                }
+                show(ui, emu, backend, st, &style, None);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn shell_readiness_focuses_once_and_accepts_the_first_input() {
+        let ctx = Context::default();
+        let mut st = State::default();
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let output = terminal_frame(&ctx, &mut st, &emu, &backend, vec![], true);
+        assert!(!st.connected_focus);
+        assert!(output.platform_output.ime.is_none());
+
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        *backend.lock().unwrap() = Some(Backend::Ssh(handle));
+        let output = terminal_frame(
+            &ctx,
+            &mut st,
+            &emu,
+            &backend,
+            vec![egui::Event::Text("首字".into())],
+            false,
+        );
+        assert!(st.connected_focus);
+        assert!(output.platform_output.ime.is_some());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::ssh::client::TermInput::Data(bytes)) if bytes == "首字".as_bytes())
+        );
+
+        terminal_frame(
+            &ctx,
+            &mut st,
+            &emu,
+            &backend,
+            vec![preedit("zhongwen")],
+            false,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "preedit must never reach the SSH channel"
+        );
+        terminal_frame(
+            &ctx,
+            &mut st,
+            &emu,
+            &backend,
+            vec![
+                key(egui::Key::Enter),
+                egui::Event::Ime(egui::ImeEvent::Commit("中文".into())),
+            ],
+            false,
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::ssh::client::TermInput::Data(bytes)) if bytes == "中文".as_bytes())
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the accept key must not send an extra command"
+        );
+
+        let output = terminal_frame(&ctx, &mut st, &emu, &backend, vec![], true);
+        assert!(
+            output.platform_output.ime.is_none(),
+            "a ready shell must not repeatedly steal focus"
+        );
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            Some(egui::Id::new("other-input"))
+        );
+    }
+
+    #[test]
+    fn ime_tracks_terminal_cursor_and_clears_on_focus_loss() {
+        let ctx = Context::default();
+        let mut st = State {
+            want_focus: true,
+            ..Default::default()
+        };
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock().unwrap().feed(b"\x1b[3;5H");
+        let backend = Arc::new(Mutex::new(None));
+        let output = terminal_frame(&ctx, &mut st, &emu, &backend, vec![], false);
+        let ime = output.platform_output.ime.unwrap();
+        let grid = measured_grid(&FontId::monospace(16.0), 1.0);
+        assert!((ime.cursor_rect.left() - 4.0 * grid.cell.x).abs() < 0.1);
+        assert!((ime.cursor_rect.top() - 2.0 * grid.cell.y).abs() < 0.1);
+        // The integration sends `rect` to the native IME; it must be the
+        // caret area rather than the entire terminal widget.
+        assert_eq!(ime.rect, ime.cursor_rect);
+        assert_eq!(ime.purpose, egui::IMEPurpose::Terminal);
+        assert_eq!(ime.rect.width(), 1.0);
+        assert_eq!(ime.rect.height(), grid.cell.y);
+        let output = terminal_frame(&ctx, &mut st, &emu, &backend, vec![preedit("nihao")], false);
+        assert_eq!(st.ime.text, "nihao");
+        let composing_ime = output.platform_output.ime.as_ref().unwrap();
+        assert_eq!(composing_ime.rect, composing_ime.cursor_rect);
+        assert_eq!(composing_ime.rect.top(), ime.rect.top());
+        assert!(composing_ime.rect.left() > ime.rect.left());
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "nihao")));
+        assert!(!emu.lock().unwrap().screen().contents().contains("nihao"));
+        let output = terminal_frame(&ctx, &mut st, &emu, &backend, vec![], true);
+        assert!(output.platform_output.ime.is_none());
+        assert!(st.ime.text.is_empty());
+    }
+
+    fn check_mixed_baselines(fonts: egui::FontDefinitions, text: &str) {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            ctx.set_fonts(fonts.clone());
+            ctx.set_pixels_per_point(scale);
+            for size in [12.0, 14.0, 18.0] {
+                for spacing in [0.8, 1.2] {
+                    let font = FontId::monospace(size);
+                    let palette = Palette::default();
+                    let mut term = Emulator::new(3, 100, 0);
+                    // Also exercise colour/italic sections and a Latin-only row.
+                    term.feed(format!("{text}\x1b[31;3m tail\x1b[0m\r\nHxlp|_").as_bytes());
+                    let mut grid = Grid::default();
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        grid = Grid::measure(&ctx, &font, spacing);
+                        let style = Style {
+                            font: font.clone(),
+                            grid,
+                            palette: &palette,
+                            cursor_on: false,
+                            pad: 0.0,
+                            radius: 0.0,
+                            border: Color32::TRANSPARENT,
+                            report_input: false,
+                            copy_on_select: false,
+                            right_click_paste: false,
+                        };
+                        paint(
+                            ui.painter(),
+                            &ctx,
+                            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 300.0)),
+                            &term,
+                            &style,
+                            &mut Guesses::default(),
+                            None,
+                            3,
+                            100,
+                            0,
+                            true,
+                        );
+                    });
+                    output.textures_delta.clear();
+                    let mut checked = 0;
+                    for clipped in &output.shapes {
+                        let egui::Shape::Text(painted) = &clipped.shape else {
+                            continue;
+                        };
+                        let row_index = ((painted.pos.y - grid.inset) / grid.cell.y).round();
+                        let expected = row_index * grid.cell.y + grid.baseline;
+                        let original =
+                            ctx.fonts_mut(|fonts| fonts.layout_job((*painted.galley.job).clone()));
+                        for (row, before) in painted.galley.rows.iter().zip(&original.rows) {
+                            let baseline = row.glyphs[0].pos.y;
+                            assert!(
+                                (painted.pos.y + baseline - expected).abs() < 0.01,
+                                "mixed and Latin-only rows must use the grid baseline"
+                            );
+                            for (index, glyph) in row.glyphs.iter().enumerate() {
+                                assert!((glyph.pos.y - baseline).abs() < 0.01,
+                                    "{:?} baseline {} differs from {baseline} at {size} pt / {scale}x",
+                                    glyph.chr, glyph.pos.y);
+                                let old = &before.glyphs[index];
+                                assert_eq!(glyph.pos.x, old.pos.x, "columns must stay fixed");
+                                let start = glyph.first_vertex as usize;
+                                let end = row
+                                    .glyphs
+                                    .get(index + 1)
+                                    .map_or(row.visuals.glyph_vertex_range.end, |next| {
+                                        next.first_vertex as usize
+                                    });
+                                for vertex in start..end {
+                                    let a = row.visuals.mesh.vertices[vertex];
+                                    let b = before.visuals.mesh.vertices[vertex];
+                                    assert_eq!(a.pos.x, b.pos.x);
+                                    assert_eq!(a.uv, b.uv);
+                                    assert_eq!(a.color, b.color);
+                                    assert!(
+                                        (a.pos.y - b.pos.y - (baseline - old.pos.y)).abs() < 0.01,
+                                        "glyph mesh must move with its baseline"
+                                    );
+                                }
+                                checked += 1;
+                            }
+                            assert_eq!(row.visuals.mesh_bounds, row.visuals.mesh.calc_bounds());
+                        }
+                    }
+                    assert!(
+                        checked > text.chars().count(),
+                        "no terminal text was painted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_text_shares_the_terminal_baseline() {
+        check_mixed_baselines(egui::FontDefinitions::default(), "Hxlp|_ \u{1f600} English");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chinese_and_english_share_the_terminal_baseline() {
+        let mut fonts = egui::FontDefinitions::default();
+        let Ok(data) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") else {
+            eprintln!("skipping CJK font check: Microsoft YaHei is not installed");
+            return;
+        };
+        fonts.font_data.insert(
+            "CJK".to_string(),
+            Arc::new(egui::FontData::from_owned(data)),
+        );
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Monospace)
+            .unwrap()
+            .push("CJK".to_string());
+        check_mixed_baselines(fonts, "INFO 请求参数值: callChannel 返回值: 成功 200");
+    }
+
+    /// `Grid::measure` for `font`, taken in a context of its own: egui has no
+    /// fonts until a context has begun a pass, and a test measures before it
+    /// draws anything. Both contexts are the default ones at one point per
+    /// point, so what one measures is what the other draws.
+    fn measured_grid(font: &FontId, line_spacing: f32) -> Grid {
+        let ctx = egui::Context::default();
+        // The font atlas only exists once a pass has begun.
+        ctx.begin_pass(egui::RawInput::default());
+        Grid::measure(&ctx, font, line_spacing)
+    }
+
+    /// The grid of `font` pinned to `cell`, so a test can name a column in
+    /// points without caring how tall a row the face behind it asks for.
+    fn pinned_grid(font: &FontId, cell: Vec2) -> Grid {
+        Grid {
+            cell,
+            ..measured_grid(font, 1.0)
+        }
+    }
+
+    // Every cell has to land on its own column. A character the terminal face
+    // cannot paint arrives from a fallback face with a different advance, and left
+    // to itself that glyph drags the rest of the row sideways with it.
+    #[test]
+    fn a_fallback_glyph_leaves_the_grid_where_it_is() {
+        let ctx = egui::Context::default();
+        // The font atlas only exists once a pass has begun.
+        ctx.begin_pass(egui::RawInput::default());
+        let font = FontId::monospace(14.0);
+        let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
+        assert!(cell > 0.0, "the test needs a font to measure");
+
+        // A grinning face is in none of the text faces, so an emoji fallback
+        // paints it - at an advance nothing like the terminal's.
+        let cells = [('a', 1), ('\u{1f600}', 1), ('b', 1)];
+        let mut jobs = [LayoutJob::default(), LayoutJob::default()];
+        let mut guesses = Guesses::default();
+        append_cells(
+            &mut jobs,
+            false,
+            &mut guesses,
+            &ctx,
+            &font,
+            cell,
+            &cells,
+            TextFormat::default(),
+        );
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(std::mem::take(&mut jobs[LETTERS])));
+        let last = galley.rows[0]
+            .glyphs
+            .last()
+            .expect("the run should have painted");
+        assert!(
+            (last.pos.x - 2.0 * cell).abs() < 0.5,
+            "the third cell drifted to {} instead of {}",
+            last.pos.x,
+            2.0 * cell
+        );
+    }
+
+    // A block cursor fills its cell, as a terminal cursor does, so the text it
+    // belongs to has to hold the middle of that cell. A face keeps most of its
+    // blank in the box below the baseline - egui keeps all of its line gap there
+    // - so a row centred on the box it is laid out in writes its letters above
+    // the block, and the pair reads as two lines rather than one.
+    #[test]
+    fn the_cursor_block_holds_the_text_it_sits_on() {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let palette = Palette::default();
+        // Ascenders, descenders and the underscore: the tallest and the lowest
+        // ink a row of text can carry, so the row is measured over all of it.
+        emu.lock().unwrap().feed(b"Hxlp|_");
+        let font = FontId::monospace(16.0);
+        let grid = measured_grid(&font, 1.0);
+        let ctx = egui::Context::default();
+        let style = Style {
+            font,
+            grid,
+            palette: &palette,
+            cursor_on: true,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut st = State::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+            },
+        );
+        // There is no renderer here to apply the font texture to.
+        output.textures_delta.clear();
+
+        let (row, col) = emu.lock().unwrap().cursor();
+        let block = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(boxed) => Some(boxed.rect),
+                _ => None,
+            })
+            .find(|boxed| {
+                (boxed.center().x - (col as f32 + 0.5) * grid.cell.x).abs() < 0.5
+                    && (boxed.width() - (grid.cell.x - 2.0)).abs() < 0.5
+            })
+            .expect("the grid painted no cursor");
+        let ink = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(painted) if painted.galley.text().contains("Hxlp") => {
+                    Some(painted.pos.y + painted.galley.mesh_bounds.center().y)
+                }
+                _ => None,
+            })
+            .expect("the grid painted no text");
+        assert_eq!((row, col), (0, 6), "the test draws one word and a cursor");
+        assert!(
+            (block.center().y - ink).abs() <= 0.75,
+            "the block on row {row} is centred on {} while its text is centred on {}",
+            block.center().y,
+            ink,
+        );
+    }
+
+    /// Text the face can paint on its own stays one run: snapping a grid that
+    /// already lines up would only buy layout work.
+    #[test]
+    fn text_that_already_lines_up_stays_one_run() {
+        let ctx = egui::Context::default();
+        // The font atlas only exists once a pass has begun.
+        ctx.begin_pass(egui::RawInput::default());
+        let font = FontId::monospace(14.0);
+        let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
+        let cells: Vec<(char, u16)> = "docker compose up".chars().map(|ch| (ch, 1)).collect();
+        let mut jobs = [LayoutJob::default(), LayoutJob::default()];
+        let mut guesses = Guesses::default();
+        append_cells(
+            &mut jobs,
+            false,
+            &mut guesses,
+            &ctx,
+            &font,
+            cell,
+            &cells,
+            TextFormat::default(),
+        );
+        assert_eq!(
+            jobs[LETTERS].sections.len(),
+            1,
+            "an aligned run must not split"
+        );
+    }
+
+    // One glyph from a fallback face used to drag every cell after it off its
+    // column, which is how a box painted by a monitoring program ends up torn
+    // apart. Whatever a font does with a glyph, it has to start on a boundary.
+    #[test]
+    fn every_glyph_lands_on_a_cell_column() {
+        let emu = Arc::new(Mutex::new(Emulator::new(3, 60, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let palette = Palette::default();
+        let cell = Vec2::new(8.0, 16.0);
+        let font = FontId::monospace(14.0);
+        // Box drawing, the shades and the eighth blocks a bar is drawn from,
+        // braille, and one ideograph: egui's own faces hold none of these.
+        let art = ("\u{250c}\u{2500}\u{2500} Speed \u{2500}\u{2510}\u{2591}\u{2592}\u{2593}\u{2588}\u{2581}\u{2800}\u{7528} tail\u{0d}\u{0a}").repeat(3);
+        emu.lock().unwrap().feed(art.as_bytes());
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let style = Style {
+            font: font.clone(),
+            grid: pinned_grid(&font, cell),
+            palette: &palette,
+            cursor_on: false,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut st = State::default();
+        let mut output = ctx.run_ui(raw, |ui| {
+            let _ = show(ui, &emu, &backend, &mut st, &style, None);
+        });
+        // There is no renderer here to apply the font texture to.
+        output.textures_delta.clear();
+
+        let mut columns: Vec<f32> = Vec::new();
+        for clipped in &output.shapes {
+            let egui::Shape::Text(painted) = &clipped.shape else {
+                continue;
+            };
+            for row in &painted.galley.rows {
+                for glyph in &row.glyphs {
+                    columns.push(painted.pos.x + glyph.pos.x);
+                }
+            }
+        }
+        assert!(columns.len() > 60, "the grid painted nothing to check");
+        let left = columns.iter().cloned().fold(f32::INFINITY, f32::min);
+        for x in columns {
+            let drift = (x - left).rem_euclid(cell.x);
+            // egui lands a glyph on a whole pixel, so a column can sit a pixel off
+            // its neighbour; anything wider than that has slid out of its cell.
+            assert!(
+                drift.min(cell.x - drift) < 1.5,
+                "a glyph sits {} points off its column",
+                drift.min(cell.x - drift)
+            );
+        }
+    }
+    // A click on the right-click menu lands inside the grid rect as far as raw
+    // pointer input is concerned, and must not be read as a click on a cell -
+    // that would collapse the selection the menu is about to copy.
+    #[test]
+    fn a_click_on_the_menu_leaves_the_selection_alone() {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let palette = Palette::default();
+        let font = FontId::monospace(12.0);
+        let grid = pinned_grid(&font, Vec2::new(8.0, 16.0));
+        let before = Some(Selection {
+            start: (0, 0),
+            end: (0, 3),
+        });
+        let at = egui::pos2(20.0, 10.0);
+
+        for menu_open in [true, false] {
+            let mut st = State {
+                selection: before,
+                ..State::default()
+            };
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let style = Style {
+                font: font.clone(),
+                grid,
+                palette: &palette,
+                cursor_on: true,
+                pad: 0.0,
+                radius: 0.0,
+                border: Color32::TRANSPARENT,
+                report_input: false,
+                copy_on_select: false,
+                right_click_paste: false,
+            };
+            let mut popup_id = None;
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                let (_, response) = show(ui, &emu, &backend, &mut st, &style, None);
+                popup_id = Some(egui::Popup::default_response_id(&response));
+            });
+            output.textures_delta.clear();
+            raw.events = events;
+            let mut output = ctx.run_ui(raw, |ui| {
+                if menu_open {
+                    egui::Popup::open_id(ui.ctx(), popup_id.unwrap());
+                }
+                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+            });
+            // There is no renderer here to apply the font texture to.
+            output.textures_delta.clear();
+
+            if menu_open {
+                assert_eq!(st.selection, before, "the menu click moved the selection");
+                assert!(!st.dragging, "the menu click started a drag");
+            } else {
+                assert_ne!(st.selection, before, "a click on the grid must start one");
+                assert!(st.dragging);
+            }
+        }
+    }
+
+    /// What one laid-out frame of the widget reported.
+    struct Drawn {
+        /// The cost of one cell, as the widget was told to lay it out.
+        cell: Vec2,
+        /// The grid the screen ended up with, in cells.
+        grid: Vec2,
+        out: Output,
+        /// A press inside the cells starts a selection drag.
+        dragging: bool,
+        selection: Option<Selection>,
+        /// Every run of text the widget painted, with the height of its top.
+        text: Vec<(String, f32)>,
+        /// Every box the widget painted, filled or not.
+        boxes: Vec<Rect>,
+    }
+
+    /// Draw the widget on its own, once per entry of `passes`, and report the
+    /// last frame.
+    ///
+    /// A press only reaches a widget in the frame after the one that painted it:
+    /// egui hit-tests against the rectangles the previous pass left behind, so a
+    /// single frame can show a notice but never answer to its button.
+    ///
+    /// The widget is the only thing in the pass and the well has no padding, so
+    /// the grid starts at the top-left of the window and the strip reserved
+    /// beneath it sits at a height a test can name without measuring anything.
+    fn frames(notice: Option<&Notice>, passes: Vec<Vec<egui::Event>>) -> Drawn {
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let palette = Palette::default();
+        let cell = Vec2::new(8.0, 16.0);
+        let font = FontId::monospace(14.0);
+        let style = Style {
+            font: font.clone(),
+            grid: pinned_grid(&font, cell),
+            palette: &palette,
+            cursor_on: false,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut st = State::default();
+        let ctx = egui::Context::default();
+        let mut drawn = Vec::new();
+        for events in passes {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = Output::default();
+            let mut output = ctx.run_ui(raw, |ui| {
+                out = show(ui, &emu, &backend, &mut st, &style, notice).0;
+            });
+            // There is no renderer here to apply the font texture to.
+            output.textures_delta.clear();
+            let (rows, cols) = emu.lock().unwrap().size();
+            let text: Vec<(String, f32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(painted) => {
+                        Some((painted.galley.text().to_string(), painted.pos.y))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let boxes: Vec<Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(boxed) => Some(boxed.rect),
+                    _ => None,
+                })
+                .collect();
+            drawn.push(Drawn {
+                cell,
+                grid: Vec2::new(cols as f32, rows as f32),
+                out,
+                dragging: st.dragging,
+                selection: st.selection,
+                text,
+                boxes,
+            });
+        }
+        drawn
+            .pop()
+            .expect("a widget that is never drawn has nothing to report")
+    }
+
+    /// One frame of [`frames`].
+    fn drawn(notice: Option<&Notice>, events: Vec<egui::Event>) -> Drawn {
+        frames(notice, vec![events])
+    }
+
+    #[test]
+    fn selection_is_updated_and_painted_while_the_mouse_is_held() {
+        for (start, end) in [((0, 2), (0, 6)), ((0, 6), (0, 2)), ((0, 2), (1, 4))] {
+            let position =
+                |(row, col): (u16, u16)| Pos2::new(col as f32 * 8.0 + 4.0, row as f32 * 16.0 + 8.0);
+            let press = egui::Event::PointerButton {
+                pos: position(start),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let passes = vec![
+                vec![],
+                vec![egui::Event::PointerMoved(position(start)), press],
+                vec![egui::Event::PointerMoved(position(end))],
+            ];
+            let selected = Selection { start, end };
+            let normalized = selected.normalized();
+            let last_col = if start.0 == end.0 {
+                normalized.end.1
+            } else {
+                79
+            };
+            let expected = Rect::from_min_max(
+                Pos2::new(normalized.start.1 as f32 * 8.0, 0.0),
+                Pos2::new((last_col + 1) as f32 * 8.0, 16.0),
+            );
+            // Check both the movement frame and an idle frame with the button
+            // still held: no release or later pointer event should be needed.
+            for idle in [false, true] {
+                let mut events = passes.clone();
+                if idle {
+                    events.push(vec![]);
+                }
+                let drawn = frames(None, events);
+                assert!(drawn.dragging);
+                assert_eq!(drawn.selection, Some(selected));
+                assert!(drawn.out.copy.is_none(), "dragging must not copy yet");
+                assert!(
+                    drawn.boxes.contains(&expected),
+                    "missing selection {expected:?}: {:?}",
+                    drawn.boxes
+                );
+            }
+            let mut events = passes;
+            events.push(vec![egui::Event::PointerButton {
+                pos: position(end),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let drawn = frames(None, events);
+            assert!(!drawn.dragging);
+            assert_eq!(drawn.selection, Some(selected));
+        }
+    }
+
+    /// The notice a session that went away is announced with.
+    fn hung_up() -> Notice {
+        Notice {
+            text: "the peer hung up".to_string(),
+            action: Some("Reconnect".to_string()),
+            tone: Color32::YELLOW,
+        }
+    }
+
+    /// A grid that has merely stopped moving looks exactly like a grid that is
+    /// still thinking, so the reason it stopped has to be on the screen: in the
+    /// well, and below every row the grid still paints.
+    #[test]
+    fn a_dead_session_says_so_inside_the_well() {
+        let alive = drawn(None, Vec::new());
+        let dead = drawn(Some(&hung_up()), Vec::new());
+        assert!(
+            dead.grid.y < alive.grid.y,
+            "the notice was laid over the grid instead of taking a strip off it: {} -> {}",
+            alive.grid.y,
+            dead.grid.y,
+        );
+        let strip = dead.grid.y * dead.cell.y;
+        let said = dead
+            .text
+            .iter()
+            .find(|(line, _)| line.contains("the peer hung up"))
+            .expect("nothing said why the session ended");
+        assert!(
+            said.1 >= strip && said.1 < strip + STRIP,
+            "the reason sits at {} rather than in the strip from {strip} to {}",
+            said.1,
+            strip + STRIP,
+        );
+        assert!(
+            alive
+                .text
+                .iter()
+                .all(|(line, _)| !line.contains("the peer hung up")),
+            "a session that is still running has nothing to report",
+        );
+    }
+
+    /// The notice is not there to be read and left: its button has to start the
+    /// whole thing over again.
+    #[test]
+    fn the_notice_button_starts_the_session_again() {
+        assert!(
+            !drawn(None, Vec::new()).out.restart,
+            "a session with nothing to say asked for nothing",
+        );
+        let dead = drawn(Some(&hung_up()), Vec::new());
+        let at = dead
+            .boxes
+            .iter()
+            .filter(|boxed| {
+                let strip = dead.grid.y * dead.cell.y;
+                boxed.center().y >= strip
+                    && boxed.max.y <= strip + STRIP
+                    && boxed.width() > 1.0
+                    && boxed.height() > 1.0
+            })
+            .max_by(|a, b| a.max.x.total_cmp(&b.max.x))
+            .expect("the notice painted no button")
+            .center();
+        let pressed = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let released = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The frame that paints the button is the frame that cannot be
+        // pressed: by the time the pointer answers, the button is there.
+        let down = frames(
+            Some(&hung_up()),
+            vec![vec![], vec![egui::Event::PointerMoved(at), pressed.clone()]],
+        );
+        assert!(!down.out.restart, "a press on its own starts nothing");
+        let click = frames(
+            Some(&hung_up()),
+            vec![
+                vec![],
+                vec![egui::Event::PointerMoved(at), pressed, released],
+            ],
+        );
+        assert!(
+            click.out.restart,
+            "the button at {at:?} did not ask for the session again",
+        );
+    }
+
+    /// The strip belongs to the notice rather than to the grid: reaching the button
+    /// must not copy whatever text the pointer passed over.
+    #[test]
+    fn a_click_on_the_strip_does_not_select_cells() {
+        let dead = drawn(Some(&hung_up()), Vec::new());
+        let in_the_grid = egui::pos2(4.0, 2.0 * dead.cell.y);
+        let on_the_strip = egui::pos2(4.0, dead.grid.y * dead.cell.y + STRIP - 8.0);
+        for (at, want) in [(in_the_grid, true), (on_the_strip, false)] {
+            let drawn = drawn(
+                Some(&hung_up()),
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(
+                drawn.dragging, want,
+                "a press at {at:?} dragged: {}",
+                drawn.dragging
+            );
+        }
+    }
+
+    // A bar is painted from glyphs that fill their whole cell, and a cell is not
+    // always as tall as the face that draws it: Consolas inks the shade behind a
+    // progress bar a sixth of a row past the top of the line it stands in, and an
+    // eighth block stands well below the baseline. Left on the baseline and
+    // unclipped, a monitoring program paints the background of every bar across
+    // the words above it, which is what a squeezed row does to a dashboard. So
+    // the glyphs that fill a cell stay inside their own row, measured against the
+    // cell rather than against the line they sit on.
+    #[test]
+    fn a_bar_is_painted_inside_the_row_it_is_on() {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let palette = Palette::default();
+        let shade = '\u{2591}';
+        let eighth = '\u{2581}';
+        emu.lock().unwrap().feed(
+            format!(
+                "Hxlp|_\r\n{}\r\n{}\r\ngjpq",
+                shade.to_string().repeat(20),
+                eighth.to_string().repeat(20)
+            )
+            .as_bytes(),
+        );
+        let font = FontId::monospace(14.0);
+        // A row with a point more than the face needs to set a line of this
+        // size: the bar has room to stand on the floor of its row and still be
+        // under the ceiling, whatever face happens to be installed.
+        let grid = pinned_grid(&font, Vec2::new(8.0, 17.0));
+        let style = Style {
+            font: font.clone(),
+            grid,
+            palette: &palette,
+            cursor_on: false,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut st = State::default();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+            },
+        );
+        // There is no renderer here to apply the font texture to.
+        output.textures_delta.clear();
+
+        let mut bars = 0;
+        let mut words = 0;
+        for clipped in &output.shapes {
+            let egui::Shape::Text(painted) = &clipped.shape else {
+                continue;
+            };
+            let text = painted.galley.text();
+            if !text.chars().any(|ch| ch == shade || ch == eighth) {
+                // A row of letters is measured to sit in the middle of its band
+                // and is meant to be allowed past it: a terminal does not shave
+                // the tops off capitals or the tails off descenders to make a
+                // squeezed line fit, so only the glyphs that fill a cell are cut.
+                if text.contains("gjpq") {
+                    words += 1;
+                    assert!(
+                        clipped.clip_rect.height() > grid.cell.y,
+                        "a row of letters was cut to its own band"
+                    );
+                }
+                continue;
+            }
+            bars += 1;
+            let ink = painted.galley.mesh_bounds;
+            let row = clipped.clip_rect;
+            let top = painted.pos.y + ink.min.y;
+            let bottom = painted.pos.y + ink.max.y;
+            assert!(
+                top >= row.min.y - 0.01,
+                "a bar inks {} points into the row above it",
+                row.min.y - top
+            );
+            assert!(
+                bottom <= row.max.y + 0.01,
+                "a bar inks {} points into the row below it",
+                bottom - row.max.y
+            );
+            // A bar that stops short of the floor leaves a slit of background
+            // under it, which is as wrong as spilling over it.
+            assert!(
+                bottom >= row.max.y - 0.01,
+                "a bar stands {} points above the floor of its row",
+                row.max.y - bottom
+            );
+        }
+        assert_eq!(bars, 2, "the two rows of blocks were not both painted");
+        assert_eq!(words, 1, "the row of letters was not painted");
+    }
+}

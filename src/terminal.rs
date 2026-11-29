@@ -1,0 +1,1648 @@
+//! Terminal emulation: a thin, UI-agnostic layer on top of the `vt100` parser.
+//!
+//! Responsibilities:
+//!
+//! * feed remote bytes into the VT100 state machine and expose the cell grid;
+//! * answer the queries `vt100` deliberately does not implement (DSR, DA, OSC 10/11);
+//! * turn the DEC special graphics bytes a server prints into box-drawing
+//!   characters (see [`line_drawing`]);
+//! * remember the colours a server asks for through OSC 4/10/11/12;
+//! * turn key / mouse events into the escape sequences a server expects;
+//! * keep the window title, bell counter and scrollback offset.
+
+use base64::Engine as _;
+use vt100::{MouseProtocolEncoding, MouseProtocolMode, Screen};
+
+use crate::config::Palette;
+use crate::line_drawing::CharsetFilter;
+
+// ---------------------------------------------------------------------------
+// Callbacks
+// ---------------------------------------------------------------------------
+
+/// Captures the escape sequences that change terminal state rather than cells.
+#[derive(Debug, Default, Clone)]
+pub struct TermCallbacks {
+    title: Option<String>,
+    bell: bool,
+    resize: Option<(u16, u16)>,
+    clipboard: Option<String>,
+    colors: Vec<ColorChange>,
+    cwd: Option<String>,
+}
+
+impl vt100::Callbacks for TermCallbacks {
+    fn audible_bell(&mut self, _: &mut Screen) {
+        self.bell = true;
+    }
+
+    fn visual_bell(&mut self, _: &mut Screen) {
+        self.bell = true;
+    }
+
+    fn resize(&mut self, _: &mut Screen, request: (u16, u16)) {
+        self.resize = Some(request);
+    }
+
+    fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
+        self.title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn set_window_icon_name(&mut self, _: &mut Screen, name: &[u8]) {
+        self.title = Some(String::from_utf8_lossy(name).into_owned());
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut Screen, _ty: &[u8], data: &[u8]) {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+            self.clipboard = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+        self.colors.extend(parse_color_osc(params));
+        if let Some(path) = parse_cwd_osc(params) {
+            self.cwd = Some(path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server colours
+// ---------------------------------------------------------------------------
+
+/// A colour the server asked the terminal to start or stop using.
+///
+/// `None` means "back to the palette", which is what `OSC 104` and friends ask
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorChange {
+    /// `OSC 4 ; index ; spec` - one entry of the 16 colour ANSI palette.
+    Ansi(u8, Option<[u8; 3]>),
+    /// `OSC 10 ; spec` - the default foreground.
+    Foreground(Option<[u8; 3]>),
+    /// `OSC 11 ; spec` - the default background.
+    Background(Option<[u8; 3]>),
+    /// `OSC 12 ; spec` - the cursor.
+    Cursor(Option<[u8; 3]>),
+}
+
+/// Colours the server has painted over the configured palette.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerColors {
+    foreground: Option<[u8; 3]>,
+    background: Option<[u8; 3]>,
+    cursor: Option<[u8; 3]>,
+    ansi: [Option<[u8; 3]>; 16],
+}
+
+impl ServerColors {
+    fn apply(&mut self, changes: impl IntoIterator<Item = ColorChange>) {
+        for change in changes {
+            match change {
+                ColorChange::Ansi(index, rgb) => {
+                    if let Some(slot) = self.ansi.get_mut(index as usize) {
+                        *slot = rgb;
+                    }
+                }
+                ColorChange::Foreground(rgb) => self.foreground = rgb,
+                ColorChange::Background(rgb) => self.background = rgb,
+                ColorChange::Cursor(rgb) => self.cursor = rgb,
+            }
+        }
+    }
+
+    /// The palette to paint with: `base` with every override laid on top.
+    fn resolve(&self, base: &Palette) -> Palette {
+        let mut palette = base.clone();
+        for (index, rgb) in self.ansi.iter().enumerate() {
+            if let Some(rgb) = rgb {
+                palette.ansi[index] = *rgb;
+            }
+        }
+        if let Some(rgb) = self.foreground {
+            palette.foreground = rgb;
+        }
+        if let Some(rgb) = self.background {
+            palette.background = rgb;
+        }
+        if let Some(rgb) = self.cursor {
+            palette.cursor = rgb;
+        }
+        palette
+    }
+}
+
+/// The working directory a shell reported, as a plain filesystem path.
+///
+/// `OSC 7 ; file://[host]/path` is the form bash integrations send (iTerm2,
+/// Konsole, WindTerm); `OSC 9 ; 9 ; path` is the ConEmu form. The host part is
+/// dropped: the file browser always browses the server the tab is on.
+fn parse_cwd_osc(params: &[&[u8]]) -> Option<String> {
+    match params {
+        [b"7", url] => {
+            let url = String::from_utf8_lossy(url);
+            let rest = url.strip_prefix("file://")?;
+            // The path begins at the first `/` after the authority, which keeps
+            // `file:///path` (empty host) working as well.
+            let path = rest.split_once('/').map(|(_, path)| format!("/{path}"))?;
+            Some(percent_decode(&path)?)
+        }
+        [b"9", b"9", path] => percent_decode(&String::from_utf8_lossy(path)),
+        _ => None,
+    }
+}
+
+/// Percent-decode a path, keeping it a valid UTF-8 string.
+fn percent_decode(path: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+    if decoded.contains('\0') || !decoded.starts_with('/') {
+        return None;
+    }
+    Some(decoded.into_owned())
+}
+
+/// Turn an OSC sequence into the colour changes it asks for.
+///
+/// A `?` asks us what a colour currently is; the query scanner answers those,
+/// so here it means "no change".
+fn parse_color_osc(params: &[&[u8]]) -> Vec<ColorChange> {
+    let Some(code) = params.first().copied().and_then(decimal) else {
+        return Vec::new();
+    };
+    let values = &params[1..];
+    let one = |set: fn(Option<[u8; 3]>) -> ColorChange| match values {
+        [] => vec![set(None)],
+        [spec] if *spec == b"?" => Vec::new(),
+        [spec] => parse_color(spec)
+            .map(|rgb| vec![set(Some(rgb))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let reset_all = || {
+        (0..16)
+            .map(|index| ColorChange::Ansi(index, None))
+            .collect()
+    };
+    match code {
+        4 if values.is_empty() => reset_all(),
+        4 => values
+            .chunks(2)
+            .filter_map(|pair| {
+                let (index, spec) = (pair.first().copied()?, pair.get(1).copied()?);
+                if spec == b"?" {
+                    return None;
+                }
+                Some(ColorChange::Ansi(byte(index)?, Some(parse_color(spec)?)))
+            })
+            .collect(),
+        10 => one(ColorChange::Foreground),
+        11 => one(ColorChange::Background),
+        12 => one(ColorChange::Cursor),
+        104 if values.is_empty() => reset_all(),
+        104 => values
+            .iter()
+            .copied()
+            .filter_map(|index| Some(ColorChange::Ansi(byte(index)?, None)))
+            .collect(),
+        110 => vec![ColorChange::Foreground(None)],
+        111 => vec![ColorChange::Background(None)],
+        112 => vec![ColorChange::Cursor(None)],
+        _ => Vec::new(),
+    }
+}
+
+/// An unsigned decimal OSC parameter.
+fn decimal(param: &[u8]) -> Option<u32> {
+    if param.is_empty() || !param.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(param).ok()?.parse().ok()
+}
+
+/// A palette index, which has to fit in a byte to be worth applying.
+fn byte(param: &[u8]) -> Option<u8> {
+    u8::try_from(decimal(param)?).ok()
+}
+
+/// Read an X11 colour from an OSC parameter: `#rgb`, `#rrggbb`,
+/// `#rrrrggggbbbb`, `rgb:rr/gg/bb` or `rgba:rr/gg/bb/aa`.
+fn parse_color(spec: &[u8]) -> Option<[u8; 3]> {
+    if let Some(hex) = spec.strip_prefix(b"#") {
+        let width = match hex.len() {
+            3 => 1,
+            6 => 2,
+            12 => 4,
+            _ => return None,
+        };
+        let part = |i: usize| component(&hex[i * width..(i + 1) * width]);
+        return Some([part(0)?, part(1)?, part(2)?]);
+    }
+    let body = spec
+        .strip_prefix(b"rgb:")
+        .or_else(|| spec.strip_prefix(b"rgba:"))?;
+    let parts: Vec<&[u8]> = body.split(|c| *c == b'/').collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    Some([
+        component(parts[0])?,
+        component(parts[1])?,
+        component(parts[2])?,
+    ])
+}
+
+/// One 8-bit colour component written with 1, 2 or 4 hex digits.
+fn component(digits: &[u8]) -> Option<u8> {
+    if digits.is_empty() || digits.len() == 3 || digits.len() > 4 {
+        return None;
+    }
+    if !digits.iter().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+    Some(match digits.len() {
+        1 => (value * 0x11) as u8,
+        2 => value as u8,
+        _ => (value >> 8) as u8,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Query responses
+// ---------------------------------------------------------------------------
+
+/// A device query found in the outgoing byte stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Query {
+    /// `CSI 6 n` - cursor position report.
+    CursorPosition,
+    /// `CSI 5 n` - is the terminal ready?
+    Status,
+    /// `CSI c` / `CSI ? c` - primary device attributes.
+    PrimaryDa,
+    /// `CSI > c` - secondary device attributes.
+    SecondaryDa,
+    /// `CSI 16 t` - pixel size of a character cell.
+    CellSize,
+    /// `CSI 18 t` - text area extent.
+    ScreenSize,
+    /// `OSC 10 ; ?` - foreground colour.
+    Foreground,
+    /// `OSC 11 ; ?` - background colour.
+    Background,
+}
+
+/// Incremental scanner that spots the query sequences `vt100` ignores.
+#[derive(Debug, Default)]
+pub struct QueryScanner {
+    state: ScanState,
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ScanState {
+    #[default]
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+impl QueryScanner {
+    /// Scan a chunk of server output, returning the queries it contains.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Query> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            match self.state {
+                ScanState::Normal => {
+                    if b == 0x1b {
+                        self.state = ScanState::Esc;
+                        self.buf.clear();
+                    }
+                }
+                ScanState::Esc => match b {
+                    b'[' => {
+                        self.state = ScanState::Csi;
+                        self.buf.clear();
+                    }
+                    b']' => {
+                        self.state = ScanState::Osc;
+                        self.buf.clear();
+                    }
+                    _ => self.state = ScanState::Normal,
+                },
+                ScanState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        if let Some(q) = parse_csi(&self.buf, b) {
+                            out.push(q);
+                        }
+                        self.state = ScanState::Normal;
+                        self.buf.clear();
+                    } else if self.buf.len() < 64 {
+                        self.buf.push(b);
+                    } else {
+                        self.state = ScanState::Normal;
+                        self.buf.clear();
+                    }
+                }
+                ScanState::Osc => {
+                    if b == 0x07 {
+                        if let Some(q) = parse_osc(&self.buf) {
+                            out.push(q);
+                        }
+                        self.state = ScanState::Normal;
+                        self.buf.clear();
+                    } else if b == 0x1b {
+                        self.state = ScanState::OscEsc;
+                    } else if self.buf.len() < 256 {
+                        self.buf.push(b);
+                    }
+                }
+                ScanState::OscEsc => {
+                    if b == b'\\' {
+                        if let Some(q) = parse_osc(&self.buf) {
+                            out.push(q);
+                        }
+                        self.state = ScanState::Normal;
+                        self.buf.clear();
+                    } else {
+                        self.state = ScanState::Osc;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.state = ScanState::Normal;
+        self.buf.clear();
+    }
+}
+
+fn parse_csi(params: &[u8], final_byte: u8) -> Option<Query> {
+    let trimmed = trim_markers(params);
+    match final_byte {
+        b'n' if trimmed == b"6" => Some(Query::CursorPosition),
+        b'n' if trimmed == b"5" => Some(Query::Status),
+        b'c' if params.starts_with(b">") => Some(Query::SecondaryDa),
+        b'c' => Some(Query::PrimaryDa),
+        b't' if trimmed == b"16" => Some(Query::CellSize),
+        b't' if trimmed == b"18" => Some(Query::ScreenSize),
+        _ => None,
+    }
+}
+
+fn parse_osc(body: &[u8]) -> Option<Query> {
+    if let Some(rest) = body.strip_prefix(b"10;") {
+        return rest.starts_with(b"?").then_some(Query::Foreground);
+    }
+    if let Some(rest) = body.strip_prefix(b"11;") {
+        return rest.starts_with(b"?").then_some(Query::Background);
+    }
+    None
+}
+
+fn trim_markers(params: &[u8]) -> &[u8] {
+    let markers = b"?<>=";
+    let mut start = 0;
+    while start < params.len() && markers.contains(&params[start]) {
+        start += 1;
+    }
+    let mut end = params.len();
+    while end > start && markers.contains(&params[end - 1]) {
+        end -= 1;
+    }
+    &params[start..end]
+}
+
+/// Build the reply a server expects for `query`.
+pub fn respond(
+    query: Query,
+    screen: &Screen,
+    cell_px: (u16, u16),
+    palette: &PaletteRgb,
+) -> Vec<u8> {
+    match query {
+        Query::CursorPosition => {
+            let (row, col) = screen.cursor_position();
+            format!("\x1b[{};{}R", row + 1, col + 1).into_bytes()
+        }
+        Query::Status => b"\x1b[0n".to_vec(),
+        // VT220 with sixel, underline, stretchy and rectangular selection.
+        Query::PrimaryDa => b"\x1b[?62;1;2;6;9;15;22c".to_vec(),
+        Query::SecondaryDa => b"\x1b[>1;10904000;0c".to_vec(),
+        Query::CellSize => {
+            let (w, h) = cell_px;
+            format!("\x1b[6;{h};{w}t").into_bytes()
+        }
+        Query::ScreenSize => {
+            let (rows, cols) = screen.size();
+            format!("\x1b[8;{rows};{cols}t").into_bytes()
+        }
+        Query::Foreground => osc_color(10, palette.foreground),
+        Query::Background => osc_color(11, palette.background),
+    }
+}
+
+/// RGB triple advertised through OSC 10/11 replies.
+#[derive(Debug, Clone, Copy)]
+pub struct PaletteRgb {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+}
+
+/// The reply xterm gives a colour query: the code that was asked about and
+/// each component repeated into 16 bits.
+fn osc_color(code: u8, rgb: [u8; 3]) -> Vec<u8> {
+    let [r, g, b] = rgb;
+    format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x07").into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Emulator
+// ---------------------------------------------------------------------------
+
+/// One terminal session's screen state.
+pub struct Emulator {
+    parser: vt100::Parser<TermCallbacks>,
+    scanner: QueryScanner,
+    charsets: CharsetFilter,
+    /// Bumped on every visible change so the UI can skip idle repaints.
+    pub version: u64,
+    /// Incremented on `^G`; the UI flashes the tab when it changes.
+    pub bell: u64,
+    pub title: String,
+    /// Rows scrolled up from the bottom (0 = live view).
+    pub scroll_offset: usize,
+    /// Set when the server asked us to resize (xterm `CSI 8 ; r ; c t`).
+    pub pending_resize: Option<(u16, u16)>,
+    /// Text the remote app copied via OSC 52.
+    pub clipboard_request: Option<String>,
+    /// The shell's working directory, last reported via `OSC 7` / `OSC 9 ; 9`.
+    pub cwd: Option<String>,
+    /// Bumped whenever `cwd` changes, so the UI can tell "no report yet" from
+    /// "the directory has not changed" without holding a copy of the string.
+    pub cwd_tick: u64,
+    base: PaletteRgb,
+    colors: ServerColors,
+    /// When each row of the buffer was written, oldest first.
+    ///
+    /// A row's stamp is the time its first character arrived, so a line the
+    /// shell drew in one go carries one time - which is what a reader of the
+    /// log wants. Rows taller than the screen are numbered from the top of the
+    /// scrollback, matching what [`Emulator::stamped_rows`] walks.
+    stamps: std::collections::VecDeque<std::time::SystemTime>,
+    /// The row the cursor was on at the last feed, so a move down can be
+    /// noticed even when the shell wrote no newline.
+    last_row: u16,
+}
+
+impl Emulator {
+    pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
+        Self {
+            parser: vt100::Parser::new_with_callbacks(
+                rows.max(1),
+                cols.max(1),
+                scrollback,
+                TermCallbacks::default(),
+            ),
+            scanner: QueryScanner::default(),
+            charsets: CharsetFilter::default(),
+            version: 0,
+            bell: 0,
+            title: String::new(),
+            scroll_offset: 0,
+            pending_resize: None,
+            clipboard_request: None,
+            cwd: None,
+            cwd_tick: 0,
+            base: PaletteRgb {
+                foreground: [0xd5, 0xd8, 0xdc],
+                background: [0x14, 0x17, 0x1a],
+            },
+            colors: ServerColors::default(),
+            stamps: std::collections::VecDeque::new(),
+            last_row: 0,
+        }
+    }
+
+    pub fn screen(&self) -> &Screen {
+        self.parser.screen()
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.parser.screen().size()
+    }
+
+    /// Feed server output. `responses` must be written back to the channel.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        // A server without a UTF-8 locale draws its boxes with ASCII letters;
+        // turn them into box-drawing characters before the parser stores them.
+        let bytes = self.charsets.translate(bytes);
+        let queries = self.scanner.feed(&bytes);
+        self.parser.process(&bytes);
+        self.stamp_rows();
+        self.take_callbacks();
+        if queries.is_empty() {
+            self.version += 1;
+            return Vec::new();
+        }
+        let cell = (8u16, 16u16);
+        let palette = self.effective_rgb();
+        let mut out = Vec::new();
+        for q in queries {
+            out.extend_from_slice(&respond(q, self.screen(), cell, &palette));
+        }
+        self.version += 1;
+        out
+    }
+
+    /// Give every row the buffer has moved onto a time.
+    ///
+    /// Called after each batch of output. The row the cursor is on and every
+    /// row between the old position and the new one gets the current time, so
+    /// a screenful printed at once reads as one moment and a prompt drawn a
+    /// second later reads as another. The list is trimmed to the buffer's own
+    /// depth, so it cannot outgrow the scrollback it describes.
+    fn stamp_rows(&mut self) {
+        let now = std::time::SystemTime::now();
+        let (rows, _) = self.parser.screen().size();
+        let row = self.parser.screen().cursor_position().0;
+        if row != self.last_row || self.stamps.is_empty() {
+            // Everything from the old row to the new one was written in this
+            // batch: a newline moves one row, a screenful moves many.
+            let from = if self.stamps.is_empty() {
+                0
+            } else {
+                self.last_row.saturating_add(1)
+            };
+            for _ in from..=row {
+                self.stamps.push_back(now);
+            }
+        }
+        self.last_row = row;
+        // The stamps follow the scrollback: keep only what the buffer holds.
+        let depth = rows as usize + self.history_len();
+        while self.stamps.len() > depth {
+            self.stamps.pop_front();
+        }
+    }
+
+    /// The time each row was written, oldest first.
+    pub fn stamps(&self) -> &std::collections::VecDeque<std::time::SystemTime> {
+        &self.stamps
+    }
+
+    /// Drop the stamps: a reset screen has no history to timestamp.
+    fn clear_stamps(&mut self) {
+        self.stamps.clear();
+        self.last_row = 0;
+    }
+    fn take_callbacks(&mut self) {
+        let cb = self.parser.callbacks_mut();
+        if let Some(title) = cb.title.take() {
+            self.title = title;
+        }
+        if cb.bell {
+            cb.bell = false;
+            self.bell += 1;
+        }
+        if let Some(size) = cb.resize.take() {
+            self.pending_resize = Some(size);
+        }
+        if let Some(text) = cb.clipboard.take() {
+            self.clipboard_request = Some(text);
+        }
+        if let Some(path) = cb.cwd.take() {
+            if self.cwd.as_deref() != Some(path.as_str()) {
+                self.cwd = Some(path);
+                self.cwd_tick += 1;
+            }
+        }
+        let colors = std::mem::take(&mut cb.colors);
+        self.colors.apply(colors);
+    }
+
+    /// Replace the screen with a blank one of the configured size.
+    ///
+    /// Reconnecting a tab keeps the view the user is looking at but starts the
+    /// shell over, and a new shell's screen has to be empty: the old prompt and
+    /// whatever ran before it belong to the session that just ended.
+    pub fn reset_screen(&mut self, rows: u16, cols: u16, scrollback: usize) {
+        self.parser = vt100::Parser::new_with_callbacks(
+            rows.max(1),
+            cols.max(1),
+            scrollback,
+            TermCallbacks::default(),
+        );
+        self.scanner = QueryScanner::default();
+        self.charsets = CharsetFilter::default();
+        self.scroll_offset = 0;
+        self.pending_resize = None;
+        self.clipboard_request = None;
+        self.cwd = None;
+        self.cwd_tick += 1;
+        self.title.clear();
+        self.bell = 0;
+        self.colors = ServerColors::default();
+        self.clear_stamps();
+        self.version += 1;
+    }
+
+    /// The palette the app is configured with. Server overrides start over.
+    pub fn set_palette_colors(&mut self, foreground: [u8; 3], background: [u8; 3]) {
+        self.base = PaletteRgb {
+            foreground,
+            background,
+        };
+        self.colors = ServerColors::default();
+    }
+
+    /// The palette to paint with: the configured one, plus whatever the server
+    /// asked for through OSC 4/10/11/12.
+    pub fn effective_palette(&self, base: &Palette) -> Palette {
+        self.colors.resolve(base)
+    }
+
+    /// The colours an OSC 10/11 query would be answered with, overrides
+    /// included.
+    fn effective_rgb(&self) -> PaletteRgb {
+        PaletteRgb {
+            foreground: self.colors.foreground.unwrap_or(self.base.foreground),
+            background: self.colors.background.unwrap_or(self.base.background),
+        }
+    }
+    /// Resize the grid; returns the new size actually applied.
+    pub fn resize(&mut self, rows: u16, cols: u16) -> (u16, u16) {
+        let (cur_rows, cur_cols) = self.parser.screen().size();
+        let (rows, cols) = (rows.max(2), cols.max(2));
+        if (cur_rows, cur_cols) != (rows, cols) {
+            self.parser.screen_mut().set_size(rows, cols);
+            self.version += 1;
+        }
+        (rows, cols)
+    }
+
+    /// Scroll by `rows` (positive = into history). Returns the applied offset.
+    pub fn scroll(&mut self, rows: isize) -> usize {
+        let target = if rows >= 0 {
+            self.scroll_offset.saturating_add(rows as usize)
+        } else {
+            self.scroll_offset
+                .saturating_sub(rows.unsigned_abs() as usize)
+        };
+        self.parser.screen_mut().set_scrollback(target);
+        let applied = self.parser.screen().scrollback();
+        if applied != self.scroll_offset {
+            self.scroll_offset = applied;
+            self.version += 1;
+        }
+        self.scroll_offset
+    }
+
+    /// Jump back to the live prompt (call before sending input).
+    pub fn scroll_to_bottom(&mut self) {
+        if self.scroll_offset != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+            self.scroll_offset = self.parser.screen().scrollback();
+            self.version += 1;
+        }
+    }
+
+    /// Find `needle` in the visible screen and scrollback, case-insensitively.
+    ///
+    /// Returns every match as `(scrollback offset, (row, col), length)` where
+    /// the offset is how far back the screen has to be scrolled for that row to
+    /// be on it. Results are ordered newest first, which is how a search walks
+    /// upwards from the prompt.
+    pub fn search(&mut self, needle: &str) -> Vec<SearchHit> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle = needle.to_lowercase();
+        let (rows, cols) = self.parser.screen().size();
+        // `scrollback()` reports where the screen is scrolled to, not how much
+        // history exists; setting it past the end clamps to the top, so the
+        // depth is found by asking for more than could ever be there.
+        let saved = self.scroll_offset;
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let max = self.parser.screen().scrollback();
+        let mut hits = Vec::new();
+        // One physical line shows up at several scroll offsets - scrolling by a
+        // row moves it up a row - so a line that has already been recorded is
+        // skipped. The line index a match lands on depends on how vt100 counts
+        // wrapped rows, which makes arithmetic fragile; the *text* of the row
+        // does not.
+        let mut seen: std::collections::HashSet<(String, usize)> =
+            std::collections::HashSet::new();
+        for offset in 0..=max {
+            self.parser.screen_mut().set_scrollback(offset);
+            for row in 0..rows {
+                let line = self.row_text(row, cols);
+                if line.is_empty() {
+                    continue;
+                }
+                for (col, _) in line.to_lowercase().match_indices(&needle) {
+                    if !seen.insert((line.clone(), col)) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        scrollback: offset,
+                        row,
+                        col: col.min(cols.saturating_sub(1) as usize) as u16,
+                        len: needle.chars().count().min(cols as usize) as u16,
+                    });
+                }
+            }
+        }
+        // Leave the screen where the user had it.
+        self.parser.screen_mut().set_scrollback(saved);
+        hits
+    }
+
+    /// The text of one row of the screen as currently scrolled.
+    fn row_text(&self, row: u16, cols: u16) -> String {
+        let mut line = String::new();
+        for col in 0..cols {
+            if let Some(cell) = self.parser.screen().cell(row, col) {
+                line.push_str(cell.contents());
+            }
+        }
+        line.trim_end().to_string()
+    }
+
+    /// How far up the buffer the screen can be scrolled, in rows. Zero on a
+    /// screen that has not filled its scrollback yet.
+    pub fn history_len(&mut self) -> usize {
+        // `scrollback()` reports the current offset, so the depth is found by
+        // asking to be scrolled further than any buffer could hold and reading
+        // back where it clamped.
+        let saved = self.scroll_offset;
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let depth = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(saved);
+        depth
+    }
+
+    /// Scroll so the given search hit is on screen, and report the applied
+    /// offset.
+    pub fn scroll_to(&mut self, offset: usize) -> usize {
+        self.parser.screen_mut().set_scrollback(offset);
+        let applied = self.parser.screen().scrollback();
+        if applied != self.scroll_offset {
+            self.scroll_offset = applied;
+            self.version += 1;
+        }
+        applied
+    }
+
+    /// Everything the buffer holds, scrollback included, oldest first.
+    ///
+    /// The screen only ever shows one page, so the rest is read by walking the
+    /// scrollback from the far end back to the live screen. That is how the
+    /// export command sees a whole session rather than the last forty lines.
+    ///
+    /// The walk is bounded by `history_len`, which asks the emulator where it
+    /// clamps; an enormous buffer therefore costs time proportional to its
+    /// size, once, when the user asks for it.
+    pub fn all_text(&mut self) -> String {
+        let depth = self.history_len();
+        let (_, cols) = self.parser.screen().size();
+        let saved = self.scroll_offset;
+        let mut out = String::new();
+        // `set_scrollback(n)` moves the *view* n rows up, so walking the offset
+        // down from the deepest and taking the top row each time yields every
+        // line exactly once. Reading a whole screen per offset would repeat the
+        // rows that overlap.
+        for offset in (1..=depth).rev() {
+            self.parser.screen_mut().set_scrollback(offset);
+            out.push_str(&self.row_text(0, cols));
+            out.push('\n');
+        }
+        self.parser.screen_mut().set_scrollback(saved);
+        out.push_str(&self.visible_text());
+        out
+    }
+
+    /// The same text, with the time each row was written in front of it.
+    ///
+    /// `[10:03:35] ` before every line, the shape a WindTerm log has. Rows with
+    /// no recorded time are written without a stamp rather than given a guess.
+    pub fn all_text_stamped(&mut self) -> String {
+        let depth = self.history_len();
+        let (rows, cols) = self.parser.screen().size();
+        let saved = self.scroll_offset;
+        let total = self.stamps.len();
+        // The stamps cover the buffer back to front: the newest belongs to the
+        // row the shell last wrote.
+        let oldest_stamp_row = total.saturating_sub(rows as usize + depth);
+        let mut out = String::new();
+        let mut index = 0usize;
+        for offset in (1..=depth).rev() {
+            self.parser.screen_mut().set_scrollback(offset);
+            let line = self.row_text(0, cols);
+            out.push_str(&stamped_line(
+                &line,
+                self.stamps.get(oldest_stamp_row + index).copied(),
+            ));
+            out.push('\n');
+            index += 1;
+        }
+        self.parser.screen_mut().set_scrollback(saved);
+        for row in 0..rows {
+            let line = self.row_text(row, cols);
+            out.push_str(&stamped_line(
+                &line,
+                self.stamps.get(oldest_stamp_row + index).copied(),
+            ));
+            index += 1;
+            if row + 1 < rows {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Plain text of the visible screen, used by "copy all to clipboard".
+    pub fn visible_text(&self) -> String {
+        let (rows, cols) = self.parser.screen().size();
+        let mut out = String::new();
+        for row in 0..rows {
+            let mut line = String::new();
+            for col in 0..cols {
+                if let Some(cell) = self.parser.screen().cell(row, col) {
+                    line.push_str(cell.contents());
+                }
+            }
+            out.push_str(line.trim_end());
+            if row + 1 < rows {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Text between two grid positions, for selection.
+    pub fn text_between(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        let (srow, scol) = start;
+        let (erow, ecol) = end;
+        let (start_row, start_col) = if (srow, scol) <= (erow, ecol) {
+            (srow, scol)
+        } else {
+            (erow, ecol)
+        };
+        let (end_row, end_col) = if (srow, scol) <= (erow, ecol) {
+            (erow, ecol)
+        } else {
+            (srow, scol)
+        };
+        let cols = self.parser.screen().size().1;
+        let mut out = String::new();
+        for row in start_row..=end_row {
+            let from = if row == start_row { start_col } else { 0 };
+            let to = if row == end_row {
+                end_col.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            let mut line = String::new();
+            for col in from..to {
+                if let Some(cell) = self.parser.screen().cell(row, col) {
+                    line.push_str(cell.contents());
+                }
+            }
+            if row == end_row {
+                out.push_str(line.trim_end());
+            } else {
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn cursor(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
+    pub fn state(&self) -> TermState {
+        let s = self.parser.screen();
+        TermState {
+            application_cursor: s.application_cursor(),
+            application_keypad: s.application_keypad(),
+            bracketed_paste: s.bracketed_paste(),
+            hide_cursor: s.hide_cursor(),
+            mouse_mode: s.mouse_protocol_mode(),
+            mouse_encoding: s.mouse_protocol_encoding(),
+            alternate_screen: s.alternate_screen(),
+        }
+    }
+}
+
+/// One place the search found the needle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchHit {
+    /// How far into the scrollback the row is; 0 is the live screen.
+    pub scrollback: usize,
+    pub row: u16,
+    pub col: u16,
+    /// Width of the match in cells.
+    pub len: u16,
+}
+
+
+/// The input-affecting modes of the remote application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermState {
+    pub application_cursor: bool,
+    pub application_keypad: bool,
+    pub bracketed_paste: bool,
+    pub hide_cursor: bool,
+    pub mouse_mode: MouseProtocolMode,
+    pub mouse_encoding: MouseProtocolEncoding,
+    pub alternate_screen: bool,
+}
+
+
+/// One line of an export, with a clock time in front of it when there is one.
+fn stamped_line(line: &str, at: Option<std::time::SystemTime>) -> String {
+    match at {
+        Some(at) if !line.trim().is_empty() => format!("[{}] {}", clock_text(at), line),
+        // A blank row keeps its blank: a stamp on an empty line is noise.
+        _ => line.to_string(),
+    }
+}
+
+/// `10:03:35` in local time.
+fn clock_text(at: std::time::SystemTime) -> String {
+    let since = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let rem = (since + local_utc_offset_seconds()).rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// The local UTC offset in seconds, read once from the system.
+///
+/// A timezone database is a heavy dependency for a column of clock times;
+/// asking `date` costs one process launch for the life of the program.
+pub fn local_utc_offset_seconds() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let text = text.trim();
+                if text.len() == 5 {
+                    let sign: i64 = if text.starts_with('-') { -1 } else { 1 };
+                    let hours: i64 = text[1..3].parse().unwrap_or(0);
+                    let minutes: i64 = text[3..5].parse().unwrap_or(0);
+                    return sign * (hours * 3600 + minutes * 60);
+                }
+            }
+            0
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    })
+}
+impl Default for TermState {
+    fn default() -> Self {
+        Self {
+            application_cursor: false,
+            application_keypad: false,
+            bracketed_paste: false,
+            hide_cursor: false,
+            mouse_mode: MouseProtocolMode::None,
+            mouse_encoding: MouseProtocolEncoding::Sgr,
+            alternate_screen: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input encoding
+// ---------------------------------------------------------------------------
+
+/// UI independent key code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Escape,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    F(u8),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// Turns a key press into the bytes a PTY expects.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputEncoder(pub TermState);
+
+impl InputEncoder {
+    pub fn encode(&self, code: KeyCode, mods: Mods) -> Option<Vec<u8>> {
+        let app = self.0.application_cursor;
+        let seq: &[u8] = match code {
+            KeyCode::Char(c) => {
+                let mut out = Vec::with_capacity(6);
+                if mods.ctrl {
+                    if let Some(ctrl) = ctrl_byte(c) {
+                        out.push(ctrl);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                if mods.alt {
+                    out.insert(0, 0x1b);
+                }
+                return Some(out);
+            }
+            KeyCode::Enter => b"\r",
+            KeyCode::Tab => b"\t",
+            KeyCode::BackTab => b"\x1b[Z",
+            KeyCode::Backspace => b"\x7f",
+            KeyCode::Escape => b"\x1b",
+            KeyCode::Insert => b"\x1b[2~",
+            KeyCode::Delete => b"\x1b[3~",
+            KeyCode::Home => {
+                if app {
+                    b"\x1bOH"
+                } else {
+                    b"\x1b[H"
+                }
+            }
+            KeyCode::End => {
+                if app {
+                    b"\x1bOF"
+                } else {
+                    b"\x1b[F"
+                }
+            }
+            KeyCode::PageUp => b"\x1b[5~",
+            KeyCode::PageDown => b"\x1b[6~",
+            KeyCode::Up => {
+                if app {
+                    b"\x1bOA"
+                } else {
+                    b"\x1b[A"
+                }
+            }
+            KeyCode::Down => {
+                if app {
+                    b"\x1bOB"
+                } else {
+                    b"\x1b[B"
+                }
+            }
+            KeyCode::Right => {
+                if app {
+                    b"\x1bOC"
+                } else {
+                    b"\x1b[C"
+                }
+            }
+            KeyCode::Left => {
+                if app {
+                    b"\x1bOD"
+                } else {
+                    b"\x1b[D"
+                }
+            }
+            KeyCode::F(n) => function_key(n),
+        };
+
+        let mut out = Vec::with_capacity(seq.len() + 2);
+        if mods.alt {
+            out.push(0x1b);
+        }
+        out.extend_from_slice(seq);
+        // xterm-style modified keys (CSI 27 ; mod ; key ~) only for the arrows
+        // already handled above; keep the classic encoding for compatibility.
+        Some(out)
+    }
+
+    /// Wrap pasted text in bracketed-paste markers when the app asked for them.
+    pub fn paste(&self, text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() + 16);
+        if self.0.bracketed_paste {
+            out.extend_from_slice(b"\x1b[200~");
+        }
+        // Terminals receive CR, not LF, for pasted newlines. A trailing newline
+        // is dropped so pasting a command does not run it immediately.
+        let body = text.trim_end_matches(['\r', '\n']);
+        for (i, line) in body.split('\n').enumerate() {
+            if i > 0 {
+                out.push(b'\r');
+            }
+            out.extend_from_slice(line.trim_end_matches('\r').as_bytes());
+        }
+        if self.0.bracketed_paste {
+            out.extend_from_slice(b"\x1b[201~");
+        }
+        out
+    }
+}
+
+fn function_key(n: u8) -> &'static [u8] {
+    match n {
+        1 => b"\x1bOP",
+        2 => b"\x1bOQ",
+        3 => b"\x1bOR",
+        4 => b"\x1bOS",
+        5 => b"\x1b[15~",
+        6 => b"\x1b[17~",
+        7 => b"\x1b[18~",
+        8 => b"\x1b[19~",
+        9 => b"\x1b[20~",
+        10 => b"\x1b[21~",
+        11 => b"\x1b[23~",
+        12 => b"\x1b[24~",
+        13 => b"\x1b[25~",
+        14 => b"\x1b[26~",
+        15 => b"\x1b[28~",
+        16 => b"\x1b[29~",
+        17 => b"\x1b[31~",
+        18 => b"\x1b[32~",
+        19 => b"\x1b[33~",
+        20 => b"\x1b[34~",
+        _ => b"",
+    }
+}
+
+/// `^A` .. `^Z` and the control characters produced by punctuation.
+fn ctrl_byte(c: char) -> Option<u8> {
+    let upper = c.to_ascii_uppercase();
+    if ('A'..='Z').contains(&upper) {
+        Some(upper as u8 - b'@')
+    } else {
+        match c {
+            ' ' | '@' => Some(0),
+            '[' | '\\' => Some(0x1b),
+            ']' => Some(0x1d),
+            '^' | '_' => Some(0x1e),
+            '?' | '/' => Some(0x7f),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mouse encoding
+// ---------------------------------------------------------------------------
+
+/// Mouse button numbers as used by the X10/SGR protocol.
+pub const MOUSE_LEFT: u16 = 0;
+pub const MOUSE_MIDDLE: u16 = 1;
+pub const MOUSE_RIGHT: u16 = 2;
+pub const MOUSE_RELEASE: u16 = 3;
+pub const MOUSE_WHEEL_UP: u16 = 64;
+pub const MOUSE_WHEEL_DOWN: u16 = 65;
+
+/// Which kind of mouse report to emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseReport {
+    Press { button: u16 },
+    Release,
+    Drag { button: u16 },
+    Motion,
+}
+
+/// Encode a mouse event, or `None` when the app is not listening.
+pub fn encode_mouse(
+    state: TermState,
+    report: MouseReport,
+    row: u16,
+    col: u16,
+    mods: Mods,
+) -> Option<Vec<u8>> {
+    use MouseProtocolMode as M;
+    let (button_base, is_motion) = match report {
+        MouseReport::Press { button } => (button, false),
+        MouseReport::Release => (MOUSE_RELEASE, false),
+        MouseReport::Drag { button } => (button, true),
+        MouseReport::Motion => (3, true),
+    };
+
+    let enabled = match state.mouse_mode {
+        M::None => return None,
+        M::Press => matches!(report, MouseReport::Press { .. }),
+        M::PressRelease => !is_motion,
+        M::ButtonMotion | M::AnyMotion => true,
+    };
+    if !enabled {
+        return None;
+    }
+
+    let mut button = button_base;
+    if matches!(report, MouseReport::Motion) {
+        button |= 32;
+    }
+    if mods.shift {
+        button |= 4;
+    }
+    if mods.alt {
+        button |= 8;
+    }
+    if mods.ctrl {
+        button |= 16;
+    }
+
+    let (rows, cols) = (row.saturating_add(1), col.saturating_add(1));
+    let mut out = Vec::with_capacity(24);
+    match state.mouse_encoding {
+        MouseProtocolEncoding::Sgr => {
+            let suffix = match report {
+                MouseReport::Release => 'm',
+                _ => 'M',
+            };
+            out.extend_from_slice(format!("\x1b[<{button};{cols};{rows}{suffix}").as_bytes());
+        }
+        MouseProtocolEncoding::Utf8 => {
+            out.extend_from_slice(b"\x1b[M");
+            out.push(32 + button as u8);
+            push_utf8_coord(&mut out, cols);
+            push_utf8_coord(&mut out, rows);
+        }
+        MouseProtocolEncoding::Default => {
+            // The legacy byte encoding cannot express coordinates > 223.
+            if cols > 223 || rows > 223 {
+                return None;
+            }
+            out.extend_from_slice(b"\x1b[M");
+            out.push(32 + button as u8);
+            out.push(32 + cols as u8);
+            out.push(32 + rows as u8);
+        }
+    }
+    Some(out)
+}
+
+fn push_utf8_coord(out: &mut Vec<u8>, value: u16) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(
+        char::from_u32(32 + u32::from(value))
+            .unwrap_or(' ')
+            .encode_utf8(&mut buf)
+            .as_bytes(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The export walks the scrollback and then the screen, so a session that
+    /// has scrolled still exports from its very first line.
+    #[test]
+    fn the_whole_buffer_includes_what_has_scrolled_away() {
+        let mut emu = Emulator::new(4, 20, 100);
+        for index in 0..12 {
+            emu.feed(format!("line{index}\r\n").as_bytes());
+        }
+        let text = emu.all_text();
+        assert!(text.contains("line0"), "the first line was lost: {text:?}");
+        assert!(text.contains("line11"), "the last line is missing");
+        // And the view is left where it was.
+        assert_eq!(emu.scroll_offset, 0);
+    }
+
+    /// The stamped export puts a clock in front of every line that has text,
+    /// and leaves blank rows alone.
+    #[test]
+    fn a_stamped_export_carries_a_time_on_every_line_of_text() {
+        let mut emu = Emulator::new(4, 20, 100);
+        emu.feed(b"alpha\r\nbeta\r\n\r\ngamma\r\n");
+        let text = emu.all_text_stamped();
+        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert!(lines.len() >= 3, "expected the three lines: {text:?}");
+        for line in &lines {
+            assert!(
+                line.starts_with('[') && line.contains("] "),
+                "a line came out without a stamp: {line:?}"
+            );
+            // `[HH:MM:SS] text`
+            assert_eq!(line.chars().nth(9), Some(']'), "{line:?}");
+            assert_eq!(line.chars().nth(10), Some(' '), "{line:?}");
+        }
+        assert!(text.contains("alpha") && text.contains("gamma"));
+        // The clock is not written into the plain export.
+        assert!(!emu.all_text().contains('['));
+    }
+
+    /// Search has to find text on the live screen and in the history behind
+    /// it, and leave the screen where the user left it.
+    #[test]
+    fn search_finds_matches_on_screen_and_in_the_scrollback() {
+        let mut emu = Emulator::new(4, 20, 100);
+        emu.feed(b"first target\r\nsecond line\r\nthird target\r\n");
+        let hits = emu.search("target");
+        assert_eq!(hits.len(), 2, "two matches: {hits:?}");
+        // Newest first: the third line is nearer the prompt.
+        assert!(hits[0].scrollback <= hits[1].scrollback);
+        // Case does not matter.
+        assert_eq!(emu.search("TARGET").len(), 2);
+        // The screen is where it was: search must not scroll the terminal.
+        assert_eq!(emu.scroll_offset, 0);
+        assert_eq!(
+            emu.parser.screen().scrollback(),
+            0,
+            "search left the screen scrolled"
+        );
+        // An empty needle matches nothing rather than everything.
+        assert!(emu.search("").is_empty());
+
+        // Text that has scrolled out of the 4-row screen is still found, and
+        // the hit knows how far back it sits.
+        for line in 0..12 {
+            emu.feed(format!("filler {line}\r\n").as_bytes());
+        }
+        emu.feed(b"deep target\r\n");
+        for line in 0..12 {
+            emu.feed(format!("after {line}\r\n").as_bytes());
+        }
+        let hits = emu.search("deep target");
+        assert_eq!(hits.len(), 1, "the old line must still be found: {hits:?}");
+        assert!(hits[0].scrollback > 0, "it is history, not the screen");
+        // And scrolling to it puts it back on screen.
+        emu.scroll_to(hits[0].scrollback);
+        assert!(
+            emu.visible_text().contains("deep target"),
+            "scrolling to a hit did not bring it on screen"
+        );
+    }
+
+    #[test]
+    fn feeds_and_reports_cursor_position() {
+        let mut emu = Emulator::new(24, 80, 0);
+        let reply = emu.feed(b"hello\x1b[6n");
+        assert!(reply.starts_with(b"\x1b["), "got {reply:?}");
+        assert!(reply.ends_with(b"R"));
+        assert!(emu.visible_text().contains("hello"));
+    }
+
+    #[test]
+    fn answers_da_and_status() {
+        let mut emu = Emulator::new(24, 80, 0);
+        let reply = emu.feed(b"\x1b[c\x1b[5n\x1b[>c");
+        assert!(reply.contains(&b'c'));
+        assert!(reply.windows(4).any(|w| w == b"\x1b[0n"));
+    }
+
+    #[test]
+    fn query_split_across_chunks() {
+        let mut scanner = QueryScanner::default();
+        assert!(scanner.feed(b"abc\x1b[").is_empty());
+        assert!(scanner.feed(b"6").is_empty());
+        assert_eq!(scanner.feed(b"n"), vec![Query::CursorPosition]);
+    }
+
+    #[test]
+    fn title_and_bell_callbacks() {
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.feed(b"\x1b]0;myhost:~\x07\x07");
+        assert_eq!(emu.title, "myhost:~");
+        assert_eq!(emu.bell, 1);
+    }
+
+    #[test]
+    fn resize_and_scrollback() {
+        let mut emu = Emulator::new(10, 40, 100);
+        for i in 0..40 {
+            emu.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(emu.scroll(5) > 0, "scrollback should be reachable");
+        emu.scroll_to_bottom();
+        assert_eq!(emu.scroll_offset, 0);
+        emu.resize(20, 80);
+        assert_eq!(emu.size(), (20, 80));
+    }
+
+    #[test]
+    fn key_encoding_respects_application_cursor() {
+        let normal = InputEncoder(TermState::default());
+        assert_eq!(
+            normal.encode(KeyCode::Up, Mods::default()).unwrap(),
+            b"\x1b[A"
+        );
+        let app = InputEncoder(TermState {
+            application_cursor: true,
+            ..Default::default()
+        });
+        assert_eq!(app.encode(KeyCode::Up, Mods::default()).unwrap(), b"\x1bOA");
+        assert_eq!(
+            normal
+                .encode(
+                    KeyCode::Char('c'),
+                    Mods {
+                        ctrl: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            normal
+                .encode(
+                    KeyCode::Char('x'),
+                    Mods {
+                        alt: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            vec![0x1b, b'x']
+        );
+    }
+
+    #[test]
+    fn mouse_sgr_encoding() {
+        let state = TermState {
+            mouse_mode: MouseProtocolMode::PressRelease,
+            mouse_encoding: MouseProtocolEncoding::Sgr,
+            ..Default::default()
+        };
+        let press = encode_mouse(
+            state,
+            MouseReport::Press { button: MOUSE_LEFT },
+            2,
+            5,
+            Mods::default(),
+        )
+        .unwrap();
+        assert_eq!(press, b"\x1b[<0;6;3M");
+        let release = encode_mouse(state, MouseReport::Release, 2, 5, Mods::default()).unwrap();
+        assert_eq!(release, b"\x1b[<3;6;3m");
+        let off = TermState::default();
+        assert!(
+            encode_mouse(off, MouseReport::Press { button: 0 }, 0, 0, Mods::default()).is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod colors {
+    use super::*;
+
+    fn feed_osc(emu: &mut Emulator, body: &[u8]) {
+        let mut bytes = vec![0x1b, b']'];
+        bytes.extend_from_slice(body);
+        bytes.push(0x07);
+        emu.feed(&bytes);
+    }
+
+    #[test]
+    fn osc_colour_requests_override_the_palette() {
+        let base = Palette::default();
+        let mut emu = Emulator::new(4, 20, 0);
+        emu.set_palette_colors(base.foreground, base.background);
+        feed_osc(&mut emu, b"11;#2b2b2b");
+        feed_osc(&mut emu, b"10;rgb:ff/00/00");
+        feed_osc(&mut emu, b"12;#00ff00");
+        feed_osc(&mut emu, b"4;1;#0000ff");
+        let painted = emu.effective_palette(&base);
+        assert_eq!(painted.background, [0x2b, 0x2b, 0x2b]);
+        assert_eq!(painted.foreground, [0xff, 0x00, 0x00]);
+        assert_eq!(painted.cursor, [0x00, 0xff, 0x00]);
+        assert_eq!(painted.ansi[1], [0x00, 0x00, 0xff]);
+        assert_eq!(painted.ansi[2], base.ansi[2]);
+    }
+
+    #[test]
+    fn resets_return_to_the_configured_palette() {
+        let base = Palette::default();
+        let mut emu = Emulator::new(4, 20, 0);
+        emu.set_palette_colors(base.foreground, base.background);
+        feed_osc(&mut emu, b"10;#ff0000");
+        feed_osc(&mut emu, b"4;1;#00ff00;2;#0000ff");
+        feed_osc(&mut emu, b"110");
+        feed_osc(&mut emu, b"104;1");
+        let painted = emu.effective_palette(&base);
+        assert_eq!(painted.foreground, base.foreground);
+        assert_eq!(painted.ansi[1], base.ansi[1]);
+        assert_eq!(painted.ansi[2], [0x00, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn colour_formats_and_junk_are_understood() {
+        assert_eq!(parse_color(b"#f0a14"), None);
+        assert_eq!(parse_color(b"#abc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(parse_color(b"#10c850"), Some([0x10, 0xc8, 0x50]));
+        assert_eq!(parse_color(b"#123456789abc"), Some([0x12, 0x56, 0x9a]));
+        assert_eq!(parse_color(b"rgb:10/c8/50"), Some([0x10, 0xc8, 0x50]));
+        assert_eq!(parse_color(b"rgb:1/c8/50"), Some([0x11, 0xc8, 0x50]));
+        assert_eq!(parse_color(b"rgba:10/c8/50/ff"), Some([0x10, 0xc8, 0x50]));
+        assert_eq!(parse_color(b"rgb:10/c8"), None);
+        assert_eq!(parse_color(b"system"), None);
+    }
+
+    #[test]
+    fn queries_answer_the_server_colours() {
+        let mut emu = Emulator::new(4, 20, 0);
+        emu.set_palette_colors([0xd5, 0xd8, 0xdc], [0x14, 0x17, 0x1a]);
+        feed_osc(&mut emu, b"11;#2b2b2b");
+        let reply = String::from_utf8(emu.feed(b"\x1b]11;?\x07")).unwrap();
+        assert_eq!(reply, "\x1b]11;rgb:2b2b/2b2b/2b2b\x07");
+        let reply = String::from_utf8(emu.feed(b"\x1b]10;?\x07")).unwrap();
+        assert_eq!(reply, "\x1b]10;rgb:d5d5/d8d8/dcdc\x07");
+    }
+
+    #[test]
+    fn unrelated_osc_sequences_change_nothing() {
+        let base = Palette::default();
+        let mut emu = Emulator::new(4, 20, 0);
+        emu.set_palette_colors(base.foreground, base.background);
+        feed_osc(&mut emu, b"1337;RemoteHost=user@host");
+        feed_osc(&mut emu, b"10;nosuchcolour");
+        assert_eq!(emu.effective_palette(&base), base);
+    }
+
+    #[test]
+    fn osc7_reports_the_working_directory() {
+        let mut emu = Emulator::new(4, 20, 0);
+        assert_eq!(emu.cwd, None);
+        assert_eq!(emu.cwd_tick, 0);
+        feed_osc(&mut emu, b"7;file://myhost/home/user");
+        assert_eq!(emu.cwd.as_deref(), Some("/home/user"));
+        assert_eq!(emu.cwd_tick, 1);
+        // The same directory reported again does not advance the tick.
+        feed_osc(&mut emu, b"7;file://myhost/home/user");
+        assert_eq!(emu.cwd_tick, 1);
+        // A real change does.
+        feed_osc(&mut emu, b"7;file://myhost/var/log");
+        assert_eq!(emu.cwd.as_deref(), Some("/var/log"));
+        assert_eq!(emu.cwd_tick, 2);
+    }
+
+    #[test]
+    fn osc7_with_an_empty_host_and_percent_encoding_decodes() {
+        let mut emu = Emulator::new(4, 20, 0);
+        feed_osc(&mut emu, b"7;file:///home/u%20sr/%E4%B8%AD%E6%96%87");
+        assert_eq!(emu.cwd.as_deref(), Some("/home/u sr/中文"));
+    }
+
+    #[test]
+    fn osc7_survives_a_chunk_split() {
+        // vt100 reassembles sequences split across feed() calls; the callback
+        // must see the whole URL whatever the network did to it.
+        let mut emu = Emulator::new(4, 20, 0);
+        let sequence = b"\x1b]7;file://myhost/var/log\x07";
+        let (first, second) = sequence.split_at(sequence.len() / 2);
+        emu.feed(first);
+        emu.feed(second);
+        assert_eq!(emu.cwd.as_deref(), Some("/var/log"));
+    }
+
+    #[test]
+    fn osc9_9_reports_a_plain_path() {
+        let mut emu = Emulator::new(4, 20, 0);
+        feed_osc(&mut emu, b"9;9;/opt/data");
+        assert_eq!(emu.cwd.as_deref(), Some("/opt/data"));
+    }
+
+    #[test]
+    fn junk_cwd_reports_are_ignored() {
+        let mut emu = Emulator::new(4, 20, 0);
+        // Relative paths and remote-scheme URLs are not directories to browse.
+        feed_osc(&mut emu, b"7;file://myhost");
+        feed_osc(&mut emu, b"7;sftp://host/home/user");
+        feed_osc(&mut emu, b"7;file://myhost/%00bad");
+        assert_eq!(emu.cwd, None);
+        assert_eq!(emu.cwd_tick, 0);
+    }
+}

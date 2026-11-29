@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=myterm
+Name[zh_CN]=myterm
+GenericName=SSH/SFTP Client
+Comment=Lightweight SSH terminal and SFTP file browser
+Exec=myterm
+Icon=myterm
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;sftp;terminal;remote;
+StartupWMClass=myterm
