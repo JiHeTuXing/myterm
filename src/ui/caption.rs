@@ -297,6 +297,26 @@ pub fn drag_strip(ui: &mut Ui, area: Rect) -> Actions {
 
 /// The same, under a caller-chosen name, so two strips that happen to share
 /// an x coordinate do not share an id.
+/// A strip that moves the window when dragged, and claims nothing else.
+///
+/// [`drag_named`] takes clicks as well, which is right for a strip that is
+/// nothing but background. A bar full of buttons needs the other half: this one
+/// only answers a drag, so a press still reaches whatever widget is under it.
+pub fn drag_only(ui: &mut Ui, area: Rect, name: &str) {
+    if area.width() < 8.0 || area.height() <= 0.0 {
+        return;
+    }
+    let response = ui.interact(
+        area,
+        Id::new((name, area.left() as i32, area.top() as i32)),
+        Sense::drag(),
+    );
+    if response.drag_started() {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
 pub fn drag_named(ui: &mut Ui, area: Rect, name: &str) -> Actions {
     let mut actions = Actions::default();
     if area.width() < 8.0 || area.height() <= 0.0 {

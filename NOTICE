@@ -1,18 +1,20 @@
 myterm
 ============
 
-This product is a modified fork of myterm:
+This product is a modified fork of ImGoSSH:
 
-  https://github.com/0alexwu0/myterm
+  https://github.com/0alexwu0/ImGoSSH
 
-myterm is Copyright (c) Alex.Wu and is licensed under the Apache License,
+ImGoSSH is Copyright (c) Alex.Wu and is licensed under the Apache License,
 Version 2.0. The original LICENSE file is kept in this repository and is
 installed as /usr/share/doc/myterm/LICENSE.
 
 Modifications for myterm (2026):
-- Removed the local PTY/local-shell mode, SCP sessions, port forwarding,
-  server monitoring, reverse workspace/sshfs, Dropbox configuration sync,
-  auto-update, and the igssh/igscp/igsftp command-line tools.
+- Renamed the application, its theme token and every user-visible string, so
+  nothing in the interface or the configuration carries the upstream name.
+- Removed the local PTY/local-shell mode, port forwarding, server monitoring,
+  Dropbox configuration sync, auto-update, and the upstream command-line
+  tools.
 - Removed the system keyring auto-unlock integration; the encrypted
   sessions.toml vault is opened with the user's vault password.
 - Added Linux arm64 packaging and Debian 10 / glibc 2.28 build support.

@@ -70,14 +70,26 @@ pub fn lock_credentials(password: &str) -> (String, String) {
     (hex_encode(&salt), lock_hash(password, &salt))
 }
 
+/// Whether the screen lock could ever be opened.
+///
+/// A hash with a salt that will not decode is a lock with no key: it would
+/// refuse every password, so the screen could never be left again. The idle
+/// timer asks this rather than only checking the hash, so a hand-edited or
+/// truncated `config.toml` makes the lock stay off instead of trapping the
+/// user behind a dialog nothing satisfies.
+pub fn lock_configured(config: &Config) -> bool {
+    !config.lock_password_hash.is_empty()
+        && hex_decode(&config.lock_password_salt).is_some_and(|salt| salt.len() == 16)
+}
+
 /// Whether `password` is the one this configuration was locked with.
 pub fn lock_accepts(config: &Config, password: &str) -> bool {
+    if !lock_configured(config) {
+        return false;
+    }
     let Some(salt) = hex_decode(&config.lock_password_salt) else {
         return false;
     };
-    if salt.len() != 16 || config.lock_password_hash.is_empty() {
-        return false;
-    }
     lock_hash(password, &salt) == config.lock_password_hash
 }
 
@@ -388,21 +400,14 @@ impl Session {
         }
     }
 
-    /// How many unanswered keepalives the session tolerates, or `None` to keep
-    /// waiting forever.
+    /// How many unanswered keepalives the session tolerates.
     ///
-    /// Zero in the file is "never give up", so the value handed to the SSH
-    /// layer is a number so large it will never be reached in a session's
-    /// lifetime rather than an `Option` the library does not take.
-    pub fn keepalive_max(&self) -> Option<usize> {
-        if self.keepalive_max == 0 {
-            // `usize::MAX` would overflow the library's own counter; a million
-            // probes is centuries at any sane interval and is enough to mean
-            // "never".
-            Some(1_000_000)
-        } else {
-            Some(self.keepalive_max as usize)
-        }
+    /// Zero means "keep waiting forever", which is how the SSH layer reads it
+    /// too: it only counts towards a timeout when the limit is non-zero. The
+    /// value is passed through rather than reshaped, so the file, the setting
+    /// and the transport all mean the same thing.
+    pub fn keepalive_max(&self) -> usize {
+        self.keepalive_max as usize
     }
 }
 
@@ -415,9 +420,11 @@ impl Session {
 pub enum Theme {
     Dark,
     Light,
-    /// The default dark look.
+    /// The default look: the colours of the application icon, deep navy with
+    /// a cyan accent.
     #[default]
-    ImGo,
+    #[serde(alias = "imgo", alias = "ImGo")]
+    Midnight,
     /// Low-saturation cool grey-blue, soft borders, frosted panels.
     FrostIce,
     /// The grey-blue sibling of Frost: quieter, closer to graphite.
@@ -706,7 +713,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             language: "auto".into(),
-            theme: Theme::ImGo,
+            theme: Theme::Midnight,
             palette: "myterm Dark".into(),
             // Use the platform's standard monospace face, with grid and CJK
             // fallbacks installed separately by the terminal renderer.
@@ -1101,18 +1108,18 @@ mod vault_tests {
     /// is a number the SSH layer will never reach rather than an `Option` it
     /// does not accept.
     #[test]
+    /// Zero hands the SSH layer its own "no limit", so the session is kept
+    /// however quiet the far end goes.
+    #[test]
     fn a_zero_keepalive_limit_means_never_give_up() {
         let mut session = Session::new(Protocol::Ssh);
         session.keepalive = 60;
         session.keepalive_max = 0;
         assert_eq!(session.keepalive_interval().map(|d| d.as_secs()), Some(60));
-        assert!(
-            session.keepalive_max().is_some_and(|max| max > 100_000),
-            "zero should read as effectively infinite"
-        );
+        assert_eq!(session.keepalive_max(), 0, "zero is the library's 'never'");
 
         session.keepalive_max = 7;
-        assert_eq!(session.keepalive_max(), Some(7));
+        assert_eq!(session.keepalive_max(), 7);
 
         // No keepalive at all is a separate choice.
         session.keepalive = 0;
@@ -1152,9 +1159,12 @@ mod vault_tests {
         assert_ne!(salt2, config.lock_password_salt);
         assert_ne!(hash2, config.lock_password_hash);
 
-        // A broken salt is a closed lock, not an open one.
+        // A broken salt is a closed lock, not an open one - and it must not
+        // count as a lock that can be opened at all, or the idle timer would
+        // paint a screen nothing could ever unlock.
         config.lock_password_salt = "zz".into();
         assert!(!lock_accepts(&config, "hunter2"));
+        assert!(!lock_configured(&config));
     }
 
     /// A restored tab gets its password back from the saved session, and only

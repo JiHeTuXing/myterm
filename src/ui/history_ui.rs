@@ -4,7 +4,7 @@
 use egui::{RichText, ScrollArea, Vec2};
 
 use crate::config::APP_NAME;
-use crate::t;
+use crate::{t, tl};
 use crate::ui::theme;
 
 /// Draw the history window. Returns the line the user asked to insert, and
@@ -22,20 +22,21 @@ pub fn history_window(
     let mut insert = None;
     let mut clear = false;
 
-    egui::Window::new(t!("Command history"))
+    egui::Window::new(tl!("Command history"))
         .id(egui::Id::new("command-history"))
         .open(open)
         .collapsible(false)
         .resizable(true)
         .default_size(Vec2::new(460.0, 420.0))
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
                 ui.add(theme::field(query).hint_text(t!("Filter")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let here = history.len();
                     ui.label(
-                        RichText::new(t!("{0} commands", here))
+                        RichText::new(tl!("{0} commands", here))
                             .size(11.0)
                             .color(theme::muted(ui)),
                     );
@@ -93,7 +94,7 @@ pub fn history_window(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(t!(
+                        RichText::new(tl!(
                             "Stored in {0}, plain text. A line starting with a space is not recorded.",
                             format!("{}/history.toml", APP_NAME)
                         ))

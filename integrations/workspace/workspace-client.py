@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Access an ImGoSSH client's shared workspace from its connected SSH server."""
+"""Access an myterm client's shared workspace from its connected SSH server."""
 import argparse
 import json
 import os
@@ -13,7 +13,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.environ.get("IMGOSSH_WORKSPACE_URL"))
+    parser.add_argument("--url", default=os.environ.get("MYTERM_WORKSPACE_URL"))
     # Credentials come from the environment, avoiding tokens in process arguments.
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("info")
@@ -40,9 +40,9 @@ def main():
     cancel = sub.add_parser("cancel")
     cancel.add_argument("id", type=int)
     args = parser.parse_args()
-    token = os.environ.get("IMGOSSH_WORKSPACE_TOKEN")
+    token = os.environ.get("MYTERM_WORKSPACE_TOKEN")
     if not args.url or not token:
-        parser.error("set IMGOSSH_WORKSPACE_URL and IMGOSSH_WORKSPACE_TOKEN using the client setup command")
+        parser.error("set MYTERM_WORKSPACE_URL and MYTERM_WORKSPACE_TOKEN using the client setup command")
     # Always bypass HTTP proxies: this endpoint is on the SSH server's loopback.
     opener = build_opener(ProxyHandler({}))
 

@@ -89,9 +89,9 @@ const BROKEN_LIGHT: Color32 = rgb(0xc0, 0x32, 0x3e);
 /// it has to survive a whole line, and a hairline has to survive being one
 /// pixel wide on a monitor that is not the one it was drawn on.
 ///
-/// ImGo is the look built out of them. Dark and Light keep egui's familiar
+/// Midnight is the look built out of them. Dark and Light keep egui's familiar
 /// greys but borrow the same accent and shapes, so a window of either still
-/// belongs to the same cat.
+/// belongs to the same family.
 ///
 /// [`well`]: Tokens::well
 pub fn tokens(theme: Theme, palette: &Palette) -> Tokens {
@@ -99,7 +99,7 @@ pub fn tokens(theme: Theme, palette: &Palette) -> Tokens {
     let foreground = rgb(fr, fg, fb);
     let (good, warn, bad) = (LIVE, BUSY, BROKEN);
     match theme {
-        Theme::ImGo => Tokens {
+        Theme::Midnight => Tokens {
             dark: true,
             surface: rgb(0x12, 0x1c, 0x2a),
             raised: rgb(0x1b, 0x2a, 0x3e),
@@ -287,12 +287,18 @@ pub fn apply(ctx: &Context, theme: Theme, palette: &Palette, mono: f32) {
         ThemePreference::Light
     });
     ctx.style_mut_of(egui_theme, |style| dress(style, theme, &t, mono));
+    // Menus, popups and the native-drawn parts of a window read the *global*
+    // style rather than the per-theme one. Dressing only the themed style left
+    // those with egui's defaults - most visibly the blue title band on every
+    // dialog, which is `widgets.open.weak_bg_fill` before `paint` has touched
+    // it.
+    ctx.global_style_mut(|style| dress(style, theme, &t, mono));
 }
 
 fn dress(style: &mut Style, theme: Theme, t: &Tokens, mono: f32) {
     let mut visuals = match theme {
         Theme::Light | Theme::Sepia => Visuals::light(),
-        Theme::Dark | Theme::ImGo | Theme::Oled => Visuals::dark(),
+        Theme::Dark | Theme::Midnight | Theme::Oled => Visuals::dark(),
         // The frosted themes read as panes of glass: everything a touch more
         // rounded than the hard-edged technical looks.
         Theme::FrostIce | Theme::FrostSlate => {
@@ -386,7 +392,14 @@ fn paint(v: &mut Visuals, t: &Tokens) {
     w.active.corner_radius = radius;
     w.active.expansion = 0.0;
 
+    // An open menu keeps the pressed look. A *window* title reads the same
+    // field, though, and egui fills the whole title band with it: using the
+    // pressed blue there painted a saturated stripe across every dialog, which
+    // is the loudest thing on the screen and says nothing. A slight lift of the
+    // raised surface with a touch of the accent keeps the band distinct from
+    // the body without shouting.
     w.open = w.active;
+    w.open.weak_bg_fill = t.raised.linear_multiply(1.08);
 }
 
 fn shadow(offset: i8, blur: u8) -> Shadow {
@@ -486,6 +499,27 @@ pub fn card_with(ui: &Ui, margin: i8) -> Frame {
         .inner_margin(Margin::same(margin))
 }
 
+/// A title band that matches the window it sits on.
+///
+/// egui fills a window's title with `widgets.open.weak_bg_fill`, which is the
+/// pressed-button colour - a saturated blue stripe across every dialog. A title
+/// is a label, not a pressed button, so every dialog here passes this frame
+/// instead: the same raised surface, a hairline along the bottom edge, and
+/// nothing that competes with the content.
+pub fn title_frame(ui: &Ui) -> Frame {
+    let v = ui.visuals();
+    Frame::new()
+        .fill(v.window_fill)
+        .stroke(Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+        .corner_radius(CornerRadius {
+            nw: 11,
+            ne: 11,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(12, 8))
+}
+
 /// The frame for a horizontal bar: menu, toolbar, status line.
 pub fn bar(ui: &Ui) -> Frame {
     let v = ui.visuals();
@@ -516,6 +550,54 @@ pub fn field<'buffer, B: egui::text_edit::TextBuffer + 'buffer>(
     TextEdit::singleline(text)
         .margin(FIELD_PADDING)
         .vertical_align(Align::Center)
+}
+
+/// Squeeze the space between a Chinese character and a Latin word or number.
+///
+/// A label like `新建 SSH 书签` is set in the proportional face, which borrows
+/// its ideographs from a CJK fallback. That fallback already leaves a sliver of
+/// side bearing on each glyph, so a literal space on top of it opens a hole
+/// about twice the width of a normal word space - the label reads as three
+/// disconnected pieces rather than one phrase. Replacing that space with a thin
+/// one closes the gap without welding the words together.
+///
+/// Only short labels go through this: a sentence of running Chinese text wants
+/// the real space, because there the boundary is being read, not glanced at.
+pub fn tighten_cjk(text: &str) -> String {
+    if !text.chars().any(is_cjk) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch == ' ' {
+            let before = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+            let after = chars.get(index + 1).copied();
+            let between = |a: Option<char>, b: Option<char>| match (a, b) {
+                (Some(a), Some(b)) => is_cjk(a) != is_cjk(b),
+                _ => false,
+            };
+            if between(before, after)
+                && (before.is_some_and(is_latin_ish) || after.is_some_and(is_latin_ish))
+            {
+                // A thin space, not nothing: the words stay separate words.
+                out.push('\u{2009}');
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+
+fn is_latin_ish(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
 }
 
 /// A button with no face until the pointer arrives.
@@ -670,8 +752,13 @@ pub fn logo(ui: &mut Ui, size: f32) {
 }
 
 /// A heading with an accent bar, used to break dialogs into sections.
-pub fn section(ui: &mut Ui, title: &str) {
+///
+/// Takes the translated text as anything string-like so a caller can pass
+/// [`tl!`](crate::tl) directly; the tightening that macro does is what keeps a
+/// heading like `屏幕锁定` next to `SFTP` from opening a hole.
+pub fn section(ui: &mut Ui, title: impl Into<String>) {
     let (accent, text) = (accent(ui), ui.visuals().text_color());
+    let title = title.into();
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
@@ -718,6 +805,26 @@ mod tests {
     use super::*;
     use crate::config::Theme;
 
+    /// A Chinese label next to a Latin word is the case this exists for: the
+    /// space becomes a thin one, and nothing else moves.
+    #[test]
+    fn a_chinese_latin_boundary_gets_a_thin_space() {
+        assert_eq!(tighten_cjk("新建 SSH 书签"), "新建\u{2009}SSH\u{2009}书签");
+        assert_eq!(tighten_cjk("显示/隐藏 SFTP 浏览器"), "显示/隐藏\u{2009}SFTP\u{2009}浏览器");
+        // Already tight, or nothing to tighten.
+        assert_eq!(tighten_cjk("关闭视图"), "关闭视图");
+        assert_eq!(tighten_cjk("Reconnect"), "Reconnect");
+        assert_eq!(tighten_cjk(""), "");
+        // Two Latin words keep the ordinary space between them.
+        assert_eq!(tighten_cjk("SSH SFTP"), "SSH SFTP");
+        // Chinese next to Chinese keeps its space as well - that one reads as a
+        // deliberate pause.
+        assert_eq!(tighten_cjk("主机、 认证"), "主机、 认证");
+        // A digit counts as Latin for this purpose: `Ctrl+Shift+T` follows a
+        // Chinese word without a hole in front of it.
+        assert_eq!(tighten_cjk("按 Ctrl+Shift+T"), "按\u{2009}Ctrl+Shift+T");
+    }
+
     /// The WCAG ratio between a label and the ground behind it. 4.5 is the line
     /// a body of text has to clear; 3.0 is what a border or a dot is allowed to
     /// settle for.
@@ -744,7 +851,7 @@ mod tests {
     fn every_theme() -> Vec<(Theme, Tokens)> {
         let palette = Palette::default();
         [
-            Theme::ImGo,
+            Theme::Midnight,
             Theme::Dark,
             Theme::Light,
             Theme::FrostIce,
@@ -764,7 +871,7 @@ mod tests {
     fn changing_app_theme_preserves_the_native_caption() {
         let ctx = Context::default();
         let palette = Palette::default();
-        for theme in [Theme::ImGo, Theme::Light, Theme::Dark, Theme::ImGo] {
+        for theme in [Theme::Midnight, Theme::Light, Theme::Dark, Theme::Midnight] {
             for focused in [true, false, true] {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -805,7 +912,7 @@ mod tests {
     fn opening_and_closing_menus_does_not_change_the_native_window() {
         let ctx = Context::default();
         let mut menu_rect = Rect::NOTHING;
-        for theme in [Theme::ImGo, Theme::Light, Theme::Dark] {
+        for theme in [Theme::Midnight, Theme::Light, Theme::Dark] {
             let mut open = false;
             for step in 0..7 {
                 let pointer = menu_rect.center();
@@ -866,7 +973,7 @@ mod tests {
         // here is a change to what the window and the tile in the taskbar have
         // in common. If one of these has to move, move the reasoning in the doc
         // comment on `tokens` with it.
-        let t = tokens(Theme::ImGo, &Palette::default());
+        let t = tokens(Theme::Midnight, &Palette::default());
         assert_eq!(t.accent, PROMPT);
         assert_eq!(t.well, rgb(0x0b, 0x14, 0x20));
         assert_eq!(t.surface, rgb(0x12, 0x1c, 0x2a));

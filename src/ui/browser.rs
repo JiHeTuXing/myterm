@@ -14,13 +14,18 @@ use crate::i18n::tr;
 use crate::ssh::client::Connection;
 use crate::ssh::sftp::{self, Entry, Kind};
 use crate::ssh::transfer::{Direction, Job, Phase, Progress, Queue};
-use crate::t;
+use crate::{t, tl};
 use crate::ui::properties::{self, Info, Properties};
 use crate::ui::{fill_rect, theme};
 use crate::util::{human_rate, human_size, human_time, remote_join};
 
 /// How long a finished transfer stays on the progress strip.
 const KEEP_FINISHED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How far back Back/Forward remembers. A browser left open for a day would
+/// otherwise collect every folder it ever showed, and nothing ever reads past
+/// the handful of steps a person actually walks.
+const HISTORY_CAP: usize = 256;
 
 /// One row of the local pane.
 #[derive(Debug, Clone)]
@@ -93,9 +98,13 @@ pub struct Browser {
     /// Local text of the local pane path box.
     pub local_buffer: String,
     /// Remote folders visited so far, and the position we are standing on.
+    ///
+    /// Bounded: a session that browses for an hour touches thousands of
+    /// folders, and the trail is only there for Back/Forward. Old entries fall
+    /// off the front once the list is longer than [`HISTORY_CAP`].
     history: Vec<String>,
     history_pos: usize,
-    /// Local folders visited so far.
+    /// Local folders visited so far, and the position we are standing on.
     local_history: Vec<PathBuf>,
     local_history_pos: usize,
     /// The first remote listing has been requested.
@@ -120,10 +129,20 @@ pub struct Browser {
     dirty_local: bool,
     /// The remote pane mirrors the terminal's working directory while on.
     pub follow_cwd: bool,
-    /// The terminal's latest reported directory, fed in by the app each frame.
-    latest_cwd: Option<String>,
-    /// The shell has reported a working directory at least once.
-    cwd_reported: bool,
+    /// Set when the user turned follow mode on or off.
+    ///
+    /// The switch is a setting, not a per-pane flag: turning it on in one tab
+    /// means the next tab that opens follows too, and the choice survives a
+    /// restart. The browser has no store to write, so it says what happened and
+    /// the application records it.
+    pub follow_changed: bool,
+    /// The last directory follow mode walked to.
+    ///
+    /// The app re-offers the shell's directory every frame; without this the
+    /// pane would ask the server for the same listing again and again, and a
+    /// user who browsed somewhere by hand while the shell sat still would be
+    /// dragged back on the next frame.
+    followed: Option<String>,
     /// The shell integration hint stays dismissed for this browser.
     /// Set when the user asked for the dock on the other side; the app
     /// reads and clears it each frame.
@@ -170,19 +189,12 @@ impl Browser {
             dirty_remote: false,
             dirty_local: false,
             follow_cwd: false,
-            latest_cwd: None,
-            cwd_reported: false,
+            follow_changed: false,
+            followed: None,
             swap_side: false,
             rx,
             tx,
         }
-    }
-
-    /// Feed in the terminal's latest reported directory and whether the shell
-    /// has ever reported one. Called once a frame from the tab wiring.
-    pub fn set_follow_context(&mut self, cwd: Option<String>, reported: bool) {
-        self.latest_cwd = cwd;
-        self.cwd_reported = reported;
     }
 
     /// The toolbar toggle: on while the remote pane mirrors the terminal.
@@ -204,22 +216,28 @@ impl Browser {
         };
         if response.on_hover_text(state).clicked() {
             self.follow_cwd = !self.follow_cwd;
+            self.follow_changed = true;
+            // Turning it on should go to the shell's directory now, even if
+            // that is where it was told to go before the switch was turned off.
+            self.followed = None;
         }
-    }
-
-    /// Note that the shell has reported a working directory at least once.
-    pub fn set_cwd_reported(&mut self, reported: bool) {
-        self.cwd_reported = reported;
     }
 
     /// Navigate to `path` without touching the history the user walks with
-    /// Back/Up; used by the follow-terminal mode.
+    /// Back/Forward; used by the follow-terminal mode.
+    ///
+    /// Following is not navigation: `cd` several times in a shell and the walk
+    /// would otherwise fill with folders the user never opened, so Back would
+    /// step through a trail nobody asked for. The list still holds the places
+    /// the user went by hand, and Back returns to them from wherever the shell
+    /// has dragged the pane.
     pub fn follow(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
-        if path == self.path {
+        if path == self.path || self.followed.as_deref() == Some(path.as_str()) {
             return;
         }
-        self.navigate(conn, path);
+        self.followed = Some(path.clone());
+        self.load(conn, path);
     }
 
     /// Ask the server for `path`; results arrive on a later frame.
@@ -227,6 +245,11 @@ impl Browser {
         let path = path.into();
         self.path_buffer = path.clone();
         self.loading = true;
+        // The rows on screen belong to the folder being left. Dropping them
+        // means a slow listing shows an empty pane with a spinner instead of
+        // the old folder's files sitting under the new path, which looks like
+        // a navigation that silently did nothing.
+        self.entries.clear();
         self.error = None;
         self.selected = None;
         let tx = self.tx.clone();
@@ -266,6 +289,15 @@ impl Browser {
         if self.history.get(self.history_pos).map(String::as_str) != Some(path.as_str()) {
             self.history.truncate(self.history_pos + 1);
             self.history.push(path.clone());
+            // Drop from the front, and keep the position pointing at the same
+            // entry: removing the oldest shifts every index down by the same
+            // amount, so a position that is no longer reachable would lose
+            // Forward entirely.
+            let overflow = self.history.len().saturating_sub(HISTORY_CAP);
+            if overflow > 0 {
+                self.history.drain(..overflow);
+                self.history_pos = self.history_pos.saturating_sub(overflow);
+            }
             self.history_pos = self.history.len() - 1;
         }
         self.load(conn, path);
@@ -298,6 +330,11 @@ impl Browser {
         {
             self.local_history.truncate(self.local_history_pos + 1);
             self.local_history.push(dir.clone());
+            let overflow = self.local_history.len().saturating_sub(HISTORY_CAP);
+            if overflow > 0 {
+                self.local_history.drain(..overflow);
+                self.local_history_pos = self.local_history_pos.saturating_sub(overflow);
+            }
             self.local_history_pos = self.local_history.len() - 1;
         }
         self.local_path = dir;
@@ -907,6 +944,7 @@ impl Browser {
                     .clicked()
                 {
                     self.follow_cwd = !self.follow_cwd;
+                    self.follow_changed = true;
                 }
             });
         });
@@ -945,11 +983,9 @@ impl Browser {
                 self.swap_side = true;
             }
             if self.follow_cwd {
-                if let Some(conn) = conn {
-                    if let Some(cwd) = self.latest_cwd.clone() {
-                        self.follow(conn, cwd);
-                    }
-                }
+                // The dock is drawn before the terminal, so the directory for
+                // this frame is not known yet: `follow_cwd_tick` walks the pane
+                // there once the shell has been read.
             }
         });
         ui.add_space(2.0);
@@ -1024,6 +1060,19 @@ impl Browser {
     }
 
     fn remote_table(&mut self, ui: &mut Ui, connected: bool) -> RemoteCmd {
+        // A listing in flight says so. `load` clears the old rows, so without
+        // this the pane would be simply empty and a slow server would look
+        // like a folder with nothing in it.
+        if self.loading {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0));
+                ui.label(
+                    RichText::new(t!("Listing..."))
+                        .size(11.5)
+                        .color(theme::muted(ui)),
+                );
+            });
+        }
         let rows: Vec<usize> = (0..self.entries.len())
             .filter(|i| self.matches_filter(&self.entries[*i].name))
             .collect();
@@ -1082,8 +1131,13 @@ impl Browser {
                         }
                     });
                 }
-                for index in rows.iter().copied() {
-                    body.row(23.0, |mut row| {
+                // `rows` rather than one `row` per entry: only the rows on
+                // screen are built. A folder with a few thousand files used to
+                // lay out a widget, a hit test and a context menu for every one
+                // of them, on every frame the dock was open.
+                body.rows(23.0, rows.len(), |mut row| {
+                    let index = rows[row.index()];
+                    {
                         let entry = self.entries[index].clone();
                         let selected = self.selected == Some(index);
                         let glyph = match entry.kind {
@@ -1138,35 +1192,35 @@ impl Browser {
                                 }
                             }
                             response.context_menu(|ui| {
-                                if entry.is_dir() && ui.button(t!("Open")).clicked() {
+                                if entry.is_dir() && ui.button(tl!("Open")).clicked() {
                                     cmd.navigate = Some(entry.path.clone());
                                     self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Download")).clicked() {
+                                if ui.button(tl!("Download")).clicked() {
                                     cmd.save_as = Some(entry.clone());
                                     self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Rename")).clicked() {
+                                if ui.button(tl!("Rename")).clicked() {
                                     cmd.rename = true;
                                     self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Delete")).clicked() {
+                                if ui.button(tl!("Delete")).clicked() {
                                     cmd.remove = true;
                                     self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Properties")).clicked() {
+                                if ui.button(tl!("Properties")).clicked() {
                                     cmd.properties = Some(entry.clone());
                                     self.selected = Some(index);
                                     ui.close();
                                 }
                             });
                         }
-                    });
-                }
+                    }
+                });
             });
 
         // Below the last row the pane belongs to the folder itself, so a
@@ -1174,15 +1228,15 @@ impl Browser {
         let blank = ui.available_rect_before_wrap();
         let blank = ui.interact(blank, ui.id().with("remote-blank"), Sense::click());
         blank.context_menu(|ui| {
-            if ui.button(t!("Refresh")).clicked() {
+            if ui.button(tl!("Refresh")).clicked() {
                 cmd.refresh = true;
                 ui.close();
             }
-            if connected && ui.button(t!("New folder")).clicked() {
+            if connected && ui.button(tl!("New folder")).clicked() {
                 cmd.new_folder = true;
                 ui.close();
             }
-            if connected && ui.button(t!("Upload file")).clicked() {
+            if connected && ui.button(tl!("Upload file")).clicked() {
                 cmd.upload = true;
                 ui.close();
             }
@@ -1237,8 +1291,10 @@ impl Browser {
                         }
                     });
                 }
-                for index in rows.iter().copied() {
-                    body.row(23.0, |mut row| {
+                // Only the rows on screen are built; see the remote table.
+                body.rows(23.0, rows.len(), |mut row| {
+                    let index = rows[row.index()];
+                    {
                         let entry = self.local[index].clone();
                         let selected = self.local_selected == Some(index);
                         let glyph = if entry.is_dir {
@@ -1287,41 +1343,41 @@ impl Browser {
                                 cmd.open = Some(entry.path.clone());
                             }
                             response.context_menu(|ui| {
-                                if ui.button(t!("Upload")).clicked() {
+                                if ui.button(tl!("Upload")).clicked() {
                                     cmd.upload = true;
                                     self.local_selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Rename")).clicked() {
+                                if ui.button(tl!("Rename")).clicked() {
                                     cmd.rename = true;
                                     self.local_selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Delete")).clicked() {
+                                if ui.button(tl!("Delete")).clicked() {
                                     cmd.remove = true;
                                     self.local_selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(t!("Properties")).clicked() {
+                                if ui.button(tl!("Properties")).clicked() {
                                     cmd.properties = Some(entry.clone());
                                     self.local_selected = Some(index);
                                     ui.close();
                                 }
                             });
                         }
-                    });
-                }
+                    }
+                });
             });
 
         // The space under the list is the folder's own.
         let blank = ui.available_rect_before_wrap();
         let blank = ui.interact(blank, ui.id().with("local-blank"), Sense::click());
         blank.context_menu(|ui| {
-            if ui.button(t!("Refresh")).clicked() {
+            if ui.button(tl!("Refresh")).clicked() {
                 cmd.refresh = true;
                 ui.close();
             }
-            if ui.button(t!("New folder")).clicked() {
+            if ui.button(tl!("New folder")).clicked() {
                 cmd.new_folder = true;
                 ui.close();
             }
@@ -1352,12 +1408,13 @@ impl Browser {
         let (_, _, bad, _) = theme::tones(ui);
         let mut decision: Option<bool> = None;
         let mut open = true;
-        egui::Window::new(t!("Delete this item?"))
+        egui::Window::new(tl!("Delete this item?"))
             .id(egui::Id::new("browser-delete"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
                 ui.label(RichText::new(name.as_str()).size(12.5).strong());
@@ -1384,7 +1441,7 @@ impl Browser {
                     if theme::danger(ui, t!("Delete")).clicked() {
                         decision = Some(true);
                     }
-                    if ui.button(t!("Cancel")).clicked() {
+                    if ui.button(tl!("Cancel")).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -1451,6 +1508,7 @@ impl Browser {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(300.0);
                 ui.horizontal(|ui| {
@@ -1468,7 +1526,7 @@ impl Browser {
                     if theme::primary(ui, t!("OK")).clicked() {
                         ok = true;
                     }
-                    if ui.button(t!("Cancel")).clicked() {
+                    if ui.button(tl!("Cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -1871,6 +1929,56 @@ mod tests {
         (shapes, colours.0, colours.1)
     }
 
+    /// A folder far larger than the pane must still show its first rows.
+    ///
+    /// The table renders through `body.rows`, which lays out only the rows on
+    /// screen. That is a large speedup on a big folder and a silent way to show
+    /// nothing at all if the index mapping is wrong, so this checks the first
+    /// rows really do reach the painter when there are hundreds of entries.
+    #[test]
+    fn a_huge_folder_still_draws_its_first_rows() {
+        let ctx = Context::default();
+        let queue = Queue::new();
+        let mut browser = Browser::new();
+        browser.entries = (0..600)
+            .map(|index| folder(&format!("entry{index:03}")))
+            .collect();
+        browser.booted = true;
+        browser.local_booted = true;
+
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let mut shapes = Vec::new();
+        for frame in 0..6 {
+            raw.time = Some(frame as f64 / 60.0);
+            let mut output = ctx.run_ui(raw.clone(), |root| {
+                CentralPanel::default().show(root, |ui| {
+                    fill_rect(ui, room(), Layout::top_down(egui::Align::Min), |ui| {
+                        browser.ui(ui, None, &queue);
+                    });
+                });
+            });
+            shapes = output
+                .shapes
+                .into_iter()
+                .map(|clipped| clipped.shape)
+                .collect();
+            output.textures_delta.clear();
+            raw.events.clear();
+        }
+
+        // The rows nearest the top of the list are the ones a fresh pane shows.
+        for name in ["entry000", "entry001", "entry002"] {
+            assert!(
+                !ink(&shapes, name).is_negative(),
+                "{name} was not drawn in a 600 entry folder"
+            );
+        }
+    }
+
     /// Bands of one colour, merged per row: the cells of a row share its height.
     fn bands(shapes: &[Shape], fill: Color32) -> Vec<Rect> {
         let mut rows: Vec<Rect> = Vec::new();
@@ -1960,5 +2068,35 @@ mod tests {
             measured >= 2,
             "too few striped rows to measure against: {striped:?}"
         );
+    }
+
+    /// Walking folders for an hour must not grow the trail without bound, and
+    /// dropping the oldest entries must not leave the Back/Forward position
+    /// pointing past the end.
+    #[test]
+    fn the_local_history_stops_growing_and_keeps_its_position_in_range() {
+        let mut browser = Browser::new();
+        let base = std::path::PathBuf::from("/tmp/myterm-history-test");
+        browser.local_path = base.clone();
+        for step in 0..(HISTORY_CAP * 2) {
+            browser.open_local(base.join(format!("folder{step}")));
+        }
+        assert_eq!(browser.local_history.len(), HISTORY_CAP, "the trail grew");
+        assert!(
+            browser.local_history_pos < browser.local_history.len(),
+            "the position {} is past the end of {} entries",
+            browser.local_history_pos,
+            browser.local_history.len()
+        );
+        assert_eq!(
+            browser.local_history_pos,
+            browser.local_history.len() - 1,
+            "the newest folder must be where we are standing"
+        );
+
+        // One step back still lands on a real entry rather than doing nothing.
+        let current = browser.local_path.clone();
+        browser.step_local(-1);
+        assert_ne!(browser.local_path, current, "Back moved nowhere");
     }
 }

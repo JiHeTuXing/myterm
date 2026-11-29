@@ -494,9 +494,6 @@ pub struct Emulator {
     /// log wants. Rows taller than the screen are numbered from the top of the
     /// scrollback, matching what [`Emulator::stamped_rows`] walks.
     stamps: std::collections::VecDeque<std::time::SystemTime>,
-    /// The row the cursor was on at the last feed, so a move down can be
-    /// noticed even when the shell wrote no newline.
-    last_row: u16,
 }
 
 impl Emulator {
@@ -524,7 +521,7 @@ impl Emulator {
             },
             colors: ServerColors::default(),
             stamps: std::collections::VecDeque::new(),
-            last_row: 0,
+
         }
     }
 
@@ -546,7 +543,7 @@ impl Emulator {
         let bytes = self.charsets.translate(bytes);
         let queries = self.scanner.feed(&bytes);
         self.parser.process(&bytes);
-        self.stamp_rows();
+        self.stamp_rows(&bytes);
         self.take_callbacks();
         if queries.is_empty() {
             self.version += 1;
@@ -569,24 +566,31 @@ impl Emulator {
     /// a screenful printed at once reads as one moment and a prompt drawn a
     /// second later reads as another. The list is trimmed to the buffer's own
     /// depth, so it cannot outgrow the scrollback it describes.
-    fn stamp_rows(&mut self) {
+    fn stamp_rows(&mut self, bytes: &[u8]) {
         let now = std::time::SystemTime::now();
         let (rows, _) = self.parser.screen().size();
-        let row = self.parser.screen().cursor_position().0;
-        if row != self.last_row || self.stamps.is_empty() {
-            // Everything from the old row to the new one was written in this
-            // batch: a newline moves one row, a screenful moves many.
-            let from = if self.stamps.is_empty() {
-                0
-            } else {
-                self.last_row.saturating_add(1)
-            };
-            for _ in from..=row {
-                self.stamps.push_back(now);
-            }
+        // Count the line feeds in this batch rather than watching the cursor.
+        // Once the screen is full the cursor stays on the bottom row for every
+        // new line, so a cursor-based test stops firing after the first
+        // screenful and every later line would carry no time at all.
+        let mut advances = bytes.iter().filter(|byte| **byte == b'\n').count();
+        // A batch that wrote something without a newline still touched the
+        // current row: a prompt, a progress bar, a title.
+        if advances == 0 && !bytes.is_empty() {
+            advances = 1;
         }
-        self.last_row = row;
-        // The stamps follow the scrollback: keep only what the buffer holds.
+        if self.stamps.is_empty() && advances == 0 {
+            return;
+        }
+        // The first row of the session has no time yet.
+        if self.stamps.is_empty() {
+            self.stamps.push_back(now);
+            advances = advances.saturating_sub(1);
+        }
+        for _ in 0..advances {
+            self.stamps.push_back(now);
+        }
+        // The stamps follow the buffer: keep no more than it holds.
         let depth = rows as usize + self.history_len();
         while self.stamps.len() > depth {
             self.stamps.pop_front();
@@ -601,7 +605,7 @@ impl Emulator {
     /// Drop the stamps: a reset screen has no history to timestamp.
     fn clear_stamps(&mut self) {
         self.stamps.clear();
-        self.last_row = 0;
+
     }
     fn take_callbacks(&mut self) {
         let cb = self.parser.callbacks_mut();
@@ -733,35 +737,41 @@ impl Emulator {
         self.parser.screen_mut().set_scrollback(usize::MAX);
         let max = self.parser.screen().scrollback();
         let mut hits = Vec::new();
-        // One physical line shows up at several scroll offsets - scrolling by a
-        // row moves it up a row - so a line that has already been recorded is
-        // skipped. The line index a match lands on depends on how vt100 counts
-        // wrapped rows, which makes arithmetic fragile; the *text* of the row
-        // does not.
-        let mut seen: std::collections::HashSet<(String, usize)> =
-            std::collections::HashSet::new();
-        for offset in 0..=max {
-            self.parser.screen_mut().set_scrollback(offset);
-            for row in 0..rows {
-                let line = self.row_text(row, cols);
-                if line.is_empty() {
-                    continue;
-                }
-                for (col, _) in line.to_lowercase().match_indices(&needle) {
-                    if !seen.insert((line.clone(), col)) {
-                        continue;
-                    }
-                    hits.push(SearchHit {
-                        scrollback: offset,
-                        row,
-                        col: col.min(cols.saturating_sub(1) as usize) as u16,
-                        len: needle.chars().count().min(cols as usize) as u16,
-                    });
-                }
+        // Each scroll offset only brings *one* new line into view - the one at
+        // the top - so walking the history by its top row reads the whole
+        // buffer in `depth + rows` passes instead of `depth * rows`. That is
+        // the difference between a search over a 50 000 line scrollback costing
+        // 50 000 reads and costing 50 000 x 40 of them, and it is also why no
+        // row can be counted twice: every physical line is visited once.
+        let scan = |line: String, offset: usize, row: u16, hits: &mut Vec<SearchHit>| {
+            if line.is_empty() {
+                return;
             }
+            let lowered = line.to_lowercase();
+            for (col, _) in lowered.match_indices(&needle) {
+                hits.push(SearchHit {
+                    scrollback: offset,
+                    row,
+                    col: col.min(cols.saturating_sub(1) as usize) as u16,
+                    len: needle.chars().count().min(cols as usize) as u16,
+                });
+            }
+        };
+        // Deepest first, so the hits come out oldest first and get reversed
+        // below; the newest match is where the user's eye already is.
+        for offset in (1..=max).rev() {
+            self.parser.screen_mut().set_scrollback(offset);
+            let line = self.row_text(0, cols);
+            scan(line, offset, 0, &mut hits);
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        for row in 0..rows {
+            let line = self.row_text(row, cols);
+            scan(line, 0, row, &mut hits);
         }
         // Leave the screen where the user had it.
         self.parser.screen_mut().set_scrollback(saved);
+        hits.reverse();
         hits
     }
 
@@ -824,8 +834,11 @@ impl Emulator {
             out.push_str(&self.row_text(0, cols));
             out.push('\n');
         }
-        self.parser.screen_mut().set_scrollback(saved);
+        // The screen itself comes from offset 0: reading it at `saved` would
+        // repeat the page the user was looking at and lose the newest lines.
+        self.parser.screen_mut().set_scrollback(0);
         out.push_str(&self.visible_text());
+        self.parser.screen_mut().set_scrollback(saved);
         out
     }
 
@@ -853,7 +866,11 @@ impl Emulator {
             out.push('\n');
             index += 1;
         }
-        self.parser.screen_mut().set_scrollback(saved);
+        // The live screen is read from offset 0, not from wherever the user
+        // happened to be looking. Restoring `saved` first made this pass
+        // re-read the scrolled-to page, so the file repeated rows the history
+        // walk had written and dropped the newest ones.
+        self.parser.screen_mut().set_scrollback(0);
         for row in 0..rows {
             let line = self.row_text(row, cols);
             out.push_str(&stamped_line(
@@ -865,6 +882,8 @@ impl Emulator {
                 out.push('\n');
             }
         }
+        // Leave the view where the user had it.
+        self.parser.screen_mut().set_scrollback(saved);
         out
     }
 
@@ -949,6 +968,10 @@ impl Emulator {
 pub struct SearchHit {
     /// How far into the scrollback the row is; 0 is the live screen.
     pub scrollback: usize,
+    /// Where the match sits once the screen is scrolled to `scrollback`.
+    ///
+    /// A hit in the history is found by reading the top row at that offset, so
+    /// it always lands on row 0; a hit on the live screen carries its real row.
     pub row: u16,
     pub col: u16,
     /// Width of the match in cells.
@@ -972,54 +995,14 @@ pub struct TermState {
 /// One line of an export, with a clock time in front of it when there is one.
 fn stamped_line(line: &str, at: Option<std::time::SystemTime>) -> String {
     match at {
-        Some(at) if !line.trim().is_empty() => format!("[{}] {}", clock_text(at), line),
+        Some(at) if !line.trim().is_empty() => {
+            format!("[{}] {}", crate::util::clock_time(at), line)
+        }
         // A blank row keeps its blank: a stamp on an empty line is noise.
         _ => line.to_string(),
     }
 }
 
-/// `10:03:35` in local time.
-fn clock_text(at: std::time::SystemTime) -> String {
-    let since = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let rem = (since + local_utc_offset_seconds()).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// The local UTC offset in seconds, read once from the system.
-///
-/// A timezone database is a heavy dependency for a column of clock times;
-/// asking `date` costs one process launch for the life of the program.
-pub fn local_utc_offset_seconds() -> i64 {
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        #[cfg(unix)]
-        {
-            if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let text = text.trim();
-                if text.len() == 5 {
-                    let sign: i64 = if text.starts_with('-') { -1 } else { 1 };
-                    let hours: i64 = text[1..3].parse().unwrap_or(0);
-                    let minutes: i64 = text[3..5].parse().unwrap_or(0);
-                    return sign * (hours * 3600 + minutes * 60);
-                }
-            }
-            0
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
-    })
-}
 impl Default for TermState {
     fn default() -> Self {
         Self {
@@ -1339,6 +1322,45 @@ mod tests {
         assert!(text.contains("line11"), "the last line is missing");
         // And the view is left where it was.
         assert_eq!(emu.scroll_offset, 0);
+    }
+
+    /// Exporting while the view is scrolled back must still write the whole
+    /// buffer, in order, once. Reading the screen at the scrolled-to offset
+    /// repeated the page the user was looking at and dropped the newest rows.
+    #[test]
+    fn exporting_from_a_scrolled_back_view_keeps_every_line_once() {
+        let mut emu = Emulator::new(4, 20, 100);
+        for index in 0..12 {
+            emu.feed(format!("line{index}\r\n").as_bytes());
+        }
+        emu.scroll_to(6);
+        assert_eq!(emu.scroll_offset, 6, "the view is scrolled back");
+
+        for text in [emu.all_text(), emu.all_text_stamped()] {
+            // Whole lines, not substrings: `line1` also occurs inside
+            // `line10` and `line11`.
+            let lines: Vec<String> = text
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect();
+            let written: Vec<String> = (0..12).map(|index| format!("line{index}")).collect();
+            let stamps = lines
+                .iter()
+                .map(|line| line.rsplit_once("] ").map_or(line.as_str(), |(_, rest)| rest))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                stamps,
+                written.iter().map(String::as_str).collect::<Vec<_>>(),
+                "the export is missing, repeated or out of order:\n{text}"
+            );
+        }
+        assert_eq!(emu.scroll_offset, 6, "the export moved the view");
+        assert_eq!(
+            emu.parser.screen().scrollback(),
+            6,
+            "the export left the parser somewhere else"
+        );
     }
 
     /// The stamped export puts a clock in front of every line that has text,

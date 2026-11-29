@@ -692,59 +692,24 @@ fn paint_stamps(
     let total = stamps.len();
     let page_end = total.saturating_sub(scroll_offset);
     let page_start = page_end.saturating_sub(rows as usize);
+    // A screenful printed in one go shares a timestamp, so the rows in front of
+    // the eye almost always repeat the same clock. Formatting once per distinct
+    // moment rather than once per row keeps this off the frame's hot path.
+    let mut last: Option<(std::time::SystemTime, String)> = None;
     for (index, at) in stamps.iter().skip(page_start).take(rows as usize).enumerate() {
         let y = cells.min.y + index as f32 * cell.y + cell.y * 0.5;
+        if last.as_ref().map(|(when, _)| when) != Some(at) {
+            last = Some((*at, format!("[{}]", crate::util::clock_time(*at))));
+        }
+        let text = last.as_ref().map(|(_, text)| text.as_str()).unwrap_or("");
         painter.text(
             Pos2::new(well.left() + 2.0, y),
             Align2::LEFT_CENTER,
-            format!("[{}]", clock_of(*at)),
+            text,
             FontId::proportional(9.5),
             colour,
         );
     }
-}
-
-/// `10:03:35` in local time.
-fn clock_of(at: std::time::SystemTime) -> String {
-    let since = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-        + local_hour_offset() * 3600;
-    let rem = since.rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// The local UTC offset in whole hours, read once.
-///
-/// A timezone database is a heavy dependency for a column of clock times;
-/// asking the system costs one process launch for the life of the program.
-fn local_hour_offset() -> i64 {
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        #[cfg(unix)]
-        {
-            if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let text = text.trim();
-                if text.len() == 5 {
-                    let sign = if text.starts_with('-') { -1 } else { 1 };
-                    let hours: i64 = text[1..3].parse().unwrap_or(0);
-                    return sign * hours;
-                }
-            }
-            0
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
-    })
 }
 
 fn paint(
@@ -1013,8 +978,12 @@ pub fn show(
         cols as f32 * style.grid.cell.x,
         rows as f32 * style.grid.cell.y,
     );
+    // The widget is as wide as the grid *plus* the gutter. `span.x` already
+    // describes only the columns, because `fits` above had the gutter taken out
+    // before the count was worked out - subtracting it again here would paint
+    // the last eleven columns outside the widget and clip them.
     let size = Vec2::new(
-        span.x.min(available.x).max(style.grid.cell.x),
+        (span.x + gutter_width).min(available.x).max(style.grid.cell.x),
         span.y.min(available.y).max(style.grid.cell.y),
     ) + Vec2::new(2.0 * style.pad, 2.0 * style.pad + strip);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -1234,14 +1203,12 @@ pub fn show(
     if hovered {
         let scroll = ui.input(|i| i.smooth_scroll_delta).y;
         if scroll.abs() > 1.0 {
-            // Alt turns the wheel into a font size control, the gesture every
+            // Ctrl turns the wheel into a font size control, the gesture every
             // browser and editor uses. Without the modifier the wheel is
-            // scrollback, and it is not taken from the program underneath:
-            // vim and tmux want Alt+wheel too, but they cannot have it while
-            // the grid holds the pointer - the user's expectation at a prompt
-            // is the editor's, and the shell never sees wheel events anyway
-            // unless the program asked for mouse reporting.
-            if ui.input(|i| i.modifiers.alt) {
+            // scrollback. Ctrl rather than Alt because Alt+wheel belongs to the
+            // program in the terminal - vim, tmux and less all bind it - while
+            // Ctrl+wheel is already the zoom key everywhere else on the desktop.
+            if ui.input(|i| i.modifiers.ctrl) {
                 // One point per notch, read from the wheel events themselves.
                 // `smooth_scroll_delta` carries inertia, so a single flick fed
                 // this branch for several frames and took the font from 14 to

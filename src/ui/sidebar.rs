@@ -6,7 +6,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Response, RichText, Sens
 
 use crate::config::{Protocol, Session};
 use crate::i18n::tr;
-use crate::t;
+use crate::{t, tl};
 use crate::ui::theme;
 use crate::util::fuzzy_match;
 
@@ -101,7 +101,7 @@ impl Sidebar {
 
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(t!("Sessions"))
+                RichText::new(tl!("Sessions"))
                     .size(12.5)
                     .strong()
                     .color(ui.visuals().text_color()),

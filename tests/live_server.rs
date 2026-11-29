@@ -1,9 +1,9 @@
 //! Opt-in checks against a real SSH server. Everything here is #[ignore]d so
 //! the normal suite stays offline and fast.
 //!
-//!     $env:IMGOSSH_TEST_HOST = "192.0.2.10"
-//!     $env:IMGOSSH_TEST_USER = "root"
-//!     $env:IMGOSSH_TEST_PASS = "..."
+//!     $env:MYTERM_TEST_HOST = "192.0.2.10"
+//!     $env:MYTERM_TEST_USER = "root"
+//!     $env:MYTERM_TEST_PASS = "..."
 //!     cargo test --test live_server -- --ignored --nocapture --test-threads=1
 
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ fn optional(name: &str, fallback: &str) -> String {
 /// A saved password must be used silently: if the engine has to ask, the test
 /// fails rather than hanging on a prompt nobody can see.
 async fn connect() -> Connection {
-    let password = required("IMGOSSH_TEST_PASS");
+    let password = required("MYTERM_TEST_PASS");
     let (prompter, mut rx) = Prompter::channel();
     tokio::spawn(async move {
         while let Some(request) = rx.recv().await {
@@ -60,15 +60,16 @@ async fn connect() -> Connection {
     });
 
     let opts = ConnectOptions {
-        host: required("IMGOSSH_TEST_HOST"),
-        port: optional("IMGOSSH_TEST_PORT", "22")
+        host: required("MYTERM_TEST_HOST"),
+        port: optional("MYTERM_TEST_PORT", "22")
             .parse()
-            .expect("IMGOSSH_TEST_PORT"),
-        username: optional("IMGOSSH_TEST_USER", "root"),
+            .expect("MYTERM_TEST_PORT"),
+        username: optional("MYTERM_TEST_USER", "root"),
         password: Some(password),
         private_key: None,
         use_agent: false,
         keepalive: None,
+        keepalive_max: 0,
         prompter,
     };
     Connection::connect(opts).await.expect("connect")
@@ -103,7 +104,7 @@ async fn live_sftp_lists_reads_and_writes() {
     let _ = sftp::remove_all(&sftp_session, &dir_entry(&dir)).await;
     sftp::mkdir(&sftp_session, &dir).await.expect("mkdir");
 
-    let payload = b"ImGoSSH live payload".to_vec();
+    let payload = b"myterm live payload".to_vec();
     let remote = format!("{dir}/payload.txt");
     sftp::write_all(&sftp_session, &remote, &payload)
         .await
@@ -335,20 +336,20 @@ async fn live_shell_tab_completes_a_command() {
     });
 
     let screen = || emu.lock().unwrap().visible_text();
-    let tag = format!("imgoshtab{}", std::process::id());
+    let tag = format!("mytermtab{}", std::process::id());
     let path = format!("/tmp/{tag}");
-    let marker = format!("IMGOSHPAYLOAD{}", std::process::id());
+    let marker = format!("MYTERMPAYLOAD{}", std::process::id());
 
     // Remove names left behind by an interrupted run: bash only completes the
     // common prefix, so stale siblings would stall the Tab below.
     handle
         .send(
-            format!("rm -f /tmp/imgoshtab*; printf {marker} > {path}; echo IMGOSHREADY\r")
+            format!("rm -f /tmp/mytermtab*; printf {marker} > {path}; echo MYTERMREADY\r")
                 .into_bytes(),
         )
         .expect("warm up");
     assert!(
-        wait_for(&emu, "IMGOSHREADY").await,
+        wait_for(&emu, "MYTERMREADY").await,
         "the shell never answered"
     );
     // Clear the deck so the assertions below only look at what we type.
@@ -356,7 +357,7 @@ async fn live_shell_tab_completes_a_command() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // Type everything but the trailing digits of the unique file name.
-    let typed = "cat /tmp/imgoshtab";
+    let typed = "cat /tmp/mytermtab";
     handle.send(typed.as_bytes().to_vec()).expect("type");
     assert!(
         wait_for(&emu, typed).await,
@@ -385,7 +386,7 @@ async fn live_shell_tab_completes_a_command() {
         screen()
     );
 
-    let _ = handle.send(format!("rm -f /tmp/imgoshtab*\r").into_bytes());
+    let _ = handle.send(format!("rm -f /tmp/mytermtab*\r").into_bytes());
     handle.close();
     conn.close().await;
 }
@@ -439,10 +440,10 @@ async fn live_shell_draws_line_drawing() {
     // The real half: nvtop, with the locale forced away from UTF-8 so it has
     // to fall back onto the same set the GUI has to render.
     handle
-        .send(b"command -v nvtop >/dev/null || echo IMGOSHNO\"NVTOP\"\r".to_vec())
+        .send(b"command -v nvtop >/dev/null || echo MYTERMNO\"NVTOP\"\r".to_vec())
         .expect("probe");
     tokio::time::sleep(Duration::from_millis(700)).await;
-    if screen().contains("IMGOSHNONVTOP") {
+    if screen().contains("MYTERMNONVTOP") {
         println!("nvtop is not installed here; the byte level check is the verdict");
         handle.close();
         conn.close().await;

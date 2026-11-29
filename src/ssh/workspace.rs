@@ -109,7 +109,7 @@ pub(crate) fn mount_command(remote_port: u32, remote_path: &str) -> String {
     let log = format!("/tmp/myterm-sshfs-{remote_port}.log");
     let log = crate::util::shell_quote(&log);
     format!(
-        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; nohup sshfs -f -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo IMGOSSH_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
+        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; nohup sshfs -f -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo MYTERM_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
         path = path,
         log = log,
         remote_port = remote_port,
@@ -469,7 +469,7 @@ impl WorkspaceInfo {
     /// Paste into a POSIX shell on the server to define the shell helper.
     pub fn setup_command(&self) -> String {
         format!(
-            "export IMGOSSH_WORKSPACE_URL='{}' IMGOSSH_WORKSPACE_TOKEN='{}'; export IMGOSSH_WORKSPACE_HELPER; IMGOSSH_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error -H \"Authorization: Bearer $IMGOSSH_WORKSPACE_TOKEN\" \"$IMGOSSH_WORKSPACE_URL/client.sh\" -o \"$IMGOSSH_WORKSPACE_HELPER\" && igworkspace() {{ sh \"$IMGOSSH_WORKSPACE_HELPER\" \"$@\"; }}",
+            "export MYTERM_WORKSPACE_URL='{}' MYTERM_WORKSPACE_TOKEN='{}'; export MYTERM_WORKSPACE_HELPER; MYTERM_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error -H \"Authorization: Bearer $MYTERM_WORKSPACE_TOKEN\" \"$MYTERM_WORKSPACE_URL/client.sh\" -o \"$MYTERM_WORKSPACE_HELPER\" && myterm_workspace() {{ sh \"$MYTERM_WORKSPACE_HELPER\" \"$@\"; }}",
             self.url, self.token
         )
     }
@@ -737,12 +737,12 @@ async fn dispatch(request: Request, state: &Arc<State>) -> Result<Vec<u8>> {
     } = request;
     match (method.as_str(), route.as_str()) {
         ("GET", "/client.py") => {
-            Ok(include_bytes!("../../integrations/workspace/igworkspace.py").to_vec())
+            Ok(include_bytes!("../../integrations/workspace/workspace-client.py").to_vec())
         }
         ("GET", "/client.sh") => {
             // Git may check the file out with CRLF on Windows. POSIX shells
             // must receive LF regardless of the client's platform.
-            Ok(include_str!("../../integrations/workspace/igworkspace.sh")
+            Ok(include_str!("../../integrations/workspace/workspace-client.sh")
                 .replace("\r\n", "\n")
                 .into_bytes())
         }

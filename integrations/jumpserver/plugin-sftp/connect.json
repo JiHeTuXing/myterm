@@ -1,6 +1,6 @@
 {
   "platform": "windows",
-  "display_name": "ImGoSSH SFTP",
+  "display_name": "myterm SFTP",
   "match_first": [],
   "is_default": false,
   "is_set": false,

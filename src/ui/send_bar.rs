@@ -12,7 +12,7 @@
 
 use egui::{CornerRadius, Margin, RichText, Ui};
 
-use crate::t;
+use crate::{t, tl};
 use crate::ui::theme;
 
 /// How long to wait after sending a command before the next one, so a burst of
@@ -106,7 +106,7 @@ impl SendBar {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t!("Send to terminals"))
+                        RichText::new(tl!("Send to terminals"))
                             .size(11.5)
                             .strong()
                             .color(theme::accent(ui)),
@@ -128,7 +128,7 @@ impl SendBar {
                                 Target::AllLive.label(),
                             );
                         });
-                    ui.label(RichText::new(t!("Delay")).size(11.0).color(muted));
+                    ui.label(RichText::new(tl!("Delay")).size(11.0).color(muted));
                     ui.add(
                         egui::DragValue::new(&mut self.delay_ms)
                             .speed(10.0)
@@ -154,7 +154,7 @@ impl SendBar {
                         }
                         if count > 1 {
                             ui.label(
-                                RichText::new(t!("{0} commands", count))
+                                RichText::new(tl!("{0} commands", count))
                                     .size(11.0)
                                     .color(muted),
                             );

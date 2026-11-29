@@ -4,38 +4,38 @@
 这里的版本指本机客户端；JumpServer 服务端仍需允许 SSH/SFTP 客户端连接，并为用户授权目标资产。
 浏览器 `jms://` 继续交给已安装的官方客户端处理。
 
-连接路径：JumpServer 网页 → 官方客户端 → ImGoSSH → KoKo SSH 网关 → 目标资产。
+连接路径：JumpServer 网页 → 官方客户端 → myterm → KoKo SSH 网关 → 目标资产。
 两代客户端都传入网关 endpoint、`JMS-<token.id>` 用户名和 `token.value` 临时凭据，
 权限和审计由 JumpServer 按部署配置执行。
 
-## 打开 ImGoSSH 自动配置
+## 打开 myterm 自动配置
 
-Windows 下正常打开新版 ImGoSSH 就会在后台检查客户端配置，无需手动运行安装脚本：
+Windows 下正常打开新版 myterm 就会在后台检查客户端配置，无需手动运行安装脚本：
 
 1. 从 `jms://` 注册项、安装注册表、运行中的桌面客户端、常见安装位置和用户配置目录定位文件。
-2. 检查是否有指向当前 ImGoSSH 程序、分别包含 SSH 和 SFTP 参数模板的连接配置。
+2. 检查是否有指向当前 myterm 程序、分别包含 SSH 和 SFTP 参数模板的连接配置。
 3. 已存在时不关闭客户端、不改写默认项、不重复备份。
 4. 缺少时关闭对应 JumpServer **桌面客户端**，先请求正常退出；4 秒未退出时结束该桌面进程。
    随后重新读取磁盘上的最新配置，先备份再写入，保留客户端退出时保存的设置。
-5. 在 ImGoSSH 中提示结果。重新打开 JumpServer 即可连接。
+5. 在 myterm 中提示结果。重新打开 JumpServer 即可连接。
 
 检查不会结束 `resources/bin` 下承载 SSH 会话的 Go 启动器。
-由 JumpServer 通过 `--jumpserver` 唤起的 ImGoSSH 跳过自动配置，避免干扰当前连接。
+由 JumpServer 通过 `--jumpserver` 唤起的 myterm 跳过自动配置，避免干扰当前连接。
 没有找到客户端时不创建配置文件、不显示提示；格式错误、路径歧义或权限不足会显示失败原因，
-不会自动提权。Program Files 下无写权限时可用管理员身份重新打开 ImGoSSH。
+不会自动提权。Program Files 下无写权限时可用管理员身份重新打开 myterm。
 
 便携或自定义安装无法定位时，可在启动前设置实际配置文件路径：
 
 ```powershell
-$env:IMGOSSH_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
-.\imgossh.exe
+$env:MYTERM_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
+.\myterm.exe
 ```
 
 新版索引插件模式下仍需能唯一定位安装目录中的插件索引。
-自动配置所需脚本和插件资源已嵌入可执行文件，单独复制 `imgossh.exe` 也可使用。
+自动配置所需脚本和插件资源已嵌入可执行文件，单独复制 `myterm.exe` 也可使用。
 下文手动安装与卸载脚本保留用于明确指定路径、恢复配置和排查问题。
 
-已安装此前 SSH 连接器的用户，正常打开新版 ImGoSSH 会自动补齐 SFTP 配置，无需先卸载。
+已安装此前 SSH 连接器的用户，正常打开新版 myterm 会自动补齐 SFTP 配置，无需先卸载。
 
 ## 兼容方式
 
@@ -52,14 +52,14 @@ $env:IMGOSSH_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
 ## 安装：JumpServer Client 2.1.4（Windows）
 
 1. 使用 v0.2.2 或更新发布包，或构建：`cargo build --release --locked`。
-   原始 ImGoSSH 0.2.1 发布包尚不包含新增连接参数。
+   原始 myterm 0.2.1 发布包尚不包含新增连接参数。
 2. 完全退出 JumpServer 客户端及正在唤起的连接进程，避免它覆盖配置。
 3. 在 PowerShell 中执行，将安装目录和程序路径替换为实际路径：
 
 ```powershell
 .\integrations\jumpserver\Install-JumpServerPlugin.ps1 `
   -LegacyConfigPath 'C:\Program Files\JumpServerClient\resources\bin\config.json' `
-  -ImGoSSHPath 'C:\Tools\ImGoSSH\imgossh.exe'
+  -mytermPath 'C:\Tools\myterm\myterm.exe'
 ```
 
 `-LegacyConfigPath` 必须指向 **官方客户端实际读取的 config.json 文件**。
@@ -72,15 +72,15 @@ $env:IMGOSSH_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
 安装器尝试从卸载注册表、`jms://` 注册项、常见安装位置及用户配置定位；
 发现多个候选会要求显式指定，避免修改错误的客户端配置。
 
-4. 重启客户端，SSH 设置页会出现 **ImGoSSH**。2.1.4 使用编译时绑定的图标，
-   因此安装器复用 XShell 的 `name=xshell` 槽位，显示名称改为 ImGoSSH；SFTP 复用 WinSCP 的 `name=winscp` 槽位，显示名称为 ImGoSSH SFTP。
-   **原 XShell 和 WinSCP 条目在安装期间由 ImGoSSH 替代**，卸载会恢复。
+4. 重启客户端，SSH 设置页会出现 **myterm**。2.1.4 使用编译时绑定的图标，
+   因此安装器复用 XShell 的 `name=xshell` 槽位，显示名称改为 myterm；SFTP 复用 WinSCP 的 `name=winscp` 槽位，显示名称为 myterm SFTP。
+   **原 XShell 和 WinSCP 条目在安装期间由 myterm 替代**，卸载会恢复。
 5. 在 JumpServer 网页选择已授权资产，以 **SSH 客户端** 方式连接终端，或以 **SFTP 客户端** 方式打开文件浏览器并上传、下载。
    第一次连接需要核对并确认 **KoKo 网关** 的主机密钥。
 
-2.1.4 根据 `is_default && is_set` 和列表顺序选择工具；适配器将 ImGoSSH 放在首位，
+2.1.4 根据 `is_default && is_set` 和列表顺序选择工具；适配器将 myterm 放在首位，
 同时保留其余工具的配置。3.x 的 `match_first` 选择规则也由同一条目支持。
-旧版界面手动启用另一工具后可能清除默认标记，导致 ImGoSSH 不再被调用；可重新运行安装器。
+旧版界面手动启用另一工具后可能清除默认标记，导致 myterm 不再被调用；可重新运行安装器。
 此集成支持 SSH 和 SFTP，2.1.4 上游把 Telnet 请求映射为 SSH 的行为仍存在，不提供原生 Telnet 支持。
 
 ## 安装：新版索引插件（v4.1.9）
@@ -90,14 +90,14 @@ $env:IMGOSSH_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
 ```powershell
 .\integrations\jumpserver\Install-JumpServerPlugin.ps1 `
   -PluginRoot 'C:\Program Files\JumpServer\resources\plugins\windows' `
-  -ImGoSSHPath 'C:\Tools\ImGoSSH\imgossh.exe'
+  -mytermPath 'C:\Tools\myterm\myterm.exe'
 ```
 
 `-PluginRoot` 是**包含 `index.json` 的 Windows 平台插件目录**。
-安装器添加 `io.github.imgossh`（SSH）和 `io.github.imgossh.sftp`（SFTP）插件及索引项，在用户目录 `plugins-state.json` 配置程序路径，
+安装器添加 `io.github.myterm`（SSH）和 `io.github.myterm.sftp`（SFTP）插件及索引项，在用户目录 `plugins-state.json` 配置程序路径，
 并选为 `terminal:ssh` 与 `filetransfer:sftp` 默认工具。`-ConfigRoot` 默认为当前用户的
 `%APPDATA%\jumpserver-client`；使用另一个管理员账户执行时应显式指定实际使用者的目录。
-重启官方客户端后，在「设置 → 应用 → SSH」确认 ImGoSSH 的路径和选择状态，并在 SFTP 页面确认 ImGoSSH SFTP。
+重启官方客户端后，在「设置 → 应用 → SSH」确认 myterm 的路径和选择状态，并在 SFTP 页面确认 myterm SFTP。
 
 ## 卸载、备份与升级
 
@@ -115,16 +115,16 @@ $env:IMGOSSH_JUMPSERVER_CONFIG = 'D:\JumpServerClient\resources\bin\config.json'
   -PluginRoot 'C:\Program Files\JumpServer\resources\plugins\windows' -Uninstall
 ```
 
-操作前退出客户端。每次写入前都会备份到 `imgossh-backups/<唯一编号>/`：
+操作前退出客户端。每次写入前都会备份到 `myterm-backups/<唯一编号>/`：
 旧版位于 config.json 同目录，新版位于用户配置目录。备份中保留操作前完整配置；
-旧版额外使用 `imgossh-legacy-restore.json` 记录最初 XShell、WinSCP 条目及其位置。
+旧版额外使用 `myterm-legacy-restore.json` 记录最初 XShell、WinSCP 条目及其位置。
 重复安装保留最初的恢复信息；卸载只恢复占用的槽位，保留其余条目上后续的用户修改。
 若用户已在外部替换该槽位，卸载会停止并说明冲突。
 新版卸载也保留安装后手动选择的其他工具。备份目录保留供人工恢复。
 
 客户端升级可能替换安装目录配置或插件资源，升级后需重新确认连接器配置；
-若更换配置格式，重新运行对应安装命令。Windows 下已有 ImGoSSH 窗口时，JumpServer 的 SSH/SFTP 连接会在现有窗口中新建并选中标签页，同时恢复最小化窗口；没有窗口时正常启动。
-连接参数仅通过本机命名管道转交，不写入磁盘。窗口按当前用户和配置目录（`IMGOSSH_HOME`）区分；手动启动仍可打开多个窗口，JumpServer 复用接收窗口。该窗口关闭后，其他已打开窗口会接管后续连接。
+若更换配置格式，重新运行对应安装命令。Windows 下已有 myterm 窗口时，JumpServer 的 SSH/SFTP 连接会在现有窗口中新建并选中标签页，同时恢复最小化窗口；没有窗口时正常启动。
+连接参数仅通过本机命名管道转交，不写入磁盘。窗口按当前用户和配置目录（`MYTERM_HOME`）区分；手动启动仍可打开多个窗口，JumpServer 复用接收窗口。该窗口关闭后，其他已打开窗口会接管后续连接。
 临时令牌过期后请从 JumpServer 重新发起连接。
 
 ## 适配依据及限制
@@ -150,10 +150,10 @@ SSH 的两种接入方式都使用同一参数模板，不通过 shell 执行，
 
 上游启动器替换模板后按空格拆分参数，并对 `*` 特殊处理，因此无法可靠传递含空格或 `*`
 的字段。SFTP 模板在 `--jumpserver` 后增加 `--sftp`，其余参数一致。模板只用于网关地址、用户名和临时令牌，不传资产名称，也不适合传任意真实账户密码。
-临时令牌会出现在 ImGoSSH 进程命令行中，本机有相应权限的进程可能读取；这些版本的
+临时令牌会出现在 myterm 进程命令行中，本机有相应权限的进程可能读取；这些版本的
 官方启动接口没有环境变量或标准输入交接支持。
 
-ImGoSSH 临时连接不会写入会话文件，也不会记录启动参数或将令牌用于自动重启。
+myterm 临时连接不会写入会话文件，也不会记录启动参数或将令牌用于自动重启。
 主机密钥验证保留；JumpServer 模式关闭 agent、自动隧道和自动监控。SSH 模式默认不打开 SFTP 面板；SFTP 模式直接打开文件浏览器，不请求终端或 shell。
 macOS/Linux 安装及复用既有窗口暂不支持。
 

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 # Isolated fixture with a mocked desktop process. Never stops installed clients.
 $ErrorActionPreference = 'Stop'
-$fixture = Join-Path ([IO.Path]::GetTempPath()) ('imgossh-auto-test-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('myterm-auto-test-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 try {
@@ -9,13 +9,13 @@ try {
     $config = Join-Path $fixture 'client with spaces\resources\bin\config.json'
     New-Item -ItemType Directory -Path (Split-Path -Parent $config) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\client-2.1.4-config.json') -Destination $config
-    $exe = Join-Path $fixture 'ImGoSSH.exe'
+    $exe = Join-Path $fixture 'myterm.exe'
     [IO.File]::WriteAllText($exe, 'fixture', $utf8)
     $wrapper = Join-Path $fixture 'run.ps1'
     $wrapperSource = @'
 param($Integration, $Config, $Exe, $Fixture, $ForceClose)
 $ErrorActionPreference = 'Stop'
-$env:IMGOSSH_JUMPSERVER_CONFIG = $Config
+$env:MYTERM_JUMPSERVER_CONFIG = $Config
 $global:fixtureConfig = $Config
 $global:fixturePath = $Fixture
 $global:forceClose = $ForceClose -eq 'force'
@@ -37,7 +37,7 @@ function Get-Process {
     $launcher | Add-Member ScriptMethod CloseMainWindow { throw 'Active Go launcher was closed' }
     $launcher
 }
-& (Join-Path $Integration 'Auto-Configure.ps1') -ImGoSSHPath $Exe
+& (Join-Path $Integration 'Auto-Configure.ps1') -mytermPath $Exe
 '@
     [IO.File]::WriteAllText($wrapper, $wrapperSource, $utf8)
     function Run-Auto([string]$Mode = '') {
@@ -50,7 +50,7 @@ function Get-Process {
     $value = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert $value.flushed_on_exit 'Client changes made during exit were lost'
     Assert ($value.windows.terminal[0].path -eq $exe) 'Wrong executable registered'
-    $backups = @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $config) 'imgossh-backups') -Directory)
+    $backups = @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $config) 'myterm-backups') -Directory)
     Assert ($backups.Count -eq 1) 'Initial configuration backup missing'
     $backup = Get-Content -LiteralPath (Join-Path $backups[0].FullName 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert $backup.flushed_on_exit 'Backup predates client exit'
@@ -60,13 +60,13 @@ function Get-Process {
     Assert ($result.status -eq 'present') 'Existing configuration was not detected'
     Assert (-not (Test-Path -LiteralPath (Join-Path $fixture 'closed'))) 'Configured client was closed again'
     Assert ([Convert]::ToBase64String($before) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($config))) 'Repeated startup changed config'
-    Assert (@(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $config) 'imgossh-backups') -Directory).Count -eq 1) 'Repeated startup created unnecessary backup'
+    Assert (@(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $config) 'myterm-backups') -Directory).Count -eq 1) 'Repeated startup created unnecessary backup'
     # An earlier SSH-only install must be detected and upgraded automatically.
     $value = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
     $original = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures\client-2.1.4-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $value.windows.filetransfer = $original.windows.filetransfer
     [IO.File]::WriteAllText($config, ($value | ConvertTo-Json -Depth 50), $utf8)
-    $restorePath = Join-Path (Split-Path -Parent $config) 'imgossh-legacy-restore.json'
+    $restorePath = Join-Path (Split-Path -Parent $config) 'myterm-legacy-restore.json'
     $restore = Get-Content -LiteralPath $restorePath -Raw -Encoding UTF8 | ConvertFrom-Json
     $restore.version = 1
     $restore.original = @($restore.original | Where-Object field -eq 'terminal' | ForEach-Object { $_.PSObject.Properties.Remove('field'); $_ })
@@ -85,7 +85,7 @@ function Get-Process {
     Assert ([IO.File]::ReadAllText($config) -eq '{invalid-json') 'Invalid config was overwritten'
     # A read/write-locked file must fail before closing the client.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\client-2.1.4-config.json') -Destination $config -Force
-    Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $config) 'imgossh-legacy-restore.json')
+    Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $config) 'myterm-legacy-restore.json')
     $handle = [IO.File]::Open($config, 'Open', 'Read', 'Read')
     try { $result = Run-Auto } finally { $handle.Dispose() }
     Assert ($result.status -eq 'error') 'Locked configuration accepted'
@@ -103,11 +103,11 @@ function Get-Process {
     Assert ($result.status -eq 'installed') "Indexed auto configuration failed: $($result.detail)"
     $configRoot = Split-Path -Parent $config
     $state = Get-Content -LiteralPath (Join-Path $configRoot 'plugins-state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert ($state.selections.'filetransfer:sftp' -eq 'io.github.imgossh.sftp') 'Indexed SFTP selection missing'
+    Assert ($state.selections.'filetransfer:sftp' -eq 'io.github.myterm.sftp') 'Indexed SFTP selection missing'
     Remove-Item -LiteralPath (Join-Path $fixture 'closed')
     Assert ((Run-Auto).status -eq 'present') 'Indexed SSH/SFTP configuration not detected'
     Assert (-not (Test-Path -LiteralPath (Join-Path $fixture 'closed'))) 'Configured indexed client closed again'
-    Remove-Item -LiteralPath (Join-Path $pluginRoot 'io.github.imgossh.sftp\connect.json')
+    Remove-Item -LiteralPath (Join-Path $pluginRoot 'io.github.myterm.sftp\connect.json')
     $result = Run-Auto
     Assert ($result.status -eq 'installed') "Missing indexed SFTP template not repaired: $($result.detail)"
     Write-Output 'Automatic configuration tests passed (close before reread, latest backup, no-op when present, invalid/locked config, forced close, preserve Go launcher, SSH-only upgrade, indexed SSH/SFTP repair).'
@@ -115,6 +115,6 @@ function Get-Process {
     $resolved = [IO.Path]::GetFullPath($fixture)
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
     if (-not $resolved.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -or
-        [IO.Path]::GetFileName($resolved) -notlike 'imgossh-auto-test-*') { throw 'Invalid temporary test directory' }
+        [IO.Path]::GetFileName($resolved) -notlike 'myterm-auto-test-*') { throw 'Invalid temporary test directory' }
     if (Test-Path -LiteralPath $resolved) { Remove-Item -LiteralPath $resolved -Recurse -Force }
 }

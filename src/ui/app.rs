@@ -20,7 +20,7 @@ use crate::ssh::monitor::{Monitor, ServerInfo, DEFAULT_INTERVAL};
 use crate::ssh::transfer::Queue;
 use crate::ssh::Backend;
 pub use crate::startup::Startup;
-use crate::t;
+use crate::{t, tl};
 use crate::terminal::Emulator;
 use crate::ui::browser::Browser;
 use crate::ui::caption;
@@ -96,9 +96,6 @@ pub struct Pane {
     pub status: Arc<Mutex<Status>>,
     pub view: term_widget::State,
     pub bell_seen: u64,
-    pub flash: f64,
-    /// The last OSC 7 tick this view's follow mode has acted on.
-    pub osc7_seen: u64,
     /// The directory learned by probing `/proc` over the connection - the
     /// no-server-configuration fallback for shells that never send OSC 7.
     pub probed_cwd: Option<String>,
@@ -136,12 +133,13 @@ impl Pane {
             status: Arc::new(Mutex::new(Status::Connecting)),
             view,
             bell_seen: 0,
-            flash: 0.0,
-            osc7_seen: 0,
             probed_cwd: None,
             probed_at: None,
             probe_rx: None,
-            wants_shell: true,
+            // Only an SSH session opens a shell. A transfer tab rides the same
+            // transport but has nothing to type into, and asking for a shell
+            // there would open a session nobody can see.
+            wants_shell: matches!(session.protocol, Protocol::Ssh),
         }
     }
 }
@@ -581,6 +579,9 @@ pub struct App {
     /// When the history was last written, so a busy shell does not rewrite the
     /// file on every command.
     history_saved: Option<std::time::Instant>,
+    /// The history revision that was last written, so an idle window does not
+    /// fsync a file nothing changed.
+    history_written: Option<u64>,
     /// The history window, when it is open.
     show_history: bool,
     /// Its filter box, kept here so the text survives a redraw.
@@ -684,6 +685,7 @@ impl App {
             show_about: false,
             history: Arc::new(Mutex::new(crate::history::History::load())),
             history_saved: None,
+            history_written: None,
             show_history: false,
             history_query: String::new(),
             fullscreen: false,
@@ -970,12 +972,19 @@ impl App {
             return;
         };
         if tab.browser.is_none() {
-            tab.browser = Some(Browser::new());
+            let mut browser = Browser::new();
+            browser.follow_cwd = self.store.config.sftp_follow_cwd;
+            tab.browser = Some(browser);
         }
         if tab.show_browser {
             // The panel is on screen and its own handler has the drop.
             return;
         }
+        // The events are consumed here. Without this the panel that this very
+        // frame opens reads the same drop and queues every file a second time:
+        // `logic` runs before `ui`, so the list was still there when the
+        // browser looked at it.
+        ctx.input_mut(|i| i.raw.dropped_files.clear());
         let count = dropped.len();
         for path in dropped {
             if let Some(browser) = tab.browser.as_mut() {
@@ -1224,6 +1233,16 @@ impl App {
             }
 
             if !want_shell {
+                // A tab that is only a file browser has no shell to open, but
+                // its transport is up - which is what everything else looks at.
+                // Leaving the status at `Connecting` made an SFTP tab read as
+                // never connected: no live dot, no close confirmation, and
+                // `poll_connections` could not notice the transport dying
+                // because it only ever demotes a `Running` tab.
+                if let Some(pane) = &first {
+                    *pane.status.lock().unwrap() = Status::Running;
+                }
+                ctx.request_repaint();
                 return;
             }
             let Some(pane) = first else { return };
@@ -1250,7 +1269,7 @@ impl App {
 
     /// Connect and queue the configured SCP transfer.
     fn start_scp(&mut self, index: usize) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         let session = tab.session.clone();
@@ -1258,6 +1277,11 @@ impl App {
         let conn_slot = tab.conn.clone();
         let error_slot = tab.connect_error.clone();
         let status = tab.pane().status.clone();
+        // A transfer is not a shell: `pump_panes` would otherwise open one on
+        // the connection this task is about to publish.
+        for pane in &mut tab.panes {
+            pane.wants_shell = false;
+        }
         let runtime = self.runtime.clone();
         let prompter = self.prompter.clone();
         let queue = self.queue.clone();
@@ -1583,23 +1607,6 @@ fn non_empty(text: &str) -> Option<String> {
 /// The signature has to be stable across frames for an unchanged window, so it
 /// mixes sources rather than hashing the serialised file, which would allocate
 /// a string every five seconds for a window nobody touched.
-fn layout_signature(state: &crate::session_state::WindowState) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    state.active.hash(&mut hasher);
-    state.tabs.len().hash(&mut hasher);
-    for tab in &state.tabs {
-        tab.session.name.hash(&mut hasher);
-        tab.session.host.hash(&mut hasher);
-        tab.session.username.hash(&mut hasher);
-        tab.panes.len().hash(&mut hasher);
-        tab.focused.hash(&mut hasher);
-        tab.title.hash(&mut hasher);
-        tab.show_browser.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// The colour a status dot takes in the theme.
 fn status_tone(ui: &Ui, status: &Status) -> Color32 {
     let (good, warn, bad, idle) = theme::tones(ui);
@@ -2127,10 +2134,14 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Everything that starts a transfer spawns onto the runtime, and a drop
+        // handled here is one of them: `take_dropped_files` queues an upload
+        // the moment a file lands on the window. Tokio panics outside a runtime
+        // context, so the guard belongs here as well as in `ui`.
+        let _guard = self.runtime.enter();
         self.ctx = Some(ctx.clone());
         #[cfg(windows)]
         self.poll_launches(ctx);
-        self.apply_theme(ctx);
         self.poll_prompts();
         if self.poll_connections() {
             // A session that went away is worth announcing now rather than the
@@ -2165,7 +2176,11 @@ impl eframe::App for App {
         self.record_window_size(&ctx);
         self.tick_blink(&ctx);
 
-        if self.security.is_none() && self.storage_error.is_none() {
+        // Only a modal that is really blocking takes the keyboard. An error
+        // notice is a message, not a lockout: gating shortcuts on it meant one
+        // failed save silently killed every shortcut for the rest of the
+        // session, with nothing on screen to explain why.
+        if self.security.is_none() && !self.lock.is_some() {
             let shortcuts = self.take_shortcuts(&ctx);
             self.run_shortcuts(shortcuts, &ctx);
         }
@@ -2209,7 +2224,7 @@ impl eframe::App for App {
                         ui.label(t!(
                             "Without unlocking, new sessions are temporary and will not be saved."
                         ));
-                        if ui.button(t!("Unlock")).clicked() {
+                        if ui.button(tl!("Unlock")).clicked() {
                             self.security =
                                 Some(super::security::SecurityDialog::manage(&self.store));
                         }
@@ -2272,8 +2287,6 @@ impl eframe::App for App {
 // Background state -> UI
 // ---------------------------------------------------------------------------
 
-/// The panel visibilities focus mode stashed away, restored on exit.
-#[derive(Clone)]
 /// The screen-lock prompt: what has been typed, and whether it was refused.
 struct Lock {
     /// The password typed so far. Cleared after a wrong attempt.
@@ -2292,10 +2305,11 @@ impl Default for Lock {
 }
 
 struct FocusSaved {
-    /// One entry per tab, in strip order.
-    sidebars: Vec<bool>,
+    /// One entry per tab that was open when focus mode started, keyed by the
+    /// tab's first view. Tabs can be opened and closed while focus mode is on,
+    /// and a plain index would then hand a tab someone else's layout.
+    tabs: Vec<(u64, bool, bool)>,
     statusbar: bool,
-    browsers: Vec<bool>,
 }
 
 /// An application-wide keyboard shortcut.
@@ -2436,27 +2450,30 @@ impl App {
     fn poll_connections(&mut self) -> bool {
         let mut ended = false;
         for tab in &mut self.tabs {
-            let alive = tab
-                .conn
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(Connection::is_alive);
+            let slot = tab.conn.lock().unwrap().clone();
+            let alive = slot.as_ref().is_some_and(Connection::is_alive);
+            // `alive` is false both before the handshake and after the
+            // transport dies, and the two mean opposite things: the first must
+            // leave the status alone, the second must close it. Only a tab that
+            // had a connection to lose can lose it.
+            let lost = slot.is_some() && !alive;
             // The SFTP panel a session asked for opens once there is a
             // transport to fill it: a tab that is still dialling, or one that
             // failed, keeps the whole width for the explanation.
             if alive && tab.wants_browser && !tab.show_browser {
                 tab.show_browser = true;
             }
+            if !lost {
+                continue;
+            }
             for pane in &mut tab.panes {
                 let mut status = pane.status.lock().unwrap();
-                if let Status::Running = *status {
+                if status.is_live() {
                     // A transport that was killed outright leaves every shell
-                    // on it waiting for a message that will never come.
-                    if !alive {
-                        *status = Status::Closed(None);
-                        ended = true;
-                    }
+                    // on it waiting for a message that will never come, and a
+                    // file browser with nothing left to list.
+                    *status = Status::Closed(None);
+                    ended = true;
                 }
             }
         }
@@ -2474,8 +2491,10 @@ impl App {
             return;
         }
         // Locking needs a password to unlock with; without one the screen
-        // could never be opened again.
-        if self.store.config.lock_password_hash.is_empty() {
+        // could never be opened again. A hash whose salt will not decode is
+        // the same trap, so the test is "could this lock be opened at all",
+        // not "is there a hash".
+        if !crate::config::lock_configured(&self.store.config) {
             return;
         }
         let busy = ctx.input(|i| {
@@ -2523,6 +2542,7 @@ impl App {
                 ui.painter().rect_filled(screen, 0.0, cover);
             });
         let mut attempt = false;
+        let mut quit = false;
         egui::Modal::new(egui::Id::new("screen-lock")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.add_space(6.0);
@@ -2530,13 +2550,13 @@ impl App {
                 theme::logo(ui, 40.0);
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(t!("Locked"))
+                    egui::RichText::new(tl!("Locked"))
                         .size(18.0)
                         .strong()
                         .color(ui.visuals().text_color()),
                 );
                 ui.label(
-                    egui::RichText::new(t!("Sessions keep running while the screen is locked"))
+                    egui::RichText::new(tl!("Sessions keep running while the screen is locked"))
                         .size(11.0)
                         .color(theme::muted(ui)),
                 );
@@ -2563,7 +2583,7 @@ impl App {
             if refused {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(t!("Wrong password"))
+                    egui::RichText::new(tl!("Wrong password"))
                         .size(11.0)
                         .color(theme::tones(ui).2),
                 );
@@ -2573,9 +2593,20 @@ impl App {
                 if theme::primary(ui, t!("Unlock")).clicked() {
                     attempt = true;
                 }
+                // A way out that does not need the password. A lock with no
+                // escape but the process killer is a lock that can strand a
+                // user for good - a forgotten password, or a configuration
+                // edited by hand - and closing the window is what they would do
+                // anyway.
+                if theme::ghost(ui, t!("Quit"))
+                    .on_hover_text(t!("Closes myterm; the sessions end"))
+                    .clicked()
+                {
+                    quit = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(t!("The password is set in Settings"))
+                        egui::RichText::new(tl!("The password is set in Settings"))
                             .size(10.0)
                             .color(theme::faint(ui)),
                     );
@@ -2615,6 +2646,11 @@ impl App {
                 lock.refused = true;
                 lock.typed.clear();
             }
+        }
+        if quit {
+            // A clean quit: the layout and the saved sessions are written on
+            // the way out, exactly as the window's own close button does.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -2786,26 +2822,24 @@ impl App {
     fn toggle_focus_mode(&mut self) {
         if let Some(saved) = self.focus_saved.take() {
             self.store.config.show_statusbar = saved.statusbar;
-            let saved_browsers = saved.browsers;
-            let saved_sidebars = saved.sidebars;
-            for ((tab, show), sidebar) in self
-                .tabs
-                .iter_mut()
-                .zip(saved_browsers)
-                .zip(saved_sidebars)
-            {
-                tab.show_browser = show;
-                tab.show_sidebar = sidebar;
+            // Restored by identity, not by position: tabs opened while focus
+            // mode was on are new and have no saved layout, and tabs closed in
+            // the meantime must not shift their neighbours' settings onto each
+            // other.
+            for (uid, browser, sidebar) in saved.tabs {
+                if let Some(tab) = self.tab_by_uid_mut(uid) {
+                    tab.show_browser = browser;
+                    tab.show_sidebar = sidebar;
+                }
             }
         } else {
             self.focus_saved = Some(FocusSaved {
-                sidebars: self.tabs.iter().map(|tab| tab.show_sidebar).collect(),
-                statusbar: self.store.config.show_statusbar,
-                browsers: self
+                tabs: self
                     .tabs
                     .iter()
-                    .map(|tab| tab.show_browser)
+                    .map(|tab| (tab.panes[0].uid, tab.show_browser, tab.show_sidebar))
                     .collect(),
+                statusbar: self.store.config.show_statusbar,
             });
             self.store.config.show_statusbar = false;
             for tab in &mut self.tabs {
@@ -2814,6 +2848,13 @@ impl App {
             }
         }
         self.dirty = true;
+    }
+
+    /// The tab whose first view has `uid`.
+    fn tab_by_uid_mut(&mut self, uid: u64) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.panes.first().is_some_and(|pane| pane.uid == uid))
     }
 
     /// Start the tab over in place: fresh screens, one new transport, and a
@@ -2865,14 +2906,27 @@ impl App {
             emu.set_palette_colors(palette.foreground, palette.background);
             drop(emu);
             *pane.status.lock().unwrap() = Status::Connecting;
+            // The screen is new, but the session's settings are not: the
+            // history it records into, whether it suggests, and whether the
+            // clock gutter is on all belong to the user rather than to the
+            // connection. A fresh `State` would drop all three, so the shell
+            // would silently stop recording history after any reconnect.
+            let keep_history = pane.view.history.clone();
+            let keep_suggest = pane.view.suggest;
+            let keep_marks = pane.view.show_marks;
             pane.view = term_widget::State::default();
+            pane.view.history = keep_history;
+            pane.view.suggest = keep_suggest;
+            pane.view.show_marks = keep_marks;
             pane.bell_seen = 0;
-            pane.flash = 0.0;
-            pane.osc7_seen = 0;
             pane.probed_cwd = None;
             pane.probed_at = None;
             pane.probe_rx = None;
-            pane.wants_shell = true;
+            // Only a shell tab asks for a shell. An SCP tab is a transfer over
+            // the same transport; leaving this set would have `pump_panes` open
+            // a shell on it the moment the connection appeared - a session
+            // nobody can see, reading into an emulator nobody draws.
+            pane.wants_shell = matches!(session.protocol, Protocol::Ssh);
         }
         self.active = index;
         match session.protocol {
@@ -2998,10 +3052,13 @@ impl App {
     /// A tab menu can be opened on a tab that is not on screen; toggling its
     /// browser must not silently switch which tab the keyboard is in.
     fn toggle_browser_for(&mut self, index: usize) {
+        let follow = self.store.config.sftp_follow_cwd;
         if let Some(tab) = self.tabs.get_mut(index) {
             if tab.session.protocol.is_remote() {
                 if tab.browser.is_none() {
-                    tab.browser = Some(Browser::new());
+                    let mut browser = Browser::new();
+                    browser.follow_cwd = follow;
+                    tab.browser = Some(browser);
                 }
                 tab.show_browser = !tab.show_browser;
                 // The user has just said what they want, and that outranks the
@@ -3062,10 +3119,10 @@ impl App {
             return;
         }
         let index = self.active;
-        let live = self
-            .tabs
-            .get(index)
-            .is_some_and(|tab| tab.status.lock().unwrap().is_live());
+        // Any live view makes the tab live, not only the one the keyboard is
+        // in: `Tab` derefs to the focused pane, so asking that pane would hang
+        // up a background view's live shell without a word.
+        let live = self.tabs.get(index).is_some_and(|tab| tab.is_live());
         if live && self.store.config.confirm_close {
             self.confirm_close = Some(index);
             return;
@@ -3199,6 +3256,12 @@ impl App {
                     |ui| caption::title(ui, maximized),
                 );
                 let logo = caption::drag_named(ui, title, "caption-title-drag");
+                // Where the menus stopped, so the blank after them can drag the
+                // window. The strip already has a reserved drag area at its
+                // right end; this covers the far larger empty space between the
+                // last menu and that area, which is where a pointer most often
+                // lands when someone reaches for the title bar.
+                let mut menus_end = menus.left();
                 crate::ui::fill_rect(
                     ui,
                     menus,
@@ -3207,14 +3270,20 @@ impl App {
                         egui::MenuBar::new().ui(ui, |ui| {
                             self.menu_entries(ui);
                         });
+                        menus_end = ui.min_rect().right().min(menus.right());
                     },
                 );
+                let menus_blank = Rect::from_min_max(
+                    Pos2::new(menus_end, menus.top()),
+                    Pos2::new(drag.left(), menus.bottom()),
+                );
+                let blank = caption::drag_named(ui, menus_blank, "caption-menus-drag");
                 let dragged = caption::drag_area(ui, drag);
                 let actions = caption::buttons(ui, buttons, maximized);
-                if logo.minimize || dragged.minimize || actions.minimize {
+                if logo.minimize || blank.minimize || dragged.minimize || actions.minimize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if logo.maximize || dragged.maximize || actions.maximize {
+                if logo.maximize || blank.maximize || dragged.maximize || actions.maximize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 if actions.close {
@@ -3229,8 +3298,8 @@ impl App {
     /// share one definition.
     fn menu_entries(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        egui::menu::MenuButton::new(t!("Session")).ui(ui, |ui| {
-                    if ui.button(t!("New SSH session...\tCtrl+Shift+N")).clicked() {
+        egui::menu::MenuButton::new(tl!("Session")).ui(ui, |ui| {
+                    if ui.button(tl!("New SSH session...\tCtrl+Shift+N")).clicked() {
                         let session = self.store.config.new_session(Protocol::Ssh);
                         self.editor = Some(
                             dialogs::SessionEditor::new(session, t!("New session"))
@@ -3239,7 +3308,7 @@ impl App {
                         self.editor_index = None;
                         ui.close();
                     }
-                    if ui.button(t!("New SFTP browser")).clicked() {
+                    if ui.button(tl!("New SFTP browser")).clicked() {
                         let session = self.store.config.new_session(Protocol::Sftp);
                         self.editor = Some(
                             dialogs::SessionEditor::new(session, t!("New SFTP session"))
@@ -3248,7 +3317,7 @@ impl App {
                         self.editor_index = None;
                         ui.close();
                     }
-                    if ui.button(t!("New SCP session")).clicked() {
+                    if ui.button(tl!("New SCP session")).clicked() {
                         let session = self.store.config.new_session(Protocol::Scp);
                         self.editor = Some(
                             dialogs::SessionEditor::new(session, t!("New SCP session"))
@@ -3257,7 +3326,7 @@ impl App {
                         self.editor_index = None;
                         ui.close();
                     }
-                    if ui.button(t!("New folder")).clicked() {
+                    if ui.button(tl!("New folder")).clicked() {
                         self.name_prompt = Some(NamePrompt {
                             title: t!("New folder").to_string(),
                             value: t!("New folder").to_string(),
@@ -3266,11 +3335,11 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("Reconnect\tCtrl+Shift+R")).clicked() {
+                    if ui.button(tl!("Reconnect\tCtrl+Shift+R")).clicked() {
                         self.reconnect_active();
                         ui.close();
                     }
-                    if ui.button(t!("Copy SSH connection")).clicked() {
+                    if ui.button(tl!("Copy SSH connection")).clicked() {
                         if let Some(tab) = self.tabs.get(self.active) {
                             if let Some(text) = connection_string(&tab.session) {
                                 ctx.copy_text(text);
@@ -3278,40 +3347,40 @@ impl App {
                         }
                         ui.close();
                     }
-                    if ui.button(t!("Close tab\tCtrl+Shift+W")).clicked() {
+                    if ui.button(tl!("Close tab\tCtrl+Shift+W")).clicked() {
                         self.close_active_tab();
                         ui.close();
                     }
                 });
 
-                egui::menu::MenuButton::new(t!("Terminal")).ui(ui, |ui| {
-                    if ui.button(t!("Copy\tCtrl+Shift+C")).clicked() {
+                egui::menu::MenuButton::new(tl!("Terminal")).ui(ui, |ui| {
+                    if ui.button(tl!("Copy\tCtrl+Shift+C")).clicked() {
                         self.copy_selection(&ctx);
                         ui.close();
                     }
-                    if ui.button(t!("Paste\tCtrl+Shift+V")).clicked() {
+                    if ui.button(tl!("Paste\tCtrl+Shift+V")).clicked() {
                         self.paste_clipboard();
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("Toggle SFTP browser\tCtrl+Shift+B")).clicked() {
+                    if ui.button(tl!("Toggle SFTP browser\tCtrl+Shift+B")).clicked() {
                         self.toggle_browser();
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("Find in terminal\tCtrl+Shift+G")).clicked() {
+                    if ui.button(tl!("Find in terminal\tCtrl+Shift+G")).clicked() {
                         self.toggle_find();
                         ui.close();
                     }
-                    if ui.button(t!("Zoom in\tCtrl+=")).clicked() {
+                    if ui.button(tl!("Zoom in\tCtrl+=")).clicked() {
                         self.zoom_font(1);
                         ui.close();
                     }
-                    if ui.button(t!("Zoom out\tCtrl+-")).clicked() {
+                    if ui.button(tl!("Zoom out\tCtrl+-")).clicked() {
                         self.zoom_font(-1);
                         ui.close();
                     }
-                    if ui.button(t!("Reset zoom\tCtrl+0")).clicked() {
+                    if ui.button(tl!("Reset zoom\tCtrl+0")).clicked() {
                         self.store.config.font_size = crate::config::Config::default().font_size;
                         self.dirty = true;
                         ui.close();
@@ -3343,15 +3412,15 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("Split right\tCtrl+Shift+D")).clicked() {
+                    if ui.button(tl!("Split right\tCtrl+Shift+D")).clicked() {
                         self.split_tab(self.active, false);
                         ui.close();
                     }
-                    if ui.button(t!("Split down\tCtrl+Shift+E")).clicked() {
+                    if ui.button(tl!("Split down\tCtrl+Shift+E")).clicked() {
                         self.split_tab(self.active, true);
                         ui.close();
                     }
-                    if ui.button(t!("Close view\tCtrl+Shift+X")).clicked() {
+                    if ui.button(tl!("Close view\tCtrl+Shift+X")).clicked() {
                         self.close_focused_view();
                         ui.close();
                     }
@@ -3374,11 +3443,11 @@ impl App {
                         }
                         ui.close();
                     }
-                    if ui.button(t!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
+                    if ui.button(tl!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
                         self.toggle_sidebar();
                         ui.close();
                     }
-                    if ui.button(t!("Focus mode\tCtrl+Shift+F")).clicked() {
+                    if ui.button(tl!("Focus mode\tCtrl+Shift+F")).clicked() {
                         self.toggle_focus_mode();
                         ui.close();
                     }
@@ -3390,7 +3459,7 @@ impl App {
                         self.toggle_send_bar();
                         ui.close();
                     }
-                    if ui.button(t!("Fullscreen\tF11")).clicked() {
+                    if ui.button(tl!("Fullscreen\tF11")).clicked() {
                         if let Some(ctx) = self.ctx.clone() {
                             self.toggle_fullscreen(&ctx);
                         }
@@ -3398,19 +3467,19 @@ impl App {
                     }
                 });
 
-                egui::menu::MenuButton::new(t!("Transfers")).ui(ui, |ui| {
-                    if ui.button(t!("Show transfer queue")).clicked() {
+                egui::menu::MenuButton::new(tl!("Transfers")).ui(ui, |ui| {
+                    if ui.button(tl!("Show transfer queue")).clicked() {
                         self.show_transfers = true;
                         ui.close();
                     }
-                    if ui.button(t!("Clear finished")).clicked() {
+                    if ui.button(tl!("Clear finished")).clicked() {
                         self.queue.clear_finished();
                         ui.close();
                     }
                 });
 
-                egui::menu::MenuButton::new(t!("Settings")).ui(ui, |ui| {
-                    if ui.button(t!("Configuration...")).clicked() {
+                egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
+                    if ui.button(tl!("Configuration...")).clicked() {
                         self.show_settings = true;
                         ui.close();
                     }
@@ -3428,8 +3497,8 @@ impl App {
                     }
                 });
 
-                egui::menu::MenuButton::new(t!("Help")).ui(ui, |ui| {
-                    if ui.button(t!("About myterm")).clicked() {
+                egui::menu::MenuButton::new(tl!("Help")).ui(ui, |ui| {
+                    if ui.button(tl!("About myterm")).clicked() {
                         // One dialog at a time: they are both centred, and two
                         // stacked windows over the same spot is a mess.
                         self.show_history = false;
@@ -3446,13 +3515,13 @@ impl App {
                         self.show_history = true;
                         ui.close();
                     }
-                    if ui.button(t!("GitHub repository")).clicked() {
+                    if ui.button(tl!("GitHub repository")).clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::same_tab(crate::config::REPOSITORY_URL));
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(t!("Open settings folder")).clicked() {
+                    if ui.button(tl!("Open settings folder")).clicked() {
                         let dir = crate::config::store_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         open_in_file_manager(&dir);
@@ -3472,7 +3541,7 @@ impl App {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|conn| conn.active_tunnels().len())
+                .map(Connection::tunnel_count)
                 .unwrap_or(0);
             SessionBar {
                 status,
@@ -3494,7 +3563,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let Some(bar) = bar else {
                         ui.label(
-                            egui::RichText::new(t!("No session"))
+                            egui::RichText::new(tl!("No session"))
                                 .size(12.0)
                                 .color(muted),
                         );
@@ -3539,7 +3608,7 @@ impl App {
                     if bar.tunnels > 0 {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(t!("{0} tunnel(s)", bar.tunnels))
+                            egui::RichText::new(tl!("{0} tunnel(s)", bar.tunnels))
                                 .size(12.0)
                                 .color(muted),
                         );
@@ -3556,7 +3625,7 @@ impl App {
                             Some(info) => monitor_bar(ui, info),
                             None if live => {
                                 ui.label(
-                                    egui::RichText::new(t!("reading server stats\u{2026}"))
+                                    egui::RichText::new(tl!("reading server stats\u{2026}"))
                                         .size(11.5)
                                         .color(muted),
                                 );
@@ -3568,6 +3637,10 @@ impl App {
                         version_label(ui, muted);
                     });
                 });
+                // The bar itself drags the window. `drag_only` takes no clicks,
+                // so every button and toggle above still works; only a press
+                // that nothing else wanted starts a move.
+                caption::drag_only(ui, ui.min_rect(), "status-bar-drag");
             });
     }
 
@@ -3982,11 +4055,11 @@ impl App {
                 if !info.url.is_empty() {
                     ui.label(&info.url);
                 }
-                if !info.url.is_empty() && ui.button(t!("Copy server setup command")).clicked() {
+                if !info.url.is_empty() && ui.button(tl!("Copy server setup command")).clicked() {
                     ui.ctx().copy_text(info.setup_command());
                 }
                 if info.allow_exec
-                    && ui.button(t!("Run on client")).clicked()
+                    && ui.button(tl!("Run on client")).clicked()
                     && self.workspace_runner.is_none()
                 {
                     if let Some(conn) = workspace_conn.clone() {
@@ -4359,7 +4432,6 @@ impl App {
         let bell = view.emu.lock().unwrap().bell;
         if bell != view.bell_seen {
             view.bell_seen = bell;
-            view.flash = ui.input(|i| i.time);
         }
         // The other views' shells, gathered while `view` is still borrowed:
         // the send below happens after its last use, so the borrow can end.
@@ -4516,6 +4588,8 @@ impl App {
     fn browser_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
         let conn = self.tabs[index].conn.lock().unwrap().clone();
         let status = self.tabs[index].status.lock().unwrap().clone();
+        let mut follow_change: Option<bool> = None;
+        let mut swap_side = false;
         if let Some(browser) = self.ensure_browser(index) {
             if conn.is_none() {
                 let (muted, accent) = (theme::muted(ui), theme::accent(ui));
@@ -4523,7 +4597,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0));
                         ui.label(
-                            egui::RichText::new(t!("SFTP browser - {0}", status.label()))
+                            egui::RichText::new(tl!("SFTP browser - {0}", status.label()))
                                 .size(12.0)
                                 .color(if status.is_live() { muted } else { accent }),
                         );
@@ -4532,27 +4606,69 @@ impl App {
                 ui.add_space(6.0);
             }
             browser.ui(ui, conn.as_ref(), queue);
+            // Both of these are settings rather than per-pane state, and both
+            // have to be applied after the borrow of `self.tabs` ends.
             if browser.swap_side {
                 browser.swap_side = false;
-                self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
-                self.dirty = true;
+                swap_side = true;
+            }
+            // Turning follow mode on means "always follow", so it is recorded
+            // rather than kept in this pane: the next tab and the next run both
+            // start following.
+            if browser.follow_changed {
+                browser.follow_changed = false;
+                follow_change = Some(browser.follow_cwd);
             }
         }
+        if swap_side {
+            self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
+            self.dirty = true;
+        }
+        if let Some(following) = follow_change {
+            // Tabs already open follow along, so the switch means the same
+            // thing everywhere rather than only where it was pressed. Tabs
+            // with no browser yet are seeded from the setting when one opens.
+            self.set_follow_everywhere(following);
+        }
+    }
+
+    /// A browser for a new dock, seeded from the settings.
+    ///
+    /// Every place that makes one goes through here: a panel opened from the
+    /// tab menu, from a dropped file, from the layout restore, or from the
+    /// first listing must all start in the same mode, or follow-the-terminal
+    /// would appear or vanish depending on how the panel was opened.
+    fn fresh_browser(&self) -> Browser {
+        let mut browser = Browser::new();
+        browser.follow_cwd = self.store.config.sftp_follow_cwd;
+        browser
+    }
+
+    /// Set follow mode on or off everywhere: the setting, every open browser,
+    /// and the browsers of tabs that have none yet (they are seeded when made).
+    fn set_follow_everywhere(&mut self, following: bool) {
+        self.store.config.sftp_follow_cwd = following;
+        for tab in &mut self.tabs {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.follow_cwd = following;
+                browser.follow_changed = false;
+            }
+        }
+        self.dirty = true;
     }
 
     /// The tab's browser, created on first use and seeded from the settings.
     fn ensure_browser(&mut self, index: usize) -> Option<&mut Browser> {
         if self.tabs[index].browser.is_none() {
-            let mut browser = Browser::new();
-            browser.follow_cwd = self.store.config.sftp_follow_cwd;
+            let browser = self.fresh_browser();
             self.tabs[index].browser = Some(browser);
         }
         self.tabs[index].browser.as_mut()
     }
 
     /// Feed the browser the focused view's latest reported directory, and walk
-    /// it there when follow mode is on and a new one arrived. Kept out of
-    /// `terminal_view` so the two never hold the tab at the same time.
+    /// it there when follow mode is on. Kept out of `terminal_view` so the two
+    /// never hold the tab at the same time.
     ///
     /// Follow mode belongs to the docked browser, which belongs to the tab, so
     /// it follows the view the keyboard is in: switching views is how the user
@@ -4580,26 +4696,20 @@ impl App {
         let cwd = osc7_cwd.or_else(|| self.tabs[index].panes[pane].probed_cwd.clone());
         let reported = osc7_tick > 0 || self.tabs[index].panes[pane].probed_cwd.is_some();
 
-        // Everything the browser borrow will need is read before it opens:
-        // one mutable borrow of the tab, taken once, for the whole block.
+        // Whether the directory is new is the browser's business: it remembers
+        // the last one it walked to, so a still shell does not re-list its
+        // folder every frame - and a user who browsed elsewhere while the shell
+        // sat still is not dragged back on the next one.
         let tab = &mut self.tabs[index];
-        let stale =
-            osc7_tick != tab.panes[pane].osc7_seen || cwd != tab.panes[pane].probed_cwd;
-        if osc7_tick != tab.panes[pane].osc7_seen {
-            tab.panes[pane].osc7_seen = osc7_tick;
-        }
-        let follow = stale && tab.show_browser && tab.follow_cwd_enabled();
+        let follow = tab.show_browser && tab.follow_cwd_enabled() && reported;
         let conn = if follow {
             tab.conn.lock().unwrap().clone()
         } else {
             None
         };
         if let Some(browser) = tab.browser.as_mut() {
-            browser.set_follow_context(cwd.clone(), reported);
-            if follow {
-                if let (Some(cwd), Some(conn)) = (cwd, conn) {
-                    browser.follow(&conn, cwd);
-                }
+            if let (Some(cwd), Some(conn)) = (cwd, conn) {
+                browser.follow(&conn, cwd);
             }
         }
     }
@@ -4609,15 +4719,24 @@ impl App {
     fn poll_probed_cwd(&mut self, index: usize, pane: usize) {
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         // An answer from the probe spawned on an earlier frame, if it is in.
-        if let Some(rx) = self.tabs[index].panes[pane].probe_rx.as_mut() {
-            if let Ok(Some(cwd)) = rx.try_recv() {
-                self.tabs[index].panes[pane].probe_rx = None;
-                self.tabs[index].panes[pane].probed_cwd = Some(cwd);
-                return;
+        // `None` is an answer too - a shell with no readable `/proc`, a server
+        // that says nothing. Waiting for `Some` left the receiver in place for
+        // good, and every later frame returned "still in flight", so follow
+        // mode never probed again for the life of the view.
+        if self.tabs[index].panes[pane].probe_rx.is_some() {
+            let received = self.tabs[index].panes[pane]
+                .probe_rx
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok());
+            let Some(answer) = received else {
+                return; // still in flight
+            };
+            self.tabs[index].panes[pane].probe_rx = None;
+            if answer.is_some() {
+                self.tabs[index].panes[pane].probed_cwd = answer;
             }
-            return; // still in flight
+            return;
         }
-        self.tabs[index].panes[pane].probe_rx = None;
         let now = std::time::Instant::now();
         if self.tabs[index].panes[pane]
             .probed_at
@@ -4654,7 +4773,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 theme::dot(ui, color);
                 ui.label(
-                    egui::RichText::new(t!("SCP"))
+                    egui::RichText::new(tl!("SCP"))
                         .size(12.5)
                         .strong()
                         .color(accent),
@@ -4704,7 +4823,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(13.0));
                 ui.label(
-                    egui::RichText::new(t!("connecting..."))
+                    egui::RichText::new(tl!("connecting..."))
                         .size(12.0)
                         .color(theme::muted(ui)),
                 );
@@ -4730,17 +4849,15 @@ impl App {
         let indent = ((full - width) / 2.0).max(0.0);
 
         let mut action: Option<u8> = None;
+        // The two rows are painted text rather than widgets, so they get the
+        // same tightened label every button does.
+        let ssh_row = tl!("New SSH session");
+        let ssh_detail = t!("Host, credentials and terminal options").to_string();
+        let settings_row = tl!("Settings");
+        let settings_detail = t!("Appearance, terminal and defaults").to_string();
         let rows: [(&str, &str, &str); 2] = [
-            (
-                "\u{1f5a5}",
-                t!("New SSH session"),
-                t!("Host, credentials and terminal options"),
-            ),
-            (
-                "\u{2699}",
-                t!("Settings"),
-                t!("Appearance, terminal and defaults"),
-            ),
+            ("\u{1f5a5}", &ssh_row, &ssh_detail),
+            ("\u{2699}", &settings_row, &settings_detail),
         ];
         // The card is content-sized, so its height is known up front and the
         // whole block - card plus the hint line - can be centred.
@@ -4767,7 +4884,7 @@ impl App {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(t!("myterm"))
+                                            egui::RichText::new(tl!("myterm"))
                                                 .size(22.0)
                                                 .strong()
                                                 .color(text),
@@ -4776,7 +4893,7 @@ impl App {
                                         theme::badge(ui, &version, muted, hover);
                                     });
                                     ui.label(
-                                        egui::RichText::new(t!("SSH / SFTP client"))
+                                        egui::RichText::new(tl!("SSH / SFTP client"))
                                             .size(12.5)
                                             .color(muted),
                                     );
@@ -5242,6 +5359,10 @@ impl App {
                     let mut settings_open = true;
                     let mut security = false;
                     let encrypted = self.store.sessions_encrypted();
+                    // Read before the dialog borrows the config: a change to
+                    // the follow switch there has to reach the panels that are
+                    // already open, the same way the toolbar toggle does.
+                    let follow_was = self.store.config.sftp_follow_cwd;
                     if dialogs::settings_dialog(
                         ui,
                         &mut self.store.config,
@@ -5251,6 +5372,10 @@ impl App {
                         &mut self.lock_prompt,
                     ) {
                         self.dirty = true;
+                    }
+                    if self.store.config.sftp_follow_cwd != follow_was {
+                        let following = self.store.config.sftp_follow_cwd;
+                        self.set_follow_everywhere(following);
                     }
                     if security && (self.store.sessions_writable() || self.store.sessions_locked())
                     {
@@ -5335,13 +5460,13 @@ impl App {
                 }
             }
         }
-        if self.security.is_none() && self.storage_error.is_none() {
+        if self.security.is_none() {
             if let Some(error) = &self.storage_error {
                 let mut dismiss = false;
                 egui::Modal::new(egui::Id::new("storage-error")).show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.label(error);
-                    if ui.button(t!("OK")).clicked() {
+                    if ui.button(tl!("OK")).clicked() {
                         dismiss = true;
                     }
                 });
@@ -5400,10 +5525,21 @@ impl App {
             }
         }
         let history = self.history.lock().unwrap();
+        // Nothing typed since the last write: skip it. The save goes through
+        // `sync_all`, which is a real disk flush, and running one every ten
+        // seconds for an untouched file is the only unconditional periodic
+        // syscall an idle window had left.
+        if self.history_written == Some(history.revision()) {
+            drop(history);
+            self.history_saved = Some(now);
+            return;
+        }
+        let revision = history.revision();
         if let Err(err) = history.save() {
             log::warn!("saving the command history: {err}");
         }
         drop(history);
+        self.history_written = Some(revision);
         self.history_saved = Some(now);
     }
 
@@ -5452,12 +5588,16 @@ impl App {
                 return;
             }
         }
-        let state = self.window_state();
-        let signature = layout_signature(&state);
+        // The layout is rebuilt only when it could have moved. Building it
+        // clones every session - passwords cleared, but still every field - so
+        // doing that every five seconds on a window nobody has touched was the
+        // largest recurring allocation in an idle app.
+        let signature = self.layout_now();
         if signature == self.layout_signature && self.layout_saved.is_some() {
             self.layout_saved = Some(now);
             return;
         }
+        let state = self.window_state();
         match state.save_to(dir) {
             Ok(()) => {
                 self.layout_signature = signature;
@@ -5465,6 +5605,25 @@ impl App {
             }
             Err(err) => log::warn!("saving the window layout: {err}"),
         }
+    }
+
+    /// What the layout looked like the last time it was written, so an idle
+    /// window does not rewrite the file.
+    fn layout_now(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.active.hash(&mut hasher);
+        self.tabs.len().hash(&mut hasher);
+        for tab in &self.tabs {
+            tab.session.name.hash(&mut hasher);
+            tab.session.host.hash(&mut hasher);
+            tab.session.username.hash(&mut hasher);
+            tab.panes.len().hash(&mut hasher);
+            tab.focused.hash(&mut hasher);
+            tab.title_override.hash(&mut hasher);
+            tab.wants_browser.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     fn workspace_runner_ui(&mut self, ctx: &Context) {
@@ -5510,7 +5669,7 @@ impl App {
                         start =
                             Some((state.command.clone(), state.cwd.clone(), state.timeout_secs));
                     }
-                    if ui.button(t!("Close")).clicked() && !state.running {
+                    if ui.button(tl!("Close")).clicked() && !state.running {
                         close = true;
                     }
                 });
@@ -5653,6 +5812,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(320.0);
                 ui.horizontal(|ui| {
@@ -5671,7 +5831,7 @@ impl App {
                     if theme::primary(ui, t!("OK")).clicked() {
                         ok = true;
                     }
-                    if ui.button(t!("Cancel")).clicked() {
+                    if ui.button(tl!("Cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -5740,12 +5900,13 @@ impl App {
         };
         let mut decision: Option<bool> = None;
         let mut open = true;
-        egui::Window::new(t!("Close this session?"))
+        egui::Window::new(tl!("Close this session?"))
             .id(egui::Id::new("confirm-close"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(300.0);
                 ui.label(t!("The connection is still open. Close the tab anyway?"));
@@ -5754,7 +5915,7 @@ impl App {
                     if theme::danger(ui, t!("Close")).clicked() {
                         decision = Some(true);
                     }
-                    if ui.button(t!("Keep")).clicked() {
+                    if ui.button(tl!("Keep")).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -6068,6 +6229,145 @@ mod tests {
     }
 
 
+    /// Follow-the-terminal is a setting, not a per-pane flag: turning it on in
+    /// one tab records it, so the next tab and the next run start following.
+    #[test]
+    fn follow_the_terminal_is_remembered_for_every_tab() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        for index in 0..2 {
+            app.ensure_browser(index);
+        }
+        assert!(!app.store.config.sftp_follow_cwd, "off by default");
+
+        // Pressing the switch in the first tab is what the application sees.
+        // Master has only one path, and it has to reach every panel: the tab it
+        // was pressed in, the tab next to it, and any tab opened afterwards.
+        app.set_follow_everywhere(true);
+        assert!(app.store.config.sftp_follow_cwd, "the setting was recorded");
+        for (index, tab) in app.tabs.iter().enumerate() {
+            assert!(
+                tab.browser.as_ref().unwrap().follow_cwd,
+                "tab {index} did not follow along"
+            );
+        }
+
+        // A tab opened afterwards starts following too.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let fresh = app.ensure_browser(2).unwrap();
+        assert!(fresh.follow_cwd, "a new tab starts following");
+
+        // Turning it off reaches every panel the same way.
+        app.set_follow_everywhere(false);
+        for (index, tab) in app.tabs.iter().enumerate() {
+            assert!(
+                !tab.browser.as_ref().unwrap().follow_cwd,
+                "tab {index} kept following after it was turned off"
+            );
+        }
+    }
+
+    /// The follow switch in the settings window is the same switch as the one
+    /// in the dock's toolbar, so it must move the open panels too, not only the
+    /// flag the next panel will be built from.
+    #[test]
+    fn the_settings_follow_switch_moves_the_open_panels() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.ensure_browser(0).unwrap();
+        assert!(!app.tabs[0].browser.as_ref().unwrap().follow_cwd);
+
+        // What the dialog does to the config, and what the caller does after.
+        app.store.config.sftp_follow_cwd = true;
+        app.set_follow_everywhere(true);
+        assert!(app.tabs[0].browser.as_ref().unwrap().follow_cwd);
+    }
+
+    /// A tab is live if any of its views is: asking the focused one alone would
+    /// close a tab whose background view is still connected without a word.
+    #[test]
+    fn a_tab_with_a_live_background_view_still_asks_before_it_closes() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        app.split_tab(0, false);
+        assert_eq!(app.tabs[0].panes.len(), 2);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Failed("done".into());
+        *app.tabs[0].panes[1].status.lock().unwrap() = Status::Running;
+        app.tabs[0].focused = 0;
+        app.store.config.confirm_close = true;
+
+        app.close_active_tab();
+        assert_eq!(
+            app.confirm_close,
+            Some(0),
+            "the live background view has to be confirmed"
+        );
+    }
+
+    /// An SCP tab carries a transfer, not a shell. Asking for one would open a
+    /// session nobody can see, reading into an emulator nobody draws.
+    #[test]
+    fn a_transfer_tab_never_asks_for_a_shell() {
+        let (app, _dir) = test_app();
+        let session = app.store.config.new_session(Protocol::Scp);
+        let pane = Pane::new(
+            1,
+            &session,
+            1000,
+            &app.palette,
+            app.history.clone(),
+            true,
+        );
+        assert!(!pane.wants_shell, "a transfer tab wants no shell");
+
+        let ssh = app.store.config.new_session(Protocol::Ssh);
+        let pane = Pane::new(2, &ssh, 1000, &app.palette, app.history.clone(), true);
+        assert!(pane.wants_shell, "a terminal tab wants its shell");
+    }
+
+    /// A file browser is a connection without a shell. Before this was fixed
+    /// its status stayed at `Connecting` for good, so the tab never read as
+    /// live - no close confirmation, no live dot - and a dead transport could
+    /// not be noticed either.
+    #[test]
+    fn a_file_browser_tab_reads_as_live_once_its_connection_lands() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Sftp));
+        // The connect task writes this as soon as the transport is up.
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
+        assert!(app.tabs[0].is_live(), "a connected file browser is live");
+    }
+
+    /// A transport that dies has to close its tab, whether the tab was running
+    /// a shell or showing a file list. Only a tab that *had* a transport can
+    /// lose one: a tab still dialling answers "not alive" too, and demoting it
+    /// would stop the handshake from ever finishing.
+    #[test]
+    fn a_lost_transport_closes_the_tab_but_a_dialling_one_is_left_alone() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Sftp));
+
+        // Still dialling: no connection in the slot yet.
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Connecting;
+        app.poll_connections();
+        assert!(
+            matches!(*app.tabs[0].pane().status.lock().unwrap(), Status::Connecting),
+            "a tab that has not connected yet must keep dialling"
+        );
+
+        // Connected, then gone: the slot holds a connection that is not alive.
+        let dead = crate::ssh::client::Connection::test_dead();
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
+        *app.tabs[0].conn.lock().unwrap() = Some(dead);
+        let ended = app.poll_connections();
+        assert!(ended, "the loss must be announced");
+        assert!(
+            matches!(*app.tabs[0].pane().status.lock().unwrap(), Status::Closed(_)),
+            "a dead transport closes the tab"
+        );
+    }
+
     fn test_app() -> (super::App, tempfile::TempDir) {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
@@ -6112,6 +6412,7 @@ mod tests {
             show_about: false,
             history: Arc::new(Mutex::new(crate::history::History::default())),
             history_saved: None,
+            history_written: None,
             show_history: false,
             history_query: String::new(),
             fullscreen: false,

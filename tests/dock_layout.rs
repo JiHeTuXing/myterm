@@ -86,25 +86,24 @@ fn browser_fits_the_dock_it_was_given() {
 }
 
 #[test]
-fn follow_mode_stays_within_the_dock_and_the_hint_reports_the_shell() {
+fn follow_mode_stays_within_the_dock() {
     for dock in DOCKS {
         let ctx = Context::default();
         let queue = Queue::new();
         let mut browser = Browser::new();
         browser.follow_cwd = true;
-        // No shell integration yet: the hint must be on the screen, and it
-        // must not push the browser out of its dock.
-        browser.set_follow_context(None, false);
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
             predicted_dt: 1.0 / 60.0,
             ..Default::default()
         };
+        // Ten frames with follow mode on and no connection: the toggle has to
+        // fit in whatever width the dock was given, at every width.
         for index in 0..10 {
             raw.time = Some(index as f64 / 60.0);
             let mut output = ctx.run_ui(raw.clone(), |root| {
                 CentralPanel::default().show(root, |ui| {
-                    let panel = Panel::right("follow-hint-panel")
+                    let panel = Panel::right("follow-toggle-panel")
                         .resizable(true)
                         .default_size(dock)
                         .size_range(260.0..=900.0)
@@ -115,7 +114,7 @@ fn follow_mode_stays_within_the_dock_and_the_hint_reports_the_shell() {
                         });
                     assert!(
                         panel.response.rect.width() <= dock + 1.0,
-                        "the follow hint pushed the {dock} px dock out to {} px",
+                        "follow mode pushed the {dock} px dock out to {} px",
                         panel.response.rect.width()
                     );
                 });
@@ -123,17 +122,5 @@ fn follow_mode_stays_within_the_dock_and_the_hint_reports_the_shell() {
             output.textures_delta.clear();
             raw.events.clear();
         }
-
-        // Once the shell reports a directory the hint goes away, whatever the
-        // follow mode does next.
-        browser.set_follow_context(Some("/var/log".into()), true);
-        let mut output = ctx.run_ui(raw, |root| {
-            CentralPanel::default().show(root, |ui| {
-                fill_available(ui, |ui| {
-                    browser.ui(ui, None, &queue);
-                });
-            });
-        });
-        output.textures_delta.clear();
     }
 }

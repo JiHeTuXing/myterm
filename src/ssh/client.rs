@@ -380,11 +380,12 @@ pub struct ConnectOptions {
     pub keepalive: Option<Duration>,
     /// How many keepalives may go unanswered before the session is abandoned.
     ///
-    /// `None` means keep waiting: a session that is only idle, or whose network
+    /// Zero means keep waiting: a session that is only idle, or whose network
     /// drops for a while, stays open until the user or the far end closes it.
     /// A machine on a flaky link or a laptop that sleeps wants that; a server
     /// that has really gone will be noticed the moment a command is typed.
-    pub keepalive_max: Option<usize>,
+    /// The SSH layer reads zero the same way, so it is handed straight through.
+    pub keepalive_max: usize,
     pub prompter: Prompter,
 }
 
@@ -445,10 +446,9 @@ impl Connection {
             keepalive_interval: keepalive,
             // Unanswered keepalives before the connection is declared dead.
             // The session decides: a machine on a flaky link can ask to be kept
-            // waiting indefinitely, while a peer that has really gone is still
-            // noticed the moment anything is typed. Twenty is the default -
-            // twenty minutes at the usual interval - which no hiccup reaches.
-            keepalive_max: keepalive_max.unwrap_or(20),
+            // waiting indefinitely (zero), while a peer that has really gone is
+            // still noticed the moment anything is typed.
+            keepalive_max,
             ..Default::default()
         });
         let banner = Arc::new(Mutex::new(None));
@@ -531,6 +531,33 @@ impl Connection {
     /// `true` while the actor is running.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// A connection whose transport has already gone.
+    ///
+    /// For tests that need "a tab that was connected and is not any more" -
+    /// the state `poll_connections` exists to notice. Nothing behind it works:
+    /// the command channel is closed, so every request fails the way it would
+    /// on a dropped connection.
+    #[cfg(test)]
+    pub(crate) fn test_dead() -> Self {
+        // The command channel is closed at once, so every request through it
+        // fails the way it would on a dropped connection.
+        let (cmds, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        Self {
+            host: Arc::new("test".into()),
+            port: Arc::new(22),
+            username: Arc::new("test".into()),
+            cmds,
+            alive: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(Mutex::new(None)),
+            banner: Arc::new(Mutex::new(None)),
+            sftp: Arc::new(AsyncMutex::new(None)),
+            tunnels: Arc::new(Mutex::new(Vec::new())),
+            workspace: Arc::new(Mutex::new(None)),
+            workspace_error: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// Last transport error, if the connection dropped.
@@ -640,6 +667,14 @@ impl Connection {
         self.tunnels.lock().unwrap().clone()
     }
 
+    /// How many tunnels are running.
+    ///
+    /// The status bar asks this every frame; cloning the whole list to read
+    /// its length allocated on every one of them.
+    pub fn tunnel_count(&self) -> usize {
+        self.tunnels.lock().unwrap().len()
+    }
+
     /// Share one selected local directory for the lifetime of this connection.
     pub async fn start_workspace(&self, config: &WorkspaceConfig) -> Result<WorkspaceInfo> {
         let (reply, rx) = oneshot::channel();
@@ -708,6 +743,8 @@ async fn actor(
     let mut workspace_service = None;
     let mut sftp_services: Vec<SftpService> = Vec::new();
     let mut mounted_paths: Vec<String> = Vec::new();
+    // One handle per local/dynamic listener, so shutdown can stop them all.
+    let mut listeners: Vec<tokio::task::AbortHandle> = Vec::new();
     loop {
         tokio::select! {
             cmd = rx.recv() => {
@@ -755,7 +792,18 @@ async fn actor(
                                     result.map(|_| ()).map_err(anyhow::Error::from)
                                 }
                             },
-                            _ => start_local_listener(&self_tx, &tunnel).await,
+                            _ => {
+                                let started = start_local_listener(&self_tx, &tunnel).await;
+                                // Hold the listener's handle so shutdown can
+                                // stop it. Without this the task outlives the
+                                // connection, keeps the port bound, and the
+                                // next attempt to use the same tunnel binds
+                                // over a listener nobody can reach.
+                                if let Ok(abort) = &started {
+                                    listeners.push(abort.clone());
+                                }
+                                started.map(|_| ()).map_err(anyhow::Error::from)
+                            }
                         };
                         let _ = reply.send(result);
                     }
@@ -902,6 +950,12 @@ async fn actor(
     alive.store(false, Ordering::SeqCst);
     for path in mounted_paths.iter().rev() {
         let _ = run_exec(&mut handle, &unmount_command(path)).await;
+    }
+    // Stop the listeners before their record is dropped: a task still holding
+    // the TCP port is a port the next session with the same tunnel cannot
+    // bind, and the error it reports names a port nothing appears to be using.
+    for listener in listeners.drain(..) {
+        listener.abort();
     }
     tunnels.lock().unwrap().clear();
     remote_targets.lock().unwrap().clear();
@@ -1075,14 +1129,14 @@ async fn pump_socket(channel: Channel<Msg>, mut socket: TcpStream) {
 async fn start_local_listener(
     self_tx: &mpsc::UnboundedSender<Command>,
     tunnel: &Tunnel,
-) -> Result<()> {
+) -> Result<tokio::task::AbortHandle> {
     let listener = TcpListener::bind(("127.0.0.1", tunnel.listen_port))
         .await
         .with_context(|| format!("cannot listen on 127.0.0.1:{}", tunnel.listen_port))?;
     let tx = self_tx.clone();
     let dynamic = tunnel.kind == TunnelKind::Dynamic;
     let (host, port) = (tunnel.remote_host.clone(), tunnel.remote_port);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {
                 break;
@@ -1108,7 +1162,7 @@ async fn start_local_listener(
             }
         }
     });
-    Ok(())
+    Ok(task.abort_handle())
 }
 
 /// Minimal SOCKS5 handshake (`CONNECT`, no authentication).

@@ -69,6 +69,26 @@ pub fn human_time(unix: i64) -> String {
     }
 }
 
+/// A moment as `10:03:35` on this machine's clock.
+///
+/// The clock gutter and the stamped export both use this, so a line shows the
+/// same time whether it is read on screen or in the file. `chrono::Local` is
+/// the one source of truth: it knows the DST rules and the half-hour offsets,
+/// and it works the same on Windows and on Kylin. Reading the offset from
+/// `date +%z` - which the two previous copies of this did, one of them dropping
+/// the minutes and both returning UTC off unix - made the gutter and the
+/// exported file disagree on any machine outside a whole-hour zone.
+pub fn clock_time(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    match chrono::DateTime::from_timestamp(secs, 0) {
+        Some(ts) => ts.with_timezone(&chrono::Local).format("%H:%M:%S").to_string(),
+        None => String::new(),
+    }
+}
+
 /// POSIX path join that tolerates trailing slashes and `~`.
 pub fn remote_join(dir: &str, name: &str) -> String {
     if dir == "/" || dir.is_empty() {

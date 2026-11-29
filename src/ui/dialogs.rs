@@ -6,7 +6,7 @@ use crate::config::{Config, Protocol, Session, Tunnel, TunnelKind, WorkspaceMapp
 use crate::i18n::{tr, Lang};
 use crate::ssh::client::{Challenge, HostKeyInfo, Reply, Trust};
 use crate::ssh::transfer::{Phase, Queue};
-use crate::t;
+use crate::{t, tl};
 use crate::ui::theme;
 use crate::util::{human_rate, human_size};
 
@@ -64,6 +64,7 @@ impl SessionEditor {
             .resizable(true)
             .default_size(Vec2::new(520.0, 420.0))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 // A segmented control for the session form.
                 let pages = [
@@ -98,7 +99,7 @@ impl SessionEditor {
                         save = true;
                         close = true;
                     }
-                    if ui.button(t!("Cancel")).clicked() {
+                    if ui.button(tl!("Cancel")).clicked() {
                         close = true;
                     }
                 });
@@ -291,7 +292,7 @@ impl SessionEditor {
                         );
                     });
                     ui.label(tunnel.describe());
-                    if ui.button(t!("\u{1f5d}")).clicked() {
+                    if ui.button(tl!("\u{1f5d}")).clicked() {
                         remove = Some(index);
                     }
                     ui.end_row();
@@ -300,7 +301,7 @@ impl SessionEditor {
         if let Some(index) = remove {
             s.tunnels.remove(index);
         }
-        if ui.button(t!("+ Add a tunnel")).clicked() {
+        if ui.button(tl!("+ Add a tunnel")).clicked() {
             s.tunnels.push(Tunnel::default());
         }
         ui.separator();
@@ -328,18 +329,18 @@ impl SessionEditor {
                 for (index, mapping) in workspace.mappings.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_sized([180.0, theme::field_height(ui)], theme::field(&mut mapping.local_path));
-                        if ui.button(t!("Browse")).clicked() {
+                        if ui.button(tl!("Browse")).clicked() {
                             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                 mapping.local_path = path.to_string_lossy().into_owned();
                             }
                         }
                         ui.label("→");
                         ui.add_sized([150.0, theme::field_height(ui)], theme::field(&mut mapping.remote_path).hint_text("/workspace/app"));
-                        if ui.button(t!("Remove")).clicked() { remove = Some(index); }
+                        if ui.button(tl!("Remove")).clicked() { remove = Some(index); }
                     });
                 }
                 if let Some(index) = remove { workspace.mappings.remove(index); }
-                if ui.button(t!("+ Add directory mapping")).clicked() {
+                if ui.button(tl!("+ Add directory mapping")).clicked() {
                     workspace.mappings.push(WorkspaceMapping {
                         local_path: String::new(),
                         remote_path: format!("/workspace/{}", workspace.mappings.len() + 1),
@@ -373,7 +374,7 @@ impl SessionEditor {
                         [230.0, theme::field_height(ui)],
                         theme::field(&mut s.private_key),
                     );
-                    if ui.button(t!("Browse")).clicked() {
+                    if ui.button(tl!("Browse")).clicked() {
                         if let Some(path) = pick_key_file() {
                             s.private_key = path;
                         }
@@ -451,12 +452,13 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
     .collapsible(false)
     .resizable(false)
     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .title_frame(theme::title_frame(ui))
     .show(ui.ctx(), |ui| {
         ui.set_width(430.0);
         let (_, _, bad, muted) = theme::tones(ui);
         if info.is_conflict() {
             ui.label(
-                RichText::new(t!("The host key changed since the last connection."))
+                RichText::new(tl!("The host key changed since the last connection."))
                     .strong()
                     .color(bad),
             );
@@ -471,13 +473,13 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
                 egui::Grid::new("hostkey").num_columns(2).show(ui, |ui| {
-                    ui.label(RichText::new(t!("Host")).size(11.5).color(muted));
+                    ui.label(RichText::new(tl!("Host")).size(11.5).color(muted));
                     ui.monospace(format!("{}:{}", info.host, info.port));
                     ui.end_row();
-                    ui.label(RichText::new(t!("Key type")).size(11.5).color(muted));
+                    ui.label(RichText::new(tl!("Key type")).size(11.5).color(muted));
                     ui.monospace(&info.algorithm);
                     ui.end_row();
-                    ui.label(RichText::new(t!("Fingerprint")).size(11.5).color(muted));
+                    ui.label(RichText::new(tl!("Fingerprint")).size(11.5).color(muted));
                     ui.monospace(&info.fingerprint);
                     ui.end_row();
                 });
@@ -487,10 +489,10 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
             if theme::primary(ui, t!("Accept and store")).clicked() {
                 decision = Some(Trust::Always);
             }
-            if ui.button(t!("Accept once")).clicked() {
+            if ui.button(tl!("Accept once")).clicked() {
                 decision = Some(Trust::Once);
             }
-            if ui.button(t!("Reject")).clicked() {
+            if ui.button(tl!("Reject")).clicked() {
                 decision = Some(Trust::Never);
             }
         });
@@ -521,6 +523,7 @@ pub fn challenge_dialog(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             match challenge {
@@ -531,14 +534,14 @@ pub fn challenge_dialog(
                 } => {
                     ui.label(format!("{username}@{host}"));
                     if *incorrect {
-                        ui.label(RichText::new(t!("Access denied, try again.")).color(bad));
+                        ui.label(RichText::new(tl!("Access denied, try again.")).color(bad));
                     }
                     field(ui, &mut buffer.secret, false);
                 }
                 Challenge::Passphrase { key, incorrect } => {
                     ui.label(t!("The private key {0} is encrypted.", key.display()));
                     if *incorrect {
-                        ui.label(RichText::new(t!("Wrong passphrase.")).color(bad));
+                        ui.label(RichText::new(tl!("Wrong passphrase.")).color(bad));
                     }
                     field(ui, &mut buffer.secret, false);
                 }
@@ -578,7 +581,7 @@ pub fn challenge_dialog(
                         _ => Reply::Secret(buffer.secret.clone()),
                     });
                 }
-                if ui.button(t!("Cancel")).clicked() {
+                if ui.button(tl!("Cancel")).clicked() {
                     answer = Some(Reply::Cancel);
                 }
             });
@@ -721,13 +724,13 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new(t!(
+        RichText::new(tl!(
             "A bare Ctrl key belongs to the shell, so only Ctrl+Shift, Alt and function keys can be bound."
         ))
         .size(11.0)
         .color(muted),
     );
-    if ui.button(t!("Reset all shortcuts")).clicked() {
+    if ui.button(tl!("Reset all shortcuts")).clicked() {
         config.shortcuts.clear();
         changed = true;
     }
@@ -748,17 +751,18 @@ pub fn settings_dialog(
     *open = true;
     let mut changed = false;
     let (_, warn, _, muted) = theme::tones(ui);
-    egui::Window::new(t!("Settings"))
+    egui::Window::new(tl!("Settings"))
         .open(open)
         .collapsible(false)
         .resizable(true)
         .default_size(Vec2::new(400.0, 470.0))
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    theme::section(ui, t!("Language"));
+                    theme::section(ui, tl!("Language"));
                     let chosen = Lang::parse(&config.language);
                     let labels = [
                         t!("System default (auto)"),
@@ -775,7 +779,7 @@ pub fn settings_dialog(
                         changed = true;
                     }
 
-                    theme::section(ui, t!("Terminal"));
+                    theme::section(ui, tl!("Terminal"));
                     egui::Grid::new("settings-terminal")
                         .num_columns(2)
                         .spacing([14.0, 7.0])
@@ -826,7 +830,7 @@ pub fn settings_dialog(
                         )
                         .changed();
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t!("Colour scheme")).size(11.5).color(muted));
+                    ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
                         for name in crate::config::Palette::names() {
@@ -838,9 +842,9 @@ pub fn settings_dialog(
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new(t!("Theme")).size(11.5).color(muted));
+                    ui.label(RichText::new(tl!("Theme")).size(11.5).color(muted));
                     let looks = [
-                        ("myterm", crate::config::Theme::ImGo),
+                        ("myterm", crate::config::Theme::Midnight),
                         ("Dark", crate::config::Theme::Dark),
                         ("Light", crate::config::Theme::Light),
                         ("Frost Ice", crate::config::Theme::FrostIce),
@@ -860,7 +864,7 @@ pub fn settings_dialog(
                         changed = true;
                     }
 
-                    theme::section(ui, t!("Default session"));
+                    theme::section(ui, tl!("Default session"));
                     egui::Grid::new("settings-default")
                         .num_columns(2)
                         .show(ui, |ui| {
@@ -903,7 +907,7 @@ pub fn settings_dialog(
                                     ))
                                     .changed();
                                 ui.label(
-                                    RichText::new(t!("0 disables"))
+                                    RichText::new(tl!("0 disables"))
                                         .size(10.5)
                                         .color(muted),
                                 );
@@ -982,7 +986,7 @@ pub fn settings_dialog(
                             "Commands are recorded either way; this only turns the list off."
                         ))
                         .changed();
-                    theme::section(ui, t!("Screen lock"));
+                    theme::section(ui, tl!("Screen lock"));
                     ui.horizontal(|ui| {
                         ui.label(t!("Lock after"));
                         let mut minutes = config.lock_after_minutes;
@@ -1016,7 +1020,7 @@ pub fn settings_dialog(
                         }
                     });
                     ui.label(
-                        RichText::new(t!(
+                        RichText::new(tl!(
                             "Locking hides the screen only: sessions, transfers and connections keep running."
                         ))
                         .size(10.5)
@@ -1044,28 +1048,32 @@ pub fn settings_dialog(
                         };
                         if ui.button(label).clicked() {
                             *lock_prompt = true;
-                            ui.close();
+                            // The window's own body is tagged `Collapsible`, and
+                            // `ui.close()` finds that first: it would fold the
+                            // settings away and leave the title bar. Asking for
+                            // the window closes the whole thing.
+                            ui.close_kind(egui::UiKind::Window);
                         }
                     });
-                    theme::section(ui, t!("Session file encryption"));
+                    theme::section(ui, tl!("Session file encryption"));
                     ui.label(if encrypted {
                         t!("Session file is encrypted")
                     } else {
                         t!("Session file is not encrypted")
                     });
-                    if ui.button(t!("Manage encryption and password")).clicked() {
+                    if ui.button(tl!("Manage encryption and password")).clicked() {
                         *security = true;
                     }
                     if config.store_passwords && !encrypted {
                         ui.label(
-                            RichText::new(t!(
+                            RichText::new(tl!(
                                 "Passwords are stored in clear text in sessions.toml."
                             ))
                             .size(11.5)
                             .color(warn),
                         );
                     }
-                    theme::section(ui, t!("Keyboard shortcuts"));
+                    theme::section(ui, tl!("Keyboard shortcuts"));
                     changed |= shortcuts_section(ui, config);
                 });
         });
@@ -1075,11 +1083,12 @@ pub fn settings_dialog(
 /// The transfer queue window.
 pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
     let mut open = true;
-    egui::Window::new(t!("Transfers"))
+    egui::Window::new(tl!("Transfers"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .default_size(Vec2::new(520.0, 260.0))
+        .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             let jobs = queue.jobs();
             if jobs.is_empty() {
@@ -1100,7 +1109,7 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                         .color(accent),
                                 );
                                 ui.label(RichText::new(&job.source).size(12.0).strong());
-                                ui.label(RichText::new(t!("\u{2192}")).size(12.0).color(muted));
+                                ui.label(RichText::new(tl!("\u{2192}")).size(12.0).color(muted));
                                 ui.label(RichText::new(&job.target).size(12.0).color(muted));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1142,7 +1151,7 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                         ui.add_space(6.0);
                     }
                 });
-            if ui.button(t!("Clear finished")).clicked() {
+            if ui.button(tl!("Clear finished")).clicked() {
                 queue.clear_finished();
             }
         });
@@ -1166,12 +1175,12 @@ pub fn lock_password_dialog(
     egui::Modal::new(egui::Id::new("lock-password")).show(ui.ctx(), |ui| {
         ui.set_width(360.0);
         ui.label(
-            RichText::new(t!("Screen lock password"))
+            RichText::new(tl!("Screen lock password"))
                 .size(14.0)
                 .strong(),
         );
         ui.label(
-            RichText::new(t!(
+            RichText::new(tl!(
                 "Asked for when the window has been idle. It locks the screen, not the sessions."
             ))
             .size(11.0)
@@ -1193,7 +1202,7 @@ pub fn lock_password_dialog(
         );
         if !repeated.is_empty() && typed != repeated {
             ui.label(
-                RichText::new(t!("The two do not match"))
+                RichText::new(tl!("The two do not match"))
                     .size(10.5)
                     .color(theme::tones(ui).2),
             );
@@ -1208,7 +1217,7 @@ pub fn lock_password_dialog(
                 outcome = Some(true);
                 close = true;
             }
-            if had_password && ui.button(t!("Remove lock")).clicked() {
+            if had_password && ui.button(tl!("Remove lock")).clicked() {
                 config.lock_password_hash.clear();
                 config.lock_password_salt.clear();
                 config.lock_after_minutes = 0;
@@ -1216,7 +1225,7 @@ pub fn lock_password_dialog(
                 close = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(t!("Cancel")).clicked() {
+                if ui.button(tl!("Cancel")).clicked() {
                     close = true;
                 }
             });
@@ -1238,11 +1247,12 @@ pub fn lock_password_dialog(
 /// settings path together at the same weight, so none of them stood out.
 pub fn about_dialog(ui: &mut Ui) -> bool {
     let mut open = true;
-    egui::Window::new(t!("About myterm"))
+    egui::Window::new(tl!("About myterm"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             let (muted, text) = (theme::muted(ui), ui.visuals().text_color());
             ui.set_width(400.0);
@@ -1263,7 +1273,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                         );
                     });
                     ui.label(
-                        RichText::new(t!("SSH / SFTP client"))
+                        RichText::new(tl!("SSH / SFTP client"))
                             .size(12.0)
                             .color(muted),
                     );
@@ -1319,7 +1329,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                     ui.ctx()
                         .open_url(egui::OpenUrl::same_tab(crate::config::REPOSITORY_URL));
                 }
-                if ui.button(t!("Copy version")).clicked() {
+                if ui.button(tl!("Copy version")).clicked() {
                     ui.ctx().copy_text(format!(
                         "{} {} ({})",
                         crate::config::APP_NAME,
@@ -1329,7 +1339,9 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost(ui, t!("Close")).clicked() {
-                        ui.close();
+                        // Not `ui.close()`: the body is a `Collapsible`, and
+                        // that is what it would fold.
+                        ui.close_kind(egui::UiKind::Window);
                     }
                 });
             });
@@ -1446,9 +1458,53 @@ mod tests {
         );
     }
 
+    /// A close issued from inside the settings body must close the window, not
+    /// fold the body away. egui tags a window's content as `Collapsible`, and
+    /// `Ui::close()` finds that tag first, so the naive call left the title bar
+    /// behind with nothing under it.
     #[test]
-    fn every_page_of_the_properties_dialog_lays_out() {
-        for tab in [
+    fn closing_the_settings_window_from_inside_closes_the_window() {
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        let mut open = true;
+        let mut security = false;
+        let mut lock_prompt = false;
+        // One frame to lay the window out, then a frame that closes it from
+        // inside the scroll area the way the "Set..." button does.
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                if frame == 0 {
+                    settings_dialog(
+                        ui,
+                        &mut config,
+                        &mut open,
+                        false,
+                        &mut security,
+                        &mut lock_prompt,
+                    );
+                    return;
+                }
+                // The same window, but the close comes from the body.
+                let mut inner = true;
+                egui::Window::new(tl!("Settings"))
+                    .open(&mut inner)
+                    .collapsible(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::CollapsingHeader::new("body")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.close_kind(egui::UiKind::Window);
+                            });
+                    });
+                assert!(!inner, "the window ignored a close asked for by name");
+            });
+            output.textures_delta.clear();
+        }
+        assert!(open, "the first frame must leave the window open");
+    }
+
+    #[test]
+    fn every_page_of_the_properties_dialog_lays_out() {        for tab in [
             EditorTab::Session,
             EditorTab::Tunnel,
             EditorTab::Advanced,

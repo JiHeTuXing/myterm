@@ -158,6 +158,14 @@ impl Job {
     }
 }
 
+/// How many finished transfers the queue keeps before dropping the oldest.
+///
+/// Uploading a folder adds one job per file, so a session that works with
+/// source trees otherwise accumulates a job for every file it ever moved - and
+/// the transfers dialog and the SCP pane clone the whole list on every frame.
+/// The history is there to say what just happened, not to be an audit log.
+const KEEP_FINISHED_JOBS: usize = 200;
+
 /// The list of transfers shown in the "Transfers" dialog.
 #[derive(Clone, Default)]
 pub struct Queue {
@@ -170,6 +178,13 @@ impl Queue {
         Self::default()
     }
 
+    /// A copy of the list, for drawing.
+    ///
+    /// `Job` is a handle - two `Arc`s and a couple of small strings - so
+    /// cloning the vector is cheap, and the caller gets a snapshot it can walk
+    /// without holding the lock while it draws. The clone is still linear in
+    /// the number of entries, which is why the list is bounded at
+    /// [`KEEP_FINISHED_JOBS`].
     pub fn jobs(&self) -> Vec<Job> {
         self.jobs.lock().unwrap().clone()
     }
@@ -196,7 +211,25 @@ impl Queue {
             state: Arc::new(Mutex::new(Progress::default())),
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        self.jobs.lock().unwrap().push(job.clone());
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            jobs.push(job.clone());
+            // Drop the oldest finished entries once there are more of them
+            // than the list is meant to show. A running transfer is never
+            // dropped: its progress row is what the user is watching.
+            let finished = jobs.iter().filter(|job| job.is_finished()).count();
+            if finished > KEEP_FINISHED_JOBS {
+                let mut excess = finished - KEEP_FINISHED_JOBS;
+                jobs.retain(|job| {
+                    if excess > 0 && job.is_finished() {
+                        excess -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
         job
     }
 

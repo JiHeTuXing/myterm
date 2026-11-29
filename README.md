@@ -49,7 +49,7 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ### 多目录反向工作区
 
-为每个客户端目录设置服务器路径，并分别控制文件修改和本机程序执行权限。启用挂载需要服务器具备 sshfs/FUSE；连接后可通过 GUI 或服务器端 `igworkspace` 提交本机任务、查看日志并取消任务。
+为每个客户端目录设置服务器路径，并分别控制文件修改和本机程序执行权限。启用挂载需要服务器具备 sshfs/FUSE；连接后可通过 GUI 或服务器端 `myterm-workspace` 提交本机任务、查看日志并取消任务。
 
 ## 下载
 
@@ -129,7 +129,7 @@ xattr -dr com.apple.quarantine <解压目录>
 
 - 新增反向工作区，可配置多个客户端目录及各自的 Linux 服务器挂载位置，例如 `E:\AI\Strata-data` → `/data/sss`。
 - 支持通过 sshfs/FUSE 真实挂载，服务器编辑器和命令可以直接访问目录；缺少 sshfs 或挂载失败时保持 SSH 连接，并显示安装或错误提示。
-- 新增 GUI“在本机运行”和服务器端 `igworkspace` 命令，可在客户端运行程序，读取实时日志、退出码，后台执行或取消任务。
+- 新增 GUI“在本机运行”和服务器端 `myterm-workspace` 命令，可在客户端运行程序，读取实时日志、退出码，后台执行或取消任务。
 - 服务器端运行入口只需 Shell、curl 和常见系统工具，无需 Python 或 jq；支持中文命令，日志滚动后按字节偏移继续读取。
 - 修正 SSH 远程转发的目标路由，让工作区控制通道和已有远程隧道连接到指定的客户端端口。
 
@@ -214,16 +214,16 @@ Windows 下已有 myterm 接收窗口时，JumpServer 连接会在该窗口中�
 
 ```sh
 # 以下命令在服务器 A 的 SSH 终端输入，实际在 Windows 客户端运行
-igworkspace run 'hostname; Get-Location' --cwd /data/sss
-igworkspace run 'python main.py' --cwd /data/sss --timeout 600
+myterm-workspace run 'hostname; Get-Location' --cwd /data/sss
+myterm-workspace run 'python main.py' --cwd /data/sss --timeout 600
 
 # 后台运行后，使用返回的任务 ID 查看日志或取消
-igworkspace run 'python main.py' --cwd /data/sss --detach
-igworkspace logs 1 --follow
-igworkspace cancel 1
+myterm-workspace run 'python main.py' --cwd /data/sss --detach
+myterm-workspace logs 1 --follow
+myterm-workspace cancel 1
 ```
 
-服务器需要允许 SSH 远程 TCP 转发；真实挂载还需要 Linux、sshfs/FUSE 和挂载权限。缺少 sshfs 不会阻止 SSH 登录，运行通道仍可使用。`igworkspace` 只依赖 Shell、curl 和常见系统工具，不需要服务器安装 Python 或 jq；运行 Python 等程序时，解释器只需安装在实际执行程序的客户端电脑上。Windows 客户端使用 PowerShell，Unix 客户端使用 `/bin/sh`。
+服务器需要允许 SSH 远程 TCP 转发；真实挂载还需要 Linux、sshfs/FUSE 和挂载权限。缺少 sshfs 不会阻止 SSH 登录，运行通道仍可使用。`myterm-workspace` 只依赖 Shell、curl 和常见系统工具，不需要服务器安装 Python 或 jq；运行 Python 等程序时，解释器只需安装在实际执行程序的客户端电脑上。Windows 客户端使用 PowerShell，Unix 客户端使用 `/bin/sh`。
 
 也可以点击 GUI「在本机运行」提交命令和查看日志。省略 `--cwd` 使用第一个映射目录；重新连接或打开新 shell 后需重新执行配置命令。配置命令中的 `curl --noproxy '*'` 只让本次工作区请求绕过代理，不修改服务器的代理环境变量。
 
@@ -395,13 +395,13 @@ powershell -NoProfile -File integrations/jumpserver/Test-AutoConfigure.ps1
 
 [Release 工作流](.github/workflows/release.yml) 会先跑一遍测试，通过后才构建 Windows、Linux x86-64 和 Linux arm64 三个平台的安装包；Linux 包在 manylinux_2_28 容器里构建，以保证 glibc 2.28 的下限。
 
-需要真实 SSH 服务器的测试默认忽略。配置环境变量后运行（变量名沿用上游的 `IMGOSSH_` 前缀）：
+需要真实 SSH 服务器的测试默认忽略。配置环境变量后运行：
 
 ```powershell
-$env:IMGOSSH_TEST_HOST = "your-server.example.com"
-$env:IMGOSSH_TEST_USER = "root"
-$env:IMGOSSH_TEST_PASS = "your-password"
-$env:IMGOSSH_TEST_PORT = "22"
+$env:MYTERM_TEST_HOST = "your-server.example.com"
+$env:MYTERM_TEST_USER = "root"
+$env:MYTERM_TEST_PASS = "your-password"
+$env:MYTERM_TEST_PORT = "22"
 cargo test --test live_server -- --ignored --nocapture --test-threads=1
 ```
 

@@ -52,13 +52,13 @@ impl server::Handler for Gateway {
         assert!(command.contains("sshfs") || command.contains("fusermount"));
         session.channel_success(channel)?;
         if self.mount_succeeds || command.contains("fusermount") {
-            session.data(channel, b"IMGOSSH_MOUNT_OK\n".to_vec())?;
+            session.data(channel, b"MYTERM_MOUNT_OK\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
         } else {
             session.extended_data(
                 channel,
                 1,
-                b"ImGoSSH: sshfs is not installed on the server\n".to_vec(),
+                b"myterm: sshfs is not installed on the server\n".to_vec(),
             )?;
             session.exit_status_request(channel, 127)?;
         }
@@ -349,7 +349,7 @@ async fn server_can_run_client_program_with_mounting_enabled() {
                 .contains("sshfs is not installed"));
         }
         // These requests go through the SSH server's reverse listener, just
-        // like igworkspace.py run/logs invoked in the server terminal.
+        // like workspace-client.py run/logs invoked in the server terminal.
         #[cfg(windows)]
         let command = "Set-Content -Path ran-on-client.txt -Value client-run; Write-Output server-triggered; exit 7";
         #[cfg(not(windows))]
@@ -597,7 +597,7 @@ async fn remote_tunnel_uses_configured_client_target() {
 }
 
 #[tokio::test]
-#[ignore = "requires Python 3; set IMGOSSH_TEST_PYTHON to its executable"]
+#[ignore = "requires Python 3; set MYTERM_TEST_PYTHON to its executable"]
 async fn downloaded_python_helper_reads_writes_and_runs() {
     let client_dir = tempfile::tempdir().unwrap();
     let server_dir = tempfile::tempdir().unwrap();
@@ -606,7 +606,7 @@ async fn downloaded_python_helper_reads_writes_and_runs() {
         .start_workspace(&config(client_dir.path(), true, true))
         .await
         .unwrap();
-    let script = server_dir.path().join("igworkspace.py");
+    let script = server_dir.path().join("workspace-client.py");
     std::fs::write(&script, http(&info, "GET", "/client.py", b"").await.1).unwrap();
     async fn helper(
         info: &WorkspaceInfo,
@@ -614,12 +614,12 @@ async fn downloaded_python_helper_reads_writes_and_runs() {
         args: &[&str],
     ) -> std::process::Output {
         tokio::process::Command::new(
-            std::env::var("IMGOSSH_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
+            std::env::var("MYTERM_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
         )
         .arg(script)
         .args(args)
-        .env("IMGOSSH_WORKSPACE_URL", &info.url)
-        .env("IMGOSSH_WORKSPACE_TOKEN", &info.token)
+        .env("MYTERM_WORKSPACE_URL", &info.url)
+        .env("MYTERM_WORKSPACE_TOKEN", &info.token)
         .env("PYTHONIOENCODING", "utf-8")
         .output()
         .await
@@ -679,14 +679,14 @@ impl ShellServer {
         let tools = tempfile::tempdir().unwrap();
         #[cfg(windows)]
         let (shell, path) = {
-            let base = std::env::var_os("IMGOSSH_TEST_GIT")
+            let base = std::env::var_os("MYTERM_TEST_GIT")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "C:/Program Files/Git".into());
             let bin = base.join("usr/bin");
             let shell = bin.join("sh.exe");
             assert!(
                 shell.is_file(),
-                "set IMGOSSH_TEST_GIT to Git for Windows for the shell integration test"
+                "set MYTERM_TEST_GIT to Git for Windows for the shell integration test"
             );
             (
                 shell,
@@ -726,7 +726,7 @@ impl ShellServer {
         let mut source = String::from("if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || command -v jq >/dev/null 2>&1; then exit 99; fi\nexport TMPDIR=.\nset --\n");
         let mut command = tokio::process::Command::new(&self.shell);
         for (index, arg) in args.iter().enumerate() {
-            let name = format!("IMGOSSH_TEST_ARG_{index}");
+            let name = format!("MYTERM_TEST_ARG_{index}");
             command.env(&name, arg);
             source.push_str(&format!("set -- \"$@\" \"${name}\"\n"));
         }
@@ -736,8 +736,8 @@ impl ShellServer {
             .arg("./server-test.sh")
             .current_dir(cwd)
             .env("PATH", &self.path)
-            .env("IMGOSSH_WORKSPACE_URL", &info.url)
-            .env("IMGOSSH_WORKSPACE_TOKEN", &info.token)
+            .env("MYTERM_WORKSPACE_URL", &info.url)
+            .env("MYTERM_WORKSPACE_TOKEN", &info.token)
             // Git's native curl needs POSIX output paths converted to Windows
             // paths, but the client's command and mapping are opaque data.
             .env_remove("MSYS_NO_PATHCONV")
@@ -801,7 +801,7 @@ async fn shell_helper_runs_and_cancels_without_python_or_jq() {
         .script(
             &info,
             server_dir.path(),
-            &format!("{}\nigworkspace run \"$1\"", info.setup_command()),
+            &format!("{}\nmyterm_workspace run \"$1\"", info.setup_command()),
             &[command],
         )
         .await;

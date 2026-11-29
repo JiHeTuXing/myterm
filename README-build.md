@@ -1,8 +1,8 @@
 # myterm
 
 An SSH/SFTP client for Galaxy Kylin Desktop V10/V11 (x86_64 and arm64).
-It began as a fork of [ImGoSSH](https://github.com/0alexwu0/ImGoSSH) and has
-since grown its own split views, session restore, configurable shortcuts and
+It began as a fork of the upstream project named in `NOTICE` and has since
+grown its own split views, session restore, configurable shortcuts and
 send-to-terminals bar.
 
 ## Features

@@ -36,6 +36,11 @@ pub const SUGGESTIONS: usize = 5;
 pub struct History {
     /// Oldest first, so the newest entries are the ones nearest the end.
     entries: Vec<String>,
+    /// Bumped whenever the list changes, so the autosave can tell an idle
+    /// window from a busy one. Not written to disk: it only has to be
+    /// comparable within one run.
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl History {
@@ -100,6 +105,7 @@ impl History {
             let excess = self.entries.len() - CAPACITY;
             self.entries.drain(..excess);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// The lines that match `prefix`, newest first.
@@ -142,7 +148,18 @@ impl History {
         self.entries.len()
     }
 
+    /// A number that changes whenever the list does.
+    ///
+    /// The autosave compares it with the value it last wrote, so an idle window
+    /// stops rewriting - and fsyncing - a file nothing has touched.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.entries.clear();
     }
 

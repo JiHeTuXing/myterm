@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::ssh::client::Connection;
 use crate::ssh::sftp::{self, Kind};
-use crate::t;
+use crate::{t, tl};
 use crate::ui::theme;
 use crate::util::{human_size, human_time};
 
@@ -363,10 +363,11 @@ impl Properties {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(400.0);
                 if !loaded {
-                    ui.label(RichText::new(t!("Loading")).size(11.5).weak());
+                    ui.label(RichText::new(tl!("Loading")).size(11.5).weak());
                 }
                 details(ui, &info, loaded);
                 theme::hairline(ui);
@@ -389,10 +390,10 @@ impl Properties {
                         }
                     });
                     if applying {
-                        ui.label(RichText::new(t!("Loading")).size(11.5).weak());
+                        ui.label(RichText::new(tl!("Loading")).size(11.5).weak());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t!("Close")).clicked() {
+                        if ui.button(tl!("Close")).clicked() {
                             closed = true;
                         }
                     });
@@ -408,14 +409,14 @@ impl Properties {
 
     /// The editable half of the window: the octal box and the nine bits.
     fn permissions(&mut self, ui: &mut Ui, info: &Info) {
-        theme::section(ui, t!("Permissions"));
+        theme::section(ui, tl!("Permissions"));
         let muted = theme::muted(ui);
         let bad = theme::tones(ui).2;
         // Windows has no permission bits of its own, only the read-only flag.
         let chmod = !info.local || cfg!(unix);
         if !chmod && info.read_only.is_none() {
             ui.label(
-                RichText::new(t!("This file system has no permission bits."))
+                RichText::new(tl!("This file system has no permission bits."))
                     .size(11.5)
                     .color(muted),
             );
@@ -436,7 +437,7 @@ impl Properties {
                 }
                 if parse_mode(&self.octal).is_none() {
                     ui.label(
-                        RichText::new(t!("Use one to four octal digits."))
+                        RichText::new(tl!("Use one to four octal digits."))
                             .size(11.0)
                             .color(bad),
                     );
@@ -475,7 +476,7 @@ impl Properties {
                 });
             if self.loaded {
                 ui.label(
-                    RichText::new(t!(
+                    RichText::new(tl!(
                         "On the server it is {0} ({1})",
                         symbol_mode(info.mode),
                         format_mode(info.mode)

@@ -1,6 +1,6 @@
 #Requires -Version 5.1
-# Invoked by ImGoSSH with an embedded copy of the connector installers.
-param([Parameter(Mandatory = $true)][string]$ImGoSSHPath)
+# Invoked by myterm with an embedded copy of the connector installers.
+param([Parameter(Mandatory = $true)][string]$mytermPath)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 function Read-Json([string]$Path) {
@@ -14,12 +14,12 @@ function Same-Path([string]$Left, [string]$Right) {
 function Emit([string]$Status, [string]$Path = '', [string]$Detail = '') {
     @{ status = $Status; path = $Path; detail = $Detail } | ConvertTo-Json -Compress
 }
-$mutex = New-Object System.Threading.Mutex($false, 'Local\ImGoSSH-JumpServer-Configure')
+$mutex = New-Object System.Threading.Mutex($false, 'Local\myterm-JumpServer-Configure')
 $locked = $false
 try {
     try { $locked = $mutex.WaitOne(15000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
-    if (-not $locked) { throw 'Another ImGoSSH instance is configuring JumpServer; try again after it finishes.' }
-    $ImGoSSHPath = (Resolve-Path -LiteralPath $ImGoSSHPath).Path
+    if (-not $locked) { throw 'Another myterm instance is configuring JumpServer; try again after it finishes.' }
+    $mytermPath = (Resolve-Path -LiteralPath $mytermPath).Path
     $roots = @()
     $handlerRoot = $null
     $handler = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\jms\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
@@ -53,14 +53,14 @@ try {
         if (Test-Path -LiteralPath $userPath -PathType Leaf) { (Resolve-Path -LiteralPath $userPath).Path }
     ) | Select-Object -Unique
     # Explicit override for portable/custom installations; never invent a config.
-    if ($env:IMGOSSH_JUMPSERVER_CONFIG) {
-        $candidates = @((Resolve-Path -LiteralPath $env:IMGOSSH_JUMPSERVER_CONFIG).Path)
+    if ($env:MYTERM_JUMPSERVER_CONFIG) {
+        $candidates = @((Resolve-Path -LiteralPath $env:MYTERM_JUMPSERVER_CONFIG).Path)
     } elseif ($handlerRoot) {
         $activeConfig = Join-Path $handlerRoot 'resources\bin\config.json'
         if (Test-Path -LiteralPath $activeConfig -PathType Leaf) { $candidates = @((Resolve-Path -LiteralPath $activeConfig).Path) }
     }
     if (@($candidates).Count -eq 0) { Emit 'not_found'; exit 0 }
-    if (@($candidates).Count -ne 1) { throw 'Multiple JumpServer configurations found. Set IMGOSSH_JUMPSERVER_CONFIG to the active config.json.' }
+    if (@($candidates).Count -ne 1) { throw 'Multiple JumpServer configurations found. Set MYTERM_JUMPSERVER_CONFIG to the active config.json.' }
     $path = @($candidates)[0]
     $config = Read-Json $path
     $template = (Read-Json (Join-Path $PSScriptRoot 'legacy\terminal.json')).arg_format
@@ -82,45 +82,45 @@ try {
         $present = Test-Path -LiteralPath $statePath -PathType Leaf
         if ($present) {
             $state = Read-Json $statePath
-            foreach ($definition in @(@{ id = 'io.github.imgossh'; template = $template }, @{ id = 'io.github.imgossh.sftp'; template = $sftpTemplate })) {
+            foreach ($definition in @(@{ id = 'io.github.myterm'; template = $template }, @{ id = 'io.github.myterm.sftp'; template = $sftpTemplate })) {
                 $id = $definition.id
                 $entryPath = Join-Path $pluginRoot ($id + '\connect.json')
                 if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) { $present = $false; continue }
                 $entry = Read-Json $entryPath
-                if (-not (Same-Path $state.plugins.$id.path $ImGoSSHPath) -or
+                if (-not (Same-Path $state.plugins.$id.path $mytermPath) -or
                     $entry.launch.template -ne $definition.template -or @($index.plugins | Where-Object { $_.id -eq $id }).Count -ne 1) {
                     $present = $false
                 }
             }
         }
         if ($present) { Emit 'present' $path; exit 0 }
-        $install = @{ PluginRoot = $pluginRoot; ConfigRoot = (Split-Path -Parent $path); ImGoSSHPath = $ImGoSSHPath }
+        $install = @{ PluginRoot = $pluginRoot; ConfigRoot = (Split-Path -Parent $path); mytermPath = $mytermPath }
     } else {
         if ($config.windows.terminal -isnot [array]) { throw 'Invalid JumpServer config: windows.terminal must be an array.' }
         $existing = @($config.windows.terminal | Where-Object {
             $_.arg_format -eq $template -and $_.protocol -contains 'ssh' -and
-            (Same-Path $_.path $ImGoSSHPath) -and -not $_.is_internal
+            (Same-Path $_.path $mytermPath) -and -not $_.is_internal
         })
         if ($config.windows.filetransfer -isnot [array]) { throw 'Invalid JumpServer config: windows.filetransfer must be an array.' }
         $existingSftp = @($config.windows.filetransfer | Where-Object {
             $_.arg_format -eq $sftpTemplate -and $_.protocol -contains 'sftp' -and
-            (Same-Path $_.path $ImGoSSHPath) -and -not $_.is_internal
+            (Same-Path $_.path $mytermPath) -and -not $_.is_internal
         })
         if ($existing.Count -gt 0 -and $existingSftp.Count -gt 0) { Emit 'present' $path; exit 0 }
-        $restorePath = Join-Path (Split-Path -Parent $path) 'imgossh-legacy-restore.json'
-        $owned = @($config.windows.terminal | Where-Object { $_._imgossh_connector -eq 1 })
+        $restorePath = Join-Path (Split-Path -Parent $path) 'myterm-legacy-restore.json'
+        $owned = @($config.windows.terminal | Where-Object { $_._myterm_connector -eq 1 })
         if (Test-Path -LiteralPath $restorePath -PathType Leaf) {
             $restore = Read-Json $restorePath
             if ($restore.version -notin @(1, 2) -or -not (Same-Path $restore.config_path $path) -or $owned.Count -ne 1 -or
-                @($config.windows.terminal | Where-Object { $_.name -eq 'xshell' -and $_._imgossh_connector -ne 1 }).Count -gt 0) {
-                throw 'Existing ImGoSSH restore metadata conflicts with this configuration; restore it before trying again.'
+                @($config.windows.terminal | Where-Object { $_.name -eq 'xshell' -and $_._myterm_connector -ne 1 }).Count -gt 0) {
+                throw 'Existing myterm restore metadata conflicts with this configuration; restore it before trying again.'
             }
-            if ($restore.version -eq 2 -and (@($config.windows.filetransfer | Where-Object { $_._imgossh_connector -eq 1 }).Count -ne 1 -or
-                @($config.windows.filetransfer | Where-Object { $_.name -eq 'winscp' -and $_._imgossh_connector -ne 1 }).Count -gt 0)) {
+            if ($restore.version -eq 2 -and (@($config.windows.filetransfer | Where-Object { $_._myterm_connector -eq 1 }).Count -ne 1 -or
+                @($config.windows.filetransfer | Where-Object { $_.name -eq 'winscp' -and $_._myterm_connector -ne 1 }).Count -gt 0)) {
                 throw 'Existing SFTP restore metadata conflicts with this configuration; restore it before trying again.'
             }
-        } elseif ($owned.Count -gt 0) { throw 'ImGoSSH restore metadata is missing; restore the original configuration before trying again.' }
-        $install = @{ LegacyConfigPath = $path; ImGoSSHPath = $ImGoSSHPath }
+        } elseif ($owned.Count -gt 0) { throw 'myterm restore metadata is missing; restore the original configuration before trying again.' }
+        $install = @{ LegacyConfigPath = $path; mytermPath = $mytermPath }
     }
 
     # Check write access before closing a user's client. Never self-elevate.

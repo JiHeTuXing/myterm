@@ -20,6 +20,31 @@ macro_rules! t {
         $crate::i18n::trf($key, &[$(&$arg as &dyn ::core::fmt::Display),+])
     };
 }
+
+/// A label for a button, a menu entry or a window title.
+///
+/// The same translation as [`t!`], with the Chinese/Latin gap closed up: a
+/// label is set in the proportional face, whose CJK fallback already leaves a
+/// sliver of side bearing, and the ordinary space on top of that opens a hole
+/// about twice the width of a word space. Only labels get this treatment. A
+/// sentence of running text keeps the plain space - there the boundary is
+/// being read, not glanced at.
+///
+/// Yields a `String` rather than a widget text, so it composes with everything
+/// a label can be built from: `ui.button(tl!("Open"))`,
+/// `RichText::new(tl!("Open")).size(14.0)`, `ui.label(tl!("Open"))`.
+#[macro_export]
+macro_rules! tl {
+    ($key:literal) => {
+        $crate::ui::theme::tighten_cjk($crate::i18n::tr($key))
+    };
+    ($key:literal, $($arg:expr),+ $(,)?) => {
+        $crate::ui::theme::tighten_cjk(&$crate::i18n::trf(
+            $key,
+            &[$(&$arg as &dyn ::core::fmt::Display),+],
+        ))
+    };
+}
 /// A user interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -235,8 +260,8 @@ fn zh(key: &'static str) -> &'static str {
         "Local" => "本地",
 
         // --- menus and toolbars ------------------------------------------
-        "Session" => "会话",
-        "Sessions" => "会话",
+        "Session" => "书签",
+        "Sessions" => "书签",
         "Terminal" => "终端",
         "Transfers" => "传输",
         "Settings" => "设置",
@@ -244,15 +269,15 @@ fn zh(key: &'static str) -> &'static str {
         "Configuration..." => "配置...",
         "New local terminal" => "新建本地终端",
         "New local terminal (Ctrl+Shift+T)" => "新建本地终端 (Ctrl+Shift+T)",
-        "New SSH session" => "新建 SSH 会话",
-        "New SSH session..." => "新建 SSH 会话...",
-        "New SSH session here" => "在此新建 SSH 会话",
-        "New SFTP session" => "新建 SFTP 会话",
+        "New SSH session" => "新建 SSH 书签",
+        "New SSH session..." => "新建 SSH 书签...",
+        "New SSH session here" => "在此新建 SSH 书签",
+        "New SFTP session" => "新建 SFTP 书签",
         "New SFTP browser" => "新建 SFTP 浏览器",
-        "New SCP session" => "新建 SCP 会话",
-        "New session" => "新建会话",
-        "Session properties" => "会话属性",
-        "Edit session" => "编辑会话",
+        "New SCP session" => "新建 SCP 书签",
+        "New session" => "新建书签",
+        "Session properties" => "书签属性",
+        "Edit session" => "编辑书签",
         "Reconnect" => "重新连接",
         "Reopen" => "重新打开",
         "Reconnect\tCtrl+Shift+R" => "重新连接\tCtrl+Shift+R",
@@ -305,7 +330,7 @@ fn zh(key: &'static str) -> &'static str {
         "A bare Ctrl key belongs to the shell, so only Ctrl+Shift, Alt and function keys can be bound." =>
             "单独的 Ctrl 组合归 shell 使用，因此只能绑定 Ctrl+Shift、Alt 和功能键。",
         "New SSH tab" => "新建 SSH 标签页",
-        "New session..." => "新建会话…",
+        "New session..." => "新建书签…",
         "Next view" => "下一个视图",
         "Previous view" => "上一个视图",
         "Transfer queue" => "传输队列",
@@ -326,8 +351,8 @@ fn zh(key: &'static str) -> &'static str {
         "View {0}" => "视图 {0}",
         "This view is the one the keyboard is in" => "键盘输入会进入此视图",
         "Toggle sidebar\tCtrl+Shift+H" => "显示/隐藏侧边栏\tCtrl+Shift+H",
-        "Hide the session list" => "隐藏会话列表",
-        "Show the session list" => "显示会话列表",
+        "Hide the session list" => "隐藏书签列表",
+        "Show the session list" => "显示书签列表",
         "Drop after" => "超时断开",
         "Screen lock" => "锁屏",
         "Lock after" => "锁屏超时",
@@ -350,6 +375,8 @@ fn zh(key: &'static str) -> &'static str {
         "The two do not match" => "两次输入不一致",
         "Save" => "保存",
         "Remove lock" => "移除锁屏",
+        "Quit" => "退出",
+        "Closes myterm; the sessions end" => "关闭程序，会话结束",
         "never" => "永不",
         "0 disables" => "0 表示关闭",
         "Seconds between probes. 0 turns keepalive off entirely." => "两次保活探测的间隔秒数。0 表示完全关闭保活。",
@@ -391,21 +418,21 @@ fn zh(key: &'static str) -> &'static str {
         "Session log" => "会话日志",
 
         // --- sidebar ------------------------------------------------------
-        "Search sessions" => "搜索会话",
+        "Search sessions" => "搜索书签",
         "+ folder" => "+ 新建文件夹",
         "New folder" => "新建文件夹",
         "New folder in {0}" => "在 {0} 中新建文件夹",
         "Rename {0}" => "重命名 {0}",
         "Delete folder" => "删除文件夹",
         "New subfolder" => "新建子文件夹",
-        "Default session" => "默认会话",
+        "Default session" => "默认书签",
         "Create a session with the + buttons at the bottom of the sessions panel." =>
-            "点击会话面板底部的 + 按钮创建会话。",
+            "点击书签面板底部的 + 按钮创建书签。",
         "No session - double-click a session on the left, or press Ctrl+Shift+T" =>
-            "暂无会话——双击左侧会话，或按 Ctrl+Shift+T",
+            "暂无书签——双击左侧书签，或按 Ctrl+Shift+T",
 
         // --- session editor ----------------------------------------------
-        "Session name" => "会话名称",
+        "Session name" => "书签名称",
         "Remote host" => "远程主机",
         "Remote path" => "远程路径",
         "Local path" => "本地路径",
@@ -444,12 +471,13 @@ fn zh(key: &'static str) -> &'static str {
         "The private key {0} is encrypted." => "私钥 {0} 已加密。",
         "Wrong passphrase." => "口令错误。",
         "Access denied, try again." => "验证失败，请重试。",
-        "Close this session?" => "关闭此会话？",
+        "Close this session?" => "关闭此标签页？",
         "The connection is still open. Close the tab anyway?" =>
             "连接仍处于打开状态，确定要关闭标签页吗？",
 
         // --- browser ------------------------------------------------------
         "Filter by name" => "按名称筛选",
+        "Listing..." => "正在读取…",
         "Back to the previous folder" => "返回上一个文件夹",
         "Forward to the next folder" => "前往下一个文件夹",
         "Parent folder" => "上级文件夹",
@@ -550,8 +578,8 @@ fn zh(key: &'static str) -> &'static str {
         "No session" => "无会话",
         "Nothing queued" => "队列为空",
         "A forgotten password cannot be recovered." => "密码遗忘后无法找回。",
-        "Open a new SSH session" => "新建 SSH 会话",
-        "Open a new SFTP session" => "新建 SFTP 会话",
+        "Open a new SSH session" => "新建 SSH 书签",
+        "Open a new SFTP session" => "新建 SFTP 书签",
         "Optional" => "可选",
         "Reverse workspace unavailable: sshfs is not installed on the server" =>
             "反向工作区不可用：服务器上未安装 sshfs",
@@ -561,8 +589,8 @@ fn zh(key: &'static str) -> &'static str {
         "{0} not mounted: {1}" => "{0} 未挂载：{1}",
         "Host, credentials and terminal options" => "主机、认证与终端选项",
         "Appearance, terminal and defaults" => "外观、终端与默认值",
-        "No saved sessions" => "暂无已保存的会话",
-        "{0} saved session(s)" => "{0} 个已保存会话",
+        "No saved sessions" => "暂无已保存的书签",
+        "{0} saved session(s)" => "{0} 个已保存书签",
         "Following terminal" => "正在跟随终端",
         "followed directory is read every 2 s" => "每 2 秒读取一次目录",
         "Shell integration" => "Shell 集成",
@@ -573,7 +601,7 @@ fn zh(key: &'static str) -> &'static str {
         "{0} (copy)" => "{0} 副本",
 
         "New local terminal\tCtrl+Shift+T" => "新建本地终端\tCtrl+Shift+T",
-        "New SSH session...\tCtrl+Shift+N" => "新建 SSH 会话...\tCtrl+Shift+N",
+        "New SSH session...\tCtrl+Shift+N" => "新建 SSH 书签...\tCtrl+Shift+N",
         "Close tab\tCtrl+Shift+W" => "关闭标签页\tCtrl+Shift+W",
         "Scroll to bottom" => "滚动到底部",
         "Tunnel" => "隧道",
@@ -604,10 +632,10 @@ fn zh(key: &'static str) -> &'static str {
         "Mount directories on the server" => "在服务器上挂载目录",
         "Requires sshfs and FUSE on the Linux server, and SSH remote forwarding." => "需要 Linux 服务器安装 sshfs/FUSE，并允许 SSH 远程转发。",
         "Host key" => "主机密钥",
-        "Keep it in the session list" => "保存到会话列表",
-        "Open the tunnels when the session starts" => "会话启动时打开这些隧道",
+        "Keep it in the session list" => "保存到书签列表",
+        "Open the tunnels when the session starts" => "连接时打开这些隧道",
         "Use ssh-agent / Pageant" => "使用 ssh-agent / Pageant",
-        "Open the file browser with this session" => "随此会话打开文件浏览器",
+        "Open the file browser with this session" => "连接时打开文件浏览器",
         "Blinking cursor" => "光标闪烁",
         "Copy on select" => "选中即复制",
         "Open the SFTP browser with new sessions" => "新会话自动打开 SFTP 浏览器",

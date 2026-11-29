@@ -3,7 +3,7 @@ use egui::{Context, RichText, Ui};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::theme;
-use crate::{config::Store, t};
+use crate::{config::Store, t, tl};
 
 #[derive(PartialEq)]
 enum Page {
@@ -69,7 +69,7 @@ impl SecurityDialog {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             ui.spacing_mut().button_padding = egui::vec2(22.0, 10.0);
             ui.spacing_mut().interact_size.y = 38.0;
-            ui.label(RichText::new(t!("Session file encryption")).size(25.0).strong());
+            ui.label(RichText::new(tl!("Session file encryption")).size(25.0).strong());
             ui.label(RichText::new(if self.page == Page::Unlock {
                 t!("Unlock your saved sessions")
             } else { t!("Protect your sessions and connection passwords") }).color(theme::tones(ui).3));
@@ -101,7 +101,7 @@ impl SecurityDialog {
                         password_field(ui, if store.sessions_encrypted() { t!("New password") } else { t!("Set password") }, &mut self.password);
                         password_field(ui, t!("Confirm password"), &mut self.confirm);
                         if store.sessions_encrypted() {
-                            ui.label(RichText::new(t!("Leave the new password empty to keep the current password.")).small().color(theme::tones(ui).3));
+                            ui.label(RichText::new(tl!("Leave the new password empty to keep the current password.")).small().color(theme::tones(ui).3));
                         }
                     } else {
                         ui.label(t!("Encryption is off. Sessions will be saved without a file password after applying."));
@@ -207,7 +207,7 @@ fn password_field(ui: &mut Ui, label: &str, value: &mut String) {
 fn security_note(ui: &mut Ui) {
     ui.add_space(4.0);
     ui.label(
-        RichText::new(t!("A forgotten password cannot be recovered."))
+        RichText::new(tl!("A forgotten password cannot be recovered."))
             .small()
             .color(theme::tones(ui).3),
     );
@@ -219,7 +219,7 @@ fn encryption_switch(ui: &mut Ui, enabled: &mut bool) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new(t!("Enable session encryption"))
+                    RichText::new(tl!("Enable session encryption"))
                         .size(16.0)
                         .strong(),
                 );
@@ -284,7 +284,7 @@ fn encryption_switch(ui: &mut Ui, enabled: &mut bool) {
     });
     if !*enabled {
         ui.label(
-            RichText::new(t!("Without password encryption, saved server passwords are stored in plain text in sessions.toml and may be exposed to anyone who can read the file."))
+            RichText::new(tl!("Without password encryption, saved server passwords are stored in plain text in sessions.toml and may be exposed to anyone who can read the file."))
                 .color(theme::tones(ui).1),
         );
     }

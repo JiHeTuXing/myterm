@@ -3,7 +3,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory = $true)][string]$LegacyConfigPath,
-    [string]$ImGoSSHPath,
+    [string]$mytermPath,
     [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -18,7 +18,7 @@ if ($config.windows -isnot [pscustomobject] -or $config.windows.terminal -isnot 
     throw 'Invalid legacy config: expected windows.terminal array.'
 }
 $root = Split-Path -Parent $LegacyConfigPath
-$restorePath = Join-Path $root 'imgossh-legacy-restore.json'
+$restorePath = Join-Path $root 'myterm-legacy-restore.json'
 # v2 metadata records both icon slots; v1 SSH-only installations are upgraded.
 $groups = @(
     @{ field = 'terminal'; slot = 'xshell'; definition = 'terminal.json' },
@@ -35,21 +35,21 @@ if ($originalVersion -eq 1) {
     $restore.version = 2
 }
 if (-not $Uninstall) {
-    if (-not $ImGoSSHPath) { throw 'Specify -ImGoSSHPath with the new imgossh.exe.' }
-    $ImGoSSHPath = (Resolve-Path -LiteralPath $ImGoSSHPath).Path
-    if (-not (Test-Path -LiteralPath $ImGoSSHPath -PathType Leaf)) { throw 'ImGoSSHPath must be a file.' }
+    if (-not $mytermPath) { throw 'Specify -mytermPath with the new myterm.exe.' }
+    $mytermPath = (Resolve-Path -LiteralPath $mytermPath).Path
+    if (-not (Test-Path -LiteralPath $mytermPath -PathType Leaf)) { throw 'mytermPath must be a file.' }
 } elseif (-not $installed) { throw 'Legacy connector is not installed by this script.' }
 foreach ($group in $groups) {
     $field = $group.field
     if ($config.windows.$field -isnot [array]) { throw "Invalid legacy config: expected windows.$field array." }
     $items = @($config.windows.$field)
-    $owned = @($items | Where-Object { $_._imgossh_connector -eq 1 })
+    $owned = @($items | Where-Object { $_._myterm_connector -eq 1 })
     $managed = $installed -and ($originalVersion -eq 2 -or $field -eq 'terminal')
     if ($owned.Count -gt 1 -or ($owned.Count -gt 0 -and -not $managed)) {
-        throw "Unmanaged or duplicate ImGoSSH $field connector; restore the original configuration."
+        throw "Unmanaged or duplicate myterm $field connector; restore the original configuration."
     }
     if ($managed -and (($owned.Count -eq 1 -and $owned[0].name -ne $group.slot) -or
-        @($items | Where-Object { $_.name -eq $group.slot -and $_._imgossh_connector -ne 1 }).Count -gt 0 -or
+        @($items | Where-Object { $_.name -eq $group.slot -and $_._myterm_connector -ne 1 }).Count -gt 0 -or
         (-not $Uninstall -and $owned.Count -ne 1))) {
         throw "The $field connector slot was replaced externally; restore its configuration."
     }
@@ -62,21 +62,21 @@ foreach ($group in $groups) {
             }
         }
         $entry = Read-Json (Join-Path $PSScriptRoot ('legacy\' + $group.definition))
-        $entry.path = $ImGoSSHPath
+        $entry.path = $mytermPath
         $config.windows.$field = @($entry) + @($items | Where-Object { $_.name -ne $group.slot })
     } elseif ($managed) {
         $remaining = [System.Collections.Generic.List[object]]::new()
-        foreach ($item in $items) { if ($item._imgossh_connector -ne 1) { $remaining.Add($item) } }
+        foreach ($item in $items) { if ($item._myterm_connector -ne 1) { $remaining.Add($item) } }
         foreach ($original in @($restore.original | Where-Object field -eq $field | Sort-Object index)) {
             $remaining.Insert([Math]::Min([int]$original.index, $remaining.Count), $original.entry)
         }
         $config.windows.$field = @($remaining.ToArray())
     }
 }
-$action = if ($Uninstall) { 'Remove legacy ImGoSSH connector' } else { 'Install legacy ImGoSSH SSH/SFTP connectors' }
+$action = if ($Uninstall) { 'Remove legacy myterm connector' } else { 'Install legacy myterm SSH/SFTP connectors' }
 if (-not $PSCmdlet.ShouldProcess($LegacyConfigPath, $action)) { return }
 
-$backupDir = Join-Path $root ('imgossh-backups\' + [guid]::NewGuid().ToString('N'))
+$backupDir = Join-Path $root ('myterm-backups\' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 Copy-Item -LiteralPath $LegacyConfigPath -Destination (Join-Path $backupDir 'config.json')
 if ($installed) { Copy-Item -LiteralPath $restorePath -Destination (Join-Path $backupDir 'restore.json') }

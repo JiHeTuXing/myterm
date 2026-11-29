@@ -1,15 +1,15 @@
 #!/bin/sh
-# Run programs on an ImGoSSH client using POSIX shell, curl and core utilities.
+# Run programs on an myterm client using POSIX shell, curl and core utilities.
 # No Python, jq, eval, or server-side command interpolation is required.
 set -eu
 
 usage() {
     cat <<'HELP'
 Usage:
-  igworkspace run 'COMMAND' [--cwd /server/mapping] [--timeout SECONDS] [--detach]
-  igworkspace logs ID [--follow]
-  igworkspace cancel ID
-  igworkspace info
+  myterm-workspace run 'COMMAND' [--cwd /server/mapping] [--timeout SECONDS] [--detach]
+  myterm-workspace logs ID [--follow]
+  myterm-workspace cancel ID
+  myterm-workspace info
 
 Commands run on the client computer. An omitted --cwd selects the first mapping.
 HELP
@@ -19,18 +19,18 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 number() { case $1 in ''|*[!0-9]*) fail "Expected a numeric value: $1" ;; esac; }
 
 case ${1:-help} in help|-h|--help) usage; exit 0 ;; esac
-[ -n "${IMGOSSH_WORKSPACE_URL:-}" ] && [ -n "${IMGOSSH_WORKSPACE_TOKEN:-}" ] ||
-    fail 'Run the server setup command copied from ImGoSSH first.'
+[ -n "${MYTERM_WORKSPACE_URL:-}" ] && [ -n "${MYTERM_WORKSPACE_TOKEN:-}" ] ||
+    fail 'Run the server setup command copied from myterm first.'
 command -v curl >/dev/null 2>&1 || fail 'curl is required on the SSH server.'
 
-temp=$(mktemp -d "${TMPDIR:-/tmp}/imgossh-run.XXXXXXXX") || exit 1
+temp=$(mktemp -d "${TMPDIR:-/tmp}/myterm-run.XXXXXXXX") || exit 1
 cleanup() {
     rm -f "$temp/response" "$temp/status" "$temp/stdout" "$temp/stderr" "$temp/id" "$temp/command" "$temp/cwd"
     rmdir "$temp"
 }
 trap cleanup 0
 job_id=
-trap 'printf "\nStopped waiting; the client job %s may still be running. Use igworkspace cancel ID to stop it.\n" "$job_id" >&2; exit 130' INT
+trap 'printf "\nStopped waiting; the client job %s may still be running. Use myterm-workspace cancel ID to stop it.\n" "$job_id" >&2; exit 130' INT
 trap 'exit 143' TERM
 
 api() {
@@ -38,9 +38,9 @@ api() {
     shift 3
     http_status=$(curl --noproxy '*' --connect-timeout 10 --max-time 35 \
         --silent --show-error --request "$method" \
-        --header "Authorization: Bearer $IMGOSSH_WORKSPACE_TOKEN" \
+        --header "Authorization: Bearer $MYTERM_WORKSPACE_TOKEN" \
         --output "$temp/response" --write-out '%{http_code}' \
-        "$@" "${IMGOSSH_WORKSPACE_URL%/}$route") || return 1
+        "$@" "${MYTERM_WORKSPACE_URL%/}$route") || return 1
     if [ "$http_status" != 200 ]; then
         cat "$temp/response" >&2
         printf '\nWorkspace request failed (HTTP %s).\n' "$http_status" >&2

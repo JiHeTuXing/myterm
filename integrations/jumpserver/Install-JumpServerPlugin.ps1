@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Install/remove the ImGoSSH SSH/SFTP connectors for JumpServer Client 2.1.4+ on Windows.
+Install/remove the myterm SSH/SFTP connectors for JumpServer Client 2.1.4+ on Windows.
 .DESCRIPTION
 Close JumpServer Client before running. LegacyConfigPath points to the flat
 config.json used by 2.1.4/3.x. PluginRoot is the indexed platform resource
@@ -11,14 +11,14 @@ directory containing index.json used by the newer plugin implementation.
 param(
     [string]$PluginRoot,
     [string]$LegacyConfigPath,
-    [string]$ImGoSSHPath,
+    [string]$mytermPath,
     [string]$ConfigRoot = (Join-Path $env:APPDATA 'jumpserver-client'),
     [switch]$Uninstall,
     [ValidateSet('All', 'Ssh', 'Sftp')][string]$Connector = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
-$pluginId = 'io.github.imgossh'
+$pluginId = 'io.github.myterm'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Read-Json([string]$Path) {
@@ -92,7 +92,7 @@ if (-not $PluginRoot -and -not $LegacyConfigPath) {
 }
 
 if ($LegacyConfigPath) {
-    $legacyArguments = @{ LegacyConfigPath = $LegacyConfigPath; ImGoSSHPath = $ImGoSSHPath; Uninstall = $Uninstall }
+    $legacyArguments = @{ LegacyConfigPath = $LegacyConfigPath; mytermPath = $mytermPath; Uninstall = $Uninstall }
     if ($WhatIfPreference) { $legacyArguments.WhatIf = $true }
     & (Join-Path $PSScriptRoot 'Install-LegacyConnector.ps1') @legacyArguments
     return
@@ -100,7 +100,7 @@ if ($LegacyConfigPath) {
 
 if ($Connector -eq 'All') {
     foreach ($kind in @('Ssh', 'Sftp')) {
-        $arguments = @{ PluginRoot = $PluginRoot; ConfigRoot = $ConfigRoot; ImGoSSHPath = $ImGoSSHPath; Uninstall = $Uninstall; Connector = $kind }
+        $arguments = @{ PluginRoot = $PluginRoot; ConfigRoot = $ConfigRoot; mytermPath = $mytermPath; Uninstall = $Uninstall; Connector = $kind }
         if ($WhatIfPreference) { $arguments.WhatIf = $true }
         & $PSCommandPath @arguments
     }
@@ -109,13 +109,13 @@ if ($Connector -eq 'All') {
 $sourceDir = 'plugin'
 $selectionKey = 'terminal:ssh'
 $pluginCategory = 'terminal'
-$pluginName = 'imgossh'
+$pluginName = 'myterm'
 if ($Connector -eq 'Sftp') {
-    $pluginId = 'io.github.imgossh.sftp'
+    $pluginId = 'io.github.myterm.sftp'
     $sourceDir = 'plugin-sftp'
     $selectionKey = 'filetransfer:sftp'
     $pluginCategory = 'filetransfer'
-    $pluginName = 'imgossh_sftp'
+    $pluginName = 'myterm_sftp'
 }
 $PluginRoot = (Resolve-Path -LiteralPath $PluginRoot).Path
 $ConfigRoot = [IO.Path]::GetFullPath($ConfigRoot)
@@ -142,7 +142,7 @@ $pluginDir = [IO.Path]::GetFullPath((Join-Path $PluginRoot $pluginId))
 if ([IO.Path]::GetDirectoryName($pluginDir) -ne $PluginRoot.TrimEnd('\', '/')) {
     throw 'Plugin destination must be a direct child of PluginRoot.'
 }
-$restorePath = Join-Path $pluginDir 'imgossh-restore.json'
+$restorePath = Join-Path $pluginDir 'myterm-restore.json'
 $installed = Test-Path -LiteralPath $pluginDir -PathType Container
 if ($installed -and -not (Test-Path -LiteralPath $restorePath -PathType Leaf)) {
     throw 'An unmanaged plugin already exists at the destination; refusing to overwrite or remove it.'
@@ -157,25 +157,25 @@ $restore = if ($installed) { Read-Json $restorePath } else {
 }
 
 if (-not $Uninstall) {
-    if (-not $ImGoSSHPath) {
-        throw 'Specify -ImGoSSHPath with the new imgossh.exe (build this source before installing).'
+    if (-not $mytermPath) {
+        throw 'Specify -mytermPath with the new myterm.exe (build this source before installing).'
     }
-    $ImGoSSHPath = (Resolve-Path -LiteralPath $ImGoSSHPath).Path
-    if (-not (Test-Path -LiteralPath $ImGoSSHPath -PathType Leaf)) { throw 'ImGoSSHPath must be a file.' }
+    $mytermPath = (Resolve-Path -LiteralPath $mytermPath).Path
+    if (-not (Test-Path -LiteralPath $mytermPath -PathType Leaf)) { throw 'mytermPath must be a file.' }
     # Parse and validate all inputs before writing any client files.
     $manifest = Read-Json (Join-Path $PSScriptRoot ($sourceDir + '\manifest.json'))
     $connect = Read-Json (Join-Path $PSScriptRoot ($sourceDir + '\connect.json'))
     if ($manifest.id -ne $pluginId -or $connect.platform -ne 'windows') { throw 'Unexpected connector definition.' }
 } elseif (-not $installed) {
     if ($Connector -eq 'Sftp') { return }
-    throw 'ImGoSSH connector is not installed by this script.'
+    throw 'myterm connector is not installed by this script.'
 }
 
-$action = if ($Uninstall) { 'Remove ImGoSSH connector' } else { "Install ImGoSSH connector and select it for $Connector" }
+$action = if ($Uninstall) { 'Remove myterm connector' } else { "Install myterm connector and select it for $Connector" }
 if (-not $PSCmdlet.ShouldProcess("$PluginRoot; $ConfigRoot", $action)) { return }
 
 # Backups also cover partial failure (e.g. insufficient access to Program Files).
-$backupDir = Join-Path $ConfigRoot ('imgossh-backups\' + [guid]::NewGuid().ToString('N'))
+$backupDir = Join-Path $ConfigRoot ('myterm-backups\' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 Copy-Item -LiteralPath $indexPath -Destination (Join-Path $backupDir 'index.json')
 if (Test-Path -LiteralPath $statePath -PathType Leaf) {
@@ -199,7 +199,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'plugin\icon.png') -Destination $pluginDir
         Write-Json $restorePath $restore
         $entries += [pscustomobject]@{ id = $pluginId; name = $pluginName; category = $pluginCategory }
-        Set-Property $state.plugins $pluginId ([pscustomobject]@{ enabled = $true; path = $ImGoSSHPath })
+        Set-Property $state.plugins $pluginId ([pscustomobject]@{ enabled = $true; path = $mytermPath })
         Set-Property $state.selections $selectionKey $pluginId
     }
     Set-Property $index 'plugins' @($entries)

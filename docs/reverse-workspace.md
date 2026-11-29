@@ -20,23 +20,23 @@ CLI 将目录挂载到服务器的 `/workspace`；省略 `--share-write` 为只�
 
 ## 从服务器运行客户端程序，无需 Python
 
-在 GUI 终端上方点击 **复制服务器端配置命令**，将命令粘贴到服务器的 POSIX shell 执行一次。它设置本次连接的访问凭据、下载 Shell 辅助脚本并在当前 shell 定义 `igworkspace` 命令。
+在 GUI 终端上方点击 **复制服务器端配置命令**，将命令粘贴到服务器的 POSIX shell 执行一次。它设置本次连接的访问凭据、下载 Shell 辅助脚本并在当前 shell 定义 `myterm-workspace` 命令。
 
 服务器只需要 shell、curl 和常见系统工具（mktemp、cat、sed、tail、sleep、rm、rmdir），不需要 Python 或 jq。重新连接或打开新 shell 后需要重新执行配置命令。
 
 下面的命令在 **服务器 SSH 终端** 输入，程序实际运行在 **客户端电脑**：
 
 ```bash
-igworkspace info
+myterm-workspace info
 # Windows 客户端：确认执行主机与工作目录
-igworkspace run 'hostname; Get-Location' --cwd /data/sss
-igworkspace run 'python main.py' --cwd /data/sss --timeout 600
+myterm-workspace run 'hostname; Get-Location' --cwd /data/sss
+myterm-workspace run 'python main.py' --cwd /data/sss --timeout 600
 
 # 后台运行，记录返回的任务 ID
-igworkspace run 'cargo test' --cwd /data/sss --detach
-igworkspace logs 3
-igworkspace logs 3 --follow
-igworkspace cancel 3
+myterm-workspace run 'cargo test' --cwd /data/sss --detach
+myterm-workspace logs 3
+myterm-workspace logs 3 --follow
+myterm-workspace cancel 3
 ```
 
 `--cwd` 可以使用配置的服务器挂载路径或其子目录，省略时选择第一个配置目录。Windows 客户端使用 PowerShell，Unix 客户端使用 `/bin/sh`。命令语法、环境变量及运行时以客户端为准；例如运行 Python 程序时，只需要客户端安装 Python。
@@ -52,12 +52,12 @@ igworkspace cancel 3
 未挂载时仍可使用 HTTP 文件 API。原 Python 辅助工具保持兼容，但属于可选工具，默认初始化流程不会调用它。服务器安装 Python 3 后可手动下载：
 
 ```bash
-curl --noproxy '*' --fail -H "Authorization: Bearer $IMGOSSH_WORKSPACE_TOKEN" \
-  "$IMGOSSH_WORKSPACE_URL/client.py" -o ./igworkspace.py
-python3 ./igworkspace.py ls
-python3 ./igworkspace.py get src/main.py ./main.py
+curl --noproxy '*' --fail -H "Authorization: Bearer $MYTERM_WORKSPACE_TOKEN" \
+  "$MYTERM_WORKSPACE_URL/client.py" -o ./myterm-workspace.py
+python3 ./myterm-workspace.py ls
+python3 ./myterm-workspace.py get src/main.py ./main.py
 vim ./main.py
-python3 ./igworkspace.py put ./main.py src/main.py
+python3 ./myterm-workspace.py put ./main.py src/main.py
 ```
 
 文件 API 的相对路径以第一个共享目录为根，也支持配置的服务器挂载路径。单文件 API 请求上限为 16 MiB。
@@ -72,7 +72,7 @@ python3 ./igworkspace.py put ./main.py src/main.py
 
 ## HTTP API
 
-所有请求使用 `Authorization: Bearer $IMGOSSH_WORKSPACE_TOKEN`。URL 为服务器回环地址；路径使用 UTF-8 URL 编码。
+所有请求使用 `Authorization: Bearer $MYTERM_WORKSPACE_TOKEN`。URL 为服务器回环地址；路径使用 UTF-8 URL 编码。
 
 | 请求 | 用途 |
 | --- | --- |
