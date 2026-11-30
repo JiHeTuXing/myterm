@@ -439,6 +439,11 @@ impl Session {
 pub enum Theme {
     /// Neutral greys and a blue accent: iTerm2's default, nothing drawing
     /// attention to itself.
+    ///
+    /// The old `dark` theme was `#1b1b1b` grey-on-grey, so it lands here rather
+    /// than on Modern: a user who picked a neutral dark window should not be
+    /// handed the navy brand look and a cyan accent on upgrade.
+    #[serde(alias = "dark")]
     Plain,
 
     /// Deep navy with cyan - the colours of the application icon. This is the
@@ -451,7 +456,6 @@ pub enum Theme {
         alias = "nord",
         alias = "dracula",
         alias = "oled",
-        alias = "dark",
         alias = "frostice",
         alias = "frostslate"
     )]
@@ -1595,7 +1599,7 @@ mod vault_tests {
             ("light", Theme::Paper),
             ("sepia", Theme::Paper),
             ("midnight", Theme::Modern),
-            ("dark", Theme::Modern),
+            ("dark", Theme::Plain),
             ("oled", Theme::Modern),
             ("nord", Theme::Modern),
             ("dracula", Theme::Modern),

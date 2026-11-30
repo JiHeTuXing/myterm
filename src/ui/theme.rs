@@ -127,18 +127,14 @@ impl Base {
         )
     }
 
-    /// A step toward the ambient light: what a raised surface becomes.
+    /// A step toward white.
     ///
-    /// On a dark ground raising means getting lighter; on a light ground it
-    /// means getting whiter. Writing it as one function is what keeps
-    /// `raised` correct in both, which is the mistake that made a light theme
-    /// with raised cards look dirty.
+    /// Only meaningful on a dark ground, and only used there: on paper the
+    /// surface is already within a few points of white, so "raised" is a step
+    /// *toward the ink* instead - see `toward_ink`, which is where the light
+    /// half of that lives.
     fn lift(self, t: f32) -> Color32 {
-        if self.dark {
-            Self::mix(self.surface, Color32::WHITE, t)
-        } else {
-            Self::mix(self.surface, Color32::WHITE, t)
-        }
+        Self::mix(self.surface, Color32::WHITE, t)
     }
 
     /// A step toward white on a dark ground, and toward the ink on a light one.
@@ -169,19 +165,27 @@ impl Base {
         }
     }
 
-    /// How far the recessed end sits below the surface. Plain's greys want a
-    /// gentle step; Retro wants the terminal to look like a hole in the case.
+    /// How far the recessed end sits below the surface.
+    ///
+    /// Solved rather than fixed, because a fraction of a very dark surface
+    /// produces almost no absolute change: 22% of Retro's `#14110c` moved it
+    /// two points, which is 1.03:1 and invisible, while the same 22% of
+    /// Modern's navy moved it nine. The target is a ratio, and the fraction is
+    /// whatever reaches it - with a floor so a light ground still shows an
+    /// edge without the well going grey.
     fn well_step(self) -> f32 {
-        if self.dark {
-            // Deep enough to read as a recess against the panel, not just a
-            // shade: 10% left the navy's well at 1.03:1 against its surface,
-            // which is invisible.
-            0.22
-        } else {
-            // Very little: a white well on paper is what a text field looks
-            // like, and any deeper pushes the status lights under 4.5:1.
-            0.04
+        // A light ground asks for less: the same ratio costs more absolute
+        // darkening down there, which then eats the contrast the status lights
+        // need against the well. 1.07 on paper is as visible as 1.09 on navy.
+        let (mut step, target) = if self.dark { (0.22, 1.09) } else { (0.05, 1.07) };
+        for _ in 0..24 {
+            let well = self.sink(step);
+            if contrast(self.surface, well) >= target || step >= 0.9 {
+                break;
+            }
+            step += if self.dark { 0.04 } else { 0.015 };
         }
+        step
     }
 
     fn raised(self) -> Color32 {
@@ -205,12 +209,19 @@ impl Base {
         self.toward_ink(if self.dark { 0.13 } else { 0.10 })
     }
 
+    /// The face under the pointer.
+    ///
+    /// Deliberately a small step. A hover fill exists to say "the pointer is
+    /// here", and the muted label on top of it has to stay readable: at 0.21
+    /// toward white, secondary text fell to 3.7:1, and at 0.29 the pressed
+    /// face took it to 2.8:1 - well under the 4.5 the rest of the file holds
+    /// itself to. 0.10/0.15 reads as a clear change and keeps the text legal.
     fn button_hover(self) -> Color32 {
-        self.toward_ink(if self.dark { 0.21 } else { 0.06 })
+        self.toward_ink(if self.dark { 0.10 } else { 0.05 })
     }
 
     fn button_active(self) -> Color32 {
-        self.toward_ink(if self.dark { 0.29 } else { 0.17 })
+        self.toward_ink(if self.dark { 0.15 } else { 0.11 })
     }
 
     /// The status lights, darkened on a light ground so they stay legible.
@@ -425,6 +436,7 @@ fn dress(style: &mut Style, theme: Theme, t: &Tokens, mono: f32) {
         }
     }
     paint(&mut visuals, t);
+    remember(*t);
     style.visuals = visuals;
     style.spacing = spacing();
     style.text_styles = [
@@ -467,8 +479,10 @@ fn paint(v: &mut Visuals, t: &Tokens) {
         stroke: Stroke::new(1.0, t.accent),
     };
 
-    v.window_corner_radius = CornerRadius::same(11);
-    v.menu_corner_radius = CornerRadius::same(9);
+    // The corner radii are set by `dress`, per look, before this runs. Writing
+    // them here as well meant every theme was drawn with Modern's 11/9 and the
+    // per-look shapes in `dress` were dead code - which is why four colour
+    // schemes still read as four recolourings rather than four designs.
     v.window_stroke = Stroke::new(1.0, t.border);
     v.window_shadow = shadow(4, 26);
     v.popup_shadow = shadow(2, 14);
@@ -478,7 +492,10 @@ fn paint(v: &mut Visuals, t: &Tokens) {
     v.slider_trailing_fill = true;
     v.indent_has_left_vline = false;
 
-    let radius = CornerRadius::same(7);
+    // Widgets follow the look's own shape rather than a fixed 7: on Retro's
+    // square tile a 7-point button looks like a Modern button that lost its
+    // way, and on Modern's soft one a 2-point button does the same.
+    let radius = CornerRadius::same(v.window_corner_radius.nw.saturating_sub(4).max(2));
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.raised;
     w.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
@@ -507,14 +524,25 @@ fn paint(v: &mut Visuals, t: &Tokens) {
     w.active.corner_radius = radius;
     w.active.expansion = 0.0;
 
-    // An open menu keeps the pressed look. A *window* title reads the same
-    // field, though, and egui fills the whole title band with it: using the
-    // pressed blue there painted a saturated stripe across every dialog, which
-    // is the loudest thing on the screen and says nothing. A slight lift of the
-    // raised surface with a touch of the accent keeps the band distinct from
-    // the body without shouting.
-    w.open = w.active;
-    w.open.weak_bg_fill = t.raised.linear_multiply(1.08);
+    // An open menu is lifted, not pressed.
+    //
+    // This used to copy the whole pressed state and then replace only
+    // `weak_bg_fill`, which left `bg_fill` and the accent `bg_stroke` behind:
+    // combo boxes and window title bands - both read from `open` - wore a
+    // saturated focus ring they had no reason to have. Built field by field so
+    // nothing is inherited by accident, and the lift is only applied on a dark
+    // ground, where there is room above the surface for one; on paper
+    // `linear_multiply(1.08)` clipped to pure white.
+    w.open.bg_fill = t.raised;
+    w.open.weak_bg_fill = if t.dark {
+        t.raised.linear_multiply(1.08)
+    } else {
+        t.raised
+    };
+    w.open.bg_stroke = Stroke::new(1.0, t.border);
+    w.open.fg_stroke = Stroke::new(1.0, t.text);
+    w.open.corner_radius = radius;
+    w.open.expansion = 0.0;
 }
 
 fn shadow(offset: i8, blur: u8) -> Shadow {
@@ -587,13 +615,56 @@ pub fn muted(ui: &Ui) -> Color32 {
 }
 
 /// The four state colours: live, busy, broken, stopped.
-pub fn tones(ui: &Ui) -> (Color32, Color32, Color32, Color32) {
-    if ui.visuals().dark_mode {
-        (LIVE, BUSY, BROKEN, rgb(0x8f, 0xa6, 0xc2))
-    } else {
-        (LIVE_LIGHT, BUSY_LIGHT, BROKEN_LIGHT, rgb(0x5a, 0x6b, 0x80))
-    }
+pub fn tones(_ui: &Ui) -> (Color32, Color32, Color32, Color32) {
+    // From the tokens, not from the constants.
+    //
+    // This used to re-derive the three lights from `dark_mode` alone, which
+    // cannot see that Plain's ground is light enough to need a brighter red.
+    // The result was one look shipping two different "broken" reds: the one
+    // egui painted from `error_fg_color` and the one this returned for status
+    // text and the host-key warning - and the second failed the 4.5:1 bar the
+    // rest of the file enforces.
+    let t = current();
+    (t.good, t.warn, t.bad, t.muted)
 }
+thread_local! {
+    /// The tokens of the look currently dressed, so helpers that only get a
+    /// `Ui` - `tones`, `accent`, `muted` - read the same values the palette was
+    /// built from instead of re-deriving them from `dark_mode`.
+    static CURRENT: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+fn remember(t: Tokens) {
+    CURRENT.with(|slot| slot.set(Some(t)));
+}
+
+/// The look in force, or the default if nothing has been dressed yet.
+fn current() -> Tokens {
+    CURRENT
+        .with(|slot| slot.get())
+        .unwrap_or_else(|| tokens(Theme::default()))
+}
+
+/// WCAG relative luminance, in the range a contrast ratio is computed from.
+fn luminance(c: Color32) -> f32 {
+    let to_linear = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * to_linear(c.r()) + 0.7152 * to_linear(c.g()) + 0.0722 * to_linear(c.b())
+}
+
+/// The contrast ratio between two colours, 1.0 to 21.0.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 /// The colour a disabled or resting glyph should use.
 pub fn faint(ui: &Ui) -> Color32 {
     ui.visuals().widgets.inactive.fg_stroke.color
@@ -610,7 +681,7 @@ pub fn card_with(ui: &Ui, margin: i8) -> Frame {
     Frame::new()
         .fill(v.window_fill)
         .stroke((1.0, v.widgets.noninteractive.bg_stroke.color))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(v.window_corner_radius)
         .inner_margin(Margin::same(margin))
 }
 
@@ -627,8 +698,8 @@ pub fn title_frame(ui: &Ui) -> Frame {
         .fill(v.window_fill)
         .stroke(Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
         .corner_radius(CornerRadius {
-            nw: 11,
-            ne: 11,
+            nw: v.window_corner_radius.nw,
+            ne: v.window_corner_radius.ne,
             sw: 0,
             se: 0,
         })
@@ -754,10 +825,26 @@ pub fn primary(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 }
 /// The destructive button in a confirmation dialog.
 pub fn danger(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
-    let bad = tones(ui).2;
-    let lift = bad.linear_multiply(1.15);
-    // Both reds are dark enough that white text keeps its contrast.
+    let ink_tone = tones(ui).2;
+    // A fill built for a label, not for a line of text.
+    //
+    // The status red is a *text* colour: it was picked to be read as a word on
+    // a panel, so it is light, and white on it is 3.12:1. A destructive
+    // button needs a fill that a white label can sit on, which means the same
+    // hue taken down to where white clears 4.5 - darkening rather than
+    // switching the label to dark ink, which on a red is worse still (the
+    // prompt navy reads 2.09:1 there).
+    let bad = {
+        let mut fill = ink_tone;
+        while contrast(Color32::WHITE, fill) < 4.8 && fill.r() > 24 {
+            fill = fill.linear_multiply(0.92);
+        }
+        fill
+    };
     let face = Color32::WHITE;
+    // Hover darkens: brightening a red moves the fill toward a white label and
+    // costs the contrast the resting state was chosen for.
+    let lift = bad.linear_multiply(0.88);
     ui.scope(|ui| {
         let v = ui.visuals_mut();
         v.override_text_color = Some(face);
@@ -774,6 +861,8 @@ pub fn danger(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
         v.widgets.hovered.weak_bg_fill = lift;
         v.widgets.hovered.bg_fill = lift;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, lift);
+        v.widgets.active.weak_bg_fill = lift.linear_multiply(0.94);
+        v.widgets.active.bg_fill = lift.linear_multiply(0.94);
         ui.button(text)
     })
     .inner
@@ -940,29 +1029,7 @@ mod tests {
         assert_eq!(tighten_cjk("按 Ctrl+Shift+T"), "按\u{2009}Ctrl+Shift+T");
     }
 
-    /// The WCAG ratio between a label and the ground behind it. 4.5 is the line
-    /// a body of text has to clear; 3.0 is what a border or a dot is allowed to
-    /// settle for.
-    fn contrast(fore: Color32, back: Color32) -> f32 {
-        let lift = |color: Color32| {
-            let [r, g, b, _] = color.to_normalized_gamma_f32();
-            [r, g, b]
-                .map(|channel| {
-                    if channel <= 0.04045 {
-                        channel / 12.92
-                    } else {
-                        ((channel + 0.055) / 1.055).powf(2.4)
-                    }
-                })
-                .iter()
-                .zip([0.2126, 0.7152, 0.0722])
-                .map(|(channel, weight)| channel * weight)
-                .sum::<f32>()
-        };
-        let (a, b) = (lift(fore), lift(back));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
+    /// Every look, for the checks that have to hold for all of them.
     fn every_theme() -> Vec<(Theme, Tokens)> {
         [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper]
             .into_iter()
@@ -1116,6 +1183,11 @@ mod tests {
                     ("surface", t.surface),
                     ("raised", t.raised),
                     ("button", t.button),
+                    // The two faces a pointer actually puts under text. They
+                    // were untested, which is how a hover fill bright enough
+                    // to drop secondary labels to 2.8:1 shipped.
+                    ("button_hover", t.button_hover),
+                    ("button_active", t.button_active),
                 ] {
                     let ratio = contrast(ink, back);
                     assert!(
@@ -1125,6 +1197,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every look's well is visibly recessed from its surface.
+    ///
+    /// This was a Modern-only assertion, so Retro - the look documented as
+    /// needing the deepest recess - sat at 1.03:1 and passed CI. The step is
+    /// solved per look now; this checks the result rather than the input.
+    #[test]
+    fn every_look_recesses_its_well_from_the_surface() {
+        for (theme, t) in every_theme() {
+            let ratio = contrast(t.surface, t.well);
+            assert!(
+                ratio > 1.05,
+                "{theme:?} well is {ratio:.3}:1 from its surface - invisible"
+            );
+        }
+    }
+
+    /// The destructive button's label clears its own fill, at rest and hovered.
+    ///
+    /// White on `BROKEN` is 3.12:1 and the old hover brightened it further, so
+    /// every destructive label was under the bar. The ink is chosen against the
+    /// fill now, and hover darkens.
+    #[test]
+    fn a_danger_button_writes_in_a_colour_its_fill_respects() {
+        for (theme, t) in every_theme() {
+            // The same loop `danger` runs, so what is asserted is the rule it
+            // applies rather than a copy of its arithmetic.
+            let mut fill = t.bad;
+            while contrast(Color32::WHITE, fill) < 4.8 && fill.r() > 24 {
+                fill = fill.linear_multiply(0.92);
+            }
+            for (state, face) in [("at rest", fill), ("hovered", fill.linear_multiply(0.88))] {
+                let ratio = contrast(Color32::WHITE, face);
+                assert!(
+                    ratio > 4.5,
+                    "{theme:?} danger label {state} is only {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// The status lights are the tokens', not a second hard-coded set.
+    ///
+    /// `tones()` used to re-derive them from `dark_mode`, which cannot know
+    /// that Plain's ground needs a brighter red - so Plain shipped two
+    /// different "broken" colours, and the one used on the host-key warning was
+    /// the one that failed contrast.
+    #[test]
+    fn the_status_lights_come_from_the_tokens() {
+        let ui_ctx = Context::default();
+        let mut output = ui_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            },
+            |ui| {
+                for (theme, t) in every_theme() {
+                    let style = style_for(theme, 14.0);
+                    ui.set_style(style);
+                    let (good, warn, bad, muted) = tones(ui);
+                    assert_eq!((good, warn, bad), (t.good, t.warn, t.bad), "{theme:?}");
+                    assert_eq!(muted, t.muted, "{theme:?}");
+                }
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    /// The four looks do not all wear the same corner radius.
+    ///
+    /// `paint()` used to overwrite whatever `dress` had set with Modern's 11/9,
+    /// so the per-look shapes were dead code and four palettes read as four
+    /// recolourings. This pins the property that was silently lost.
+    #[test]
+    fn each_look_brings_its_own_shape() {
+        let radii: Vec<u8> = every_theme()
+            .iter()
+            .map(|(theme, _)| style_for(*theme, 14.0).visuals.window_corner_radius.nw)
+            .collect();
+        let unique: std::collections::HashSet<u8> = radii.iter().copied().collect();
+        assert!(
+            unique.len() >= 3,
+            "the looks share almost the same corner radius: {radii:?}"
+        );
     }
 
     #[test]
