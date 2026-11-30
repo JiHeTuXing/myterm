@@ -25,12 +25,24 @@ rm -rf "$PKG_ROOT"
 mkdir -p "$PKG_ROOT/DEBIAN" \
          "$PKG_ROOT/usr/bin" \
          "$PKG_ROOT/usr/share/applications" \
-         "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps" \
          "$PKG_ROOT/usr/share/doc/myterm"
 
 install -m 755 "$BIN" "$PKG_ROOT/usr/bin/myterm"
 install -m 644 packaging/myterm.desktop "$PKG_ROOT/usr/share/applications/myterm.desktop"
-install -m 644 assets/icon.png "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/myterm.png"
+
+# Every size the hicolor theme asks for, not only the largest.
+#
+# Installed as one 256px file, the desktop scaled it down itself, and its
+# scaler is a box filter: at 16px the chevron and the cursor merged. The
+# application draws each size from the master that suits it - including a 16px
+# master drawn at 16 - so installing them all is what keeps the menu entry
+# sharp.
+if [ -f build/render_icons.py ]; then
+  python3 build/render_icons.py "$PKG_ROOT/usr/share/icons/hicolor"
+else
+  mkdir -p "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps"
+  install -m 644 assets/icon.png "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/myterm.png"
+fi
 install -m 644 LICENSE "$PKG_ROOT/usr/share/doc/myterm/LICENSE"
 install -m 644 README-build.md "$PKG_ROOT/usr/share/doc/myterm/README.md"
 install -m 644 NOTICE "$PKG_ROOT/usr/share/doc/myterm/NOTICE"

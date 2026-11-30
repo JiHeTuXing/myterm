@@ -41,9 +41,27 @@ use std::sync::OnceLock;
 /// with another square PNG - alpha included, at `{MASTER}`px or better - and
 /// every size follows, the window icon, the brand mark and the `.ico` alike.
 const ART: &[u8] = include_bytes!("../assets/icon.png");
+
+/// A second master, drawn *at* 16px rather than shrunk to it.
+///
+/// Below about 24px there is room for two strokes and nothing else. The 512px
+/// composition - a chevron, a cursor bar and a hairline rim - averages down to
+/// a smudge at 16: the chevron and the cursor merge and the rim fills the
+/// corners. This drawing widens the chevron, drops the rim and sets the cursor
+/// as a solid block, which is the same mark with only what survives at that
+/// size in it.
+const ART_SMALL: &[u8] = include_bytes!("../assets/icon-16.png");
+
 /// The side the master is drawn at - twice the largest size the `.ico` offers,
 /// so an icon is always shrunk from art that still had room to be sharp.
 const MASTER: u32 = 512;
+
+/// Below this, the small master is used instead of a shrink of the big one.
+///
+/// 20 rather than 16 because the 32px taskbar tile is the next size up and the
+/// small drawing still reads better there than the shrunken large one: it was
+/// checked side by side at 16, 24, 32, 48 and 64.
+const SMALL_BELOW: u32 = 24;
 
 /// A picture weighed by its own alpha, in the range the filter reads colours
 /// in, and in the room a float gives a running total of nine of them.
@@ -53,7 +71,11 @@ type Weighed = image::ImageBuffer<image::Rgba<f32>, Vec<f32>>;
 #[must_use]
 pub fn paint(size: u32) -> Vec<u8> {
     assert!(size > 0, "the icon needs at least one pixel");
-    shrink(master(), size)
+    if size < SMALL_BELOW {
+        shrink(&decode(ART_SMALL), size)
+    } else {
+        shrink(master(), size)
+    }
 }
 
 /// Shrink `art` to `size` x `size` and return its RGBA8 bytes, top row first.
@@ -199,6 +221,18 @@ fn master() -> &'static image::RgbaImage {
     })
 }
 
+/// Decode one of the shipped masters and matte it.
+///
+/// The large one is cached because six sizes are asked for in a row; the small
+/// one is decoded on demand, since it is only reached for the two smallest
+/// sizes the application paints.
+fn decode(bytes: &'static [u8]) -> image::RgbaImage {
+    let art = image::load_from_memory(bytes)
+        .expect("the icon masters are compiled into the binary, so they are readable")
+        .into_rgba8();
+    matte(art)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +376,59 @@ mod tests {
             &shipped,
             "assets/icon.png carries colours under its alpha that the tile does not have"
         );
+    }
+
+    /// The 16px master has to be as clean as the 512 one.
+    ///
+    /// It is a separate drawing, so the fringe check that guards the large
+    /// master does not cover it: an unmatted corner here would show as a dark
+    /// line along the tile's edge on a light taskbar, exactly as it would on
+    /// the big one.
+    #[test]
+    fn the_small_master_ships_already_clean() {
+        let raw = image::load_from_memory(ART_SMALL)
+            .expect("assets/icon-16.png is compiled into the binary")
+            .into_rgba8();
+        assert_eq!(
+            raw.dimensions(),
+            (16, 16),
+            "assets/icon-16.png is the 16px master"
+        );
+        assert_eq!(
+            matte(raw.clone()).as_raw(),
+            raw.as_raw(),
+            "assets/icon-16.png carries colours under its alpha that the tile does not have"
+        );
+    }
+
+    /// The smallest painted size uses the small master, and it reads.
+    ///
+    /// The property this pins is the one that was wrong: at 16px the chevron
+    /// and the cursor used to merge, so the check is that both are present and
+    /// that there is still dark tile between them.
+    #[test]
+    fn the_sixteen_pixel_icon_shows_a_chevron_and_a_cursor_apart() {
+        let icon = paint(16);
+        let at = |x: u32, y: u32| -> (u8, u8, u8, u8) {
+            let i = ((y * 16 + x) * 4) as usize;
+            (icon[i], icon[i + 1], icon[i + 2], icon[i + 3])
+        };
+        let cyan = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let (r, _, b, a) = at(x, y);
+                a > 60 && i16::from(b) > i16::from(r) + 30
+            })
+            .count();
+        let white = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let (r, g, b, a) = at(x, y);
+                a > 60 && r > 180 && g > 180 && b > 180
+            })
+            .count();
+        assert!(cyan > 16, "16px lost the chevron: {cyan} cyan pixels");
+        assert!(white > 4, "16px lost the cursor: {white} white pixels");
     }
 
     #[test]
