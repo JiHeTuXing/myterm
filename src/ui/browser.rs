@@ -1523,7 +1523,9 @@ impl Browser {
                     if !field.has_focus() {
                         field.request_focus();
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // Scoped to this field, like every other prompt: a bare
+                    // read took an Enter meant for whatever was drawn on top.
+                    if field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         ok = true;
                     }
                 });

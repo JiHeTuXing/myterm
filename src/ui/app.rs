@@ -555,6 +555,9 @@ pub struct App {
     /// bookmarks inside it. Deleting one takes every session under it with no
     /// undo, so it asks first.
     confirm_folder_delete: Option<(String, usize)>,
+    /// A restart asked for by a view's notice while a sibling view is still
+    /// running. The restart is per-tab, so it would hang up the sibling too.
+    confirm_restart_tab: Option<usize>,
     /// A password typed at a prompt, waiting for the connection it was typed
     /// for to actually come up.
     ///
@@ -562,7 +565,7 @@ pub struct App {
     /// first typo was written over a password that worked, and the next launch
     /// dialled with the wrong one. The bookmark is only updated once the
     /// transport is running.
-    pending_password: Option<(Session, String)>,
+    pending_password: Option<(u64, Session, String)>,
     name_prompt: Option<NamePrompt>,
     workspace_runner: Option<WorkspaceRunner>,
     show_settings: bool,
@@ -713,6 +716,7 @@ impl App {
             editor_origin: None,
             confirm_close: None,
             confirm_folder_delete: None,
+            confirm_restart_tab: None,
             pending_password: None,
             name_prompt: None,
             workspace_runner: None,
@@ -1088,6 +1092,11 @@ impl App {
             return;
         }
         view.wants_shell = false;
+        // Idempotent: a second caller must not replace a running shell, which
+        // would strand the first one with no way to be typed into.
+        if view.backend.lock().unwrap().is_some() {
+            return;
+        }
         let shell = tab.session.local_shell.clone();
         let (cols, rows) = (tab.session.cols, tab.session.rows);
         let handles = PaneHandles {
@@ -1157,35 +1166,20 @@ impl App {
     /// share: two views onto one pty would show the same screen twice, which
     /// is not what a split is for.
     fn start_local(&mut self, index: usize) {
-        let Some(tab) = self.tabs.get_mut(index) else {
-            return;
+        let count = match self.tabs.get(index) {
+            Some(tab) => tab.panes.len(),
+            None => return,
         };
-        let shell = tab.session.local_shell.clone();
-        let cols = tab.session.cols;
-        let rows = tab.session.rows;
-        let Some(ctx) = self.ctx.clone() else { return };
-        let handles: Vec<PaneHandles> = tab
-            .panes
-            .iter()
-            .map(|pane| PaneHandles {
-                emu: pane.emu.clone(),
-                backend: pane.backend.clone(),
-                status: pane.status.clone(),
-            })
-            .collect();
-        for pane in &handles {
-            let sink = Self::sink_for_handles(pane, ctx.clone());
-            match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
-                Ok(handle) => {
-                    *pane.backend.lock().unwrap() = Some(Backend::Local(handle));
-                    *pane.status.lock().unwrap() = Status::Running;
-                }
-                Err(err) => {
-                    *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
-                }
-            }
+        // One path for every view, so `wants_shell` is cleared in exactly one
+        // place. This used to spawn the shells itself and leave the flag set,
+        // and `pump_panes` - which now also handles local tabs - spawned a
+        // second shell for every view on the next frame. The first pty's
+        // output thread kept reading, so that shell lived on with nothing
+        // able to type into it and its output going to the same screen: one
+        // leaked process, thread and fd per view, per launch.
+        for pane in 0..count {
+            self.start_local_pane(index, pane);
         }
-        ctx.request_repaint();
     }
 
     /// What is on screen right now, in the shape [`session_state`] keeps.
@@ -2703,8 +2697,13 @@ impl App {
             // session is the password that works - this is the first moment
             // that is known to be true, and the reason the save waited.
             if alive {
-                if let Some((wanted, _)) = &pending_password {
-                    if Store::is_same_endpoint(wanted, &tab.session) {
+                // Only the tab that asked. Scanning every tab meant a second
+                // connection to the same host - common: two tabs on one machine
+                // - counted as success the moment it was alive, so a password
+                // typed for a *failing* connection was saved and overwrote one
+                // that worked.
+                if let Some((uid, _, _)) = &pending_password {
+                    if tab.panes.first().is_some_and(|pane| pane.uid == *uid) {
                         password_landed = true;
                     }
                 }
@@ -2723,12 +2722,18 @@ impl App {
                 }
             }
         }
-        if let Some((wanted, secret)) = pending_password {
+        if let Some((uid, wanted, secret)) = pending_password {
+            // A tab that closed, or whose connection failed, drops the secret:
+            // keeping it meant a later successful connection to the same host
+            // could still land it.
+            let still_dialling = self
+                .tabs
+                .iter()
+                .any(|tab| tab.panes.first().is_some_and(|pane| pane.uid == uid) && !tab.is_live());
             if password_landed {
                 self.remember_password(&wanted, &secret);
-            } else {
-                // Still dialling, or the tab is gone: keep waiting.
-                self.pending_password = Some((wanted, secret));
+            } else if still_dialling {
+                self.pending_password = Some((uid, wanted, secret));
             }
         }
         ended
@@ -4238,6 +4243,10 @@ impl App {
                     .sessions
                     .iter()
                     .position(|saved| saved.name == session.name && saved.host == session.host);
+                // The origin is what the save looks up. Without it the save
+                // branch sees `None` and pushes a copy, so editing a session
+                // from its tab added a duplicate every time.
+                self.editor_origin = Some(session.clone());
                 self.editor = Some(
                     dialogs::SessionEditor::new(session, t!("Session properties"))
                         .with_store_passwords(self.store.config.store_passwords),
@@ -4617,7 +4626,11 @@ impl App {
             .lock()
             .unwrap()
             .clone();
-        let notice = closed_notice(ui, &status, false);
+        // Whether this is a local tab decides the wording: a shell that exits
+        // is a courtesy, a peer that hangs up is not, and the two were being
+        // reported identically.
+        let local = self.tabs[index].session.protocol == Protocol::Local;
+        let notice = closed_notice(ui, &status, local);
         let focused = self.tabs[index].focused == pane;
         // How many views the tab shows decides whether this one is marked out
         // as one view among several, with a chip that closes just this view.
@@ -4770,7 +4783,20 @@ impl App {
             self.zoom_font(zoom_request);
         }
         if out.restart {
-            self.restart_tab(index);
+            // The notice is per view, the restart is per tab: a sibling that is
+            // still running would be hung up and its screen cleared too. Ask
+            // when there is something to lose.
+            let siblings_alive = self.tabs[index]
+                .panes
+                .iter()
+                .enumerate()
+                .any(|(other, view)| other != pane && view.status.lock().unwrap().is_live());
+            if siblings_alive {
+                self.active = index;
+                self.confirm_restart_tab = Some(index);
+            } else {
+                self.restart_tab(index);
+            }
         }
     }
 
@@ -5641,6 +5667,7 @@ impl App {
                 self.pending_ui(ui);
                 self.confirm_close_ui(ui);
                 self.confirm_folder_delete_ui(ui);
+                self.confirm_restart_ui(ui);
                 self.workspace_runner_ui(ui);
 
                 if self.show_settings {
@@ -6136,7 +6163,12 @@ impl App {
                             .into(),
                     );
                 }
-                match self.editor_origin.take() {
+                match self.editor_origin.take().or_else(|| {
+                    // A caller that only knows the index (the tab menu did) can
+                    // still name the record.
+                    self.editor_index
+                        .and_then(|i| self.store.sessions.get(i).cloned())
+                }) {
                     Some(origin) => {
                         // Found by identity, not by the index it had when the
                         // editor opened: the list can change underneath it, and
@@ -6163,6 +6195,9 @@ impl App {
             dialogs::EditorOutcome::Cancel => {
                 self.editor = None;
                 self.editor_index = None;
+                // Left behind, the origin made the *next* save - of a different
+                // session - look up this one and overwrite it.
+                self.editor_origin = None;
             }
         }
     }
@@ -6191,7 +6226,10 @@ impl App {
                     if !field.has_focus() {
                         field.request_focus();
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // Scoped to this field: `ui.input` is the whole frame's
+                    // event list, so a bare read also fired for an Enter meant
+                    // for a dialog drawn over this one.
+                    if field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         ok = true;
                     }
                 });
@@ -6281,8 +6319,11 @@ impl App {
                                 && tab.session.port == *port
                                 && &tab.session.username == username
                         }) {
-                            self.pending_password =
-                                Some((tab.session.clone(), secret.clone()));
+                            self.pending_password = Some((
+                                tab.panes[0].uid,
+                                tab.session.clone(),
+                                secret.clone(),
+                            ));
                         }
                     }
                 }
@@ -6314,6 +6355,56 @@ impl App {
         }
         saved.password = secret.to_string();
         self.dirty = true;
+    }
+
+    /// Ask before a restart takes the tab's other views down with it.
+    fn confirm_restart_ui(&mut self, ui: &mut Ui) {
+        let Some(index) = self.confirm_restart_tab else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+        let mut open = true;
+        let window = egui::Window::new(tl!("Restart this tab?"))
+            .id(egui::Id::new("confirm-restart"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(340.0);
+                ui.label(
+                    egui::RichText::new(t!(
+                        "The other views in this tab are still running. Restarting reconnects them too, and clears their screens."
+                    ))
+                    .size(11.5),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, t!("Restart")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(tl!("Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if decision.is_none()
+            && window
+                .as_ref()
+                .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
+        {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.confirm_restart_tab = None;
+                self.restart_tab(index);
+            }
+            Some(false) => self.confirm_restart_tab = None,
+            None if !open => self.confirm_restart_tab = None,
+            None => {}
+        }
     }
 
     /// Ask before a folder takes its bookmarks with it.
@@ -6930,6 +7021,7 @@ mod tests {
             editor_origin: None,
             confirm_close: None,
             confirm_folder_delete: None,
+            confirm_restart_tab: None,
             pending_password: None,
             name_prompt: None,
             workspace_runner: None,
@@ -7180,14 +7272,13 @@ mod tests {
         let wanted = app.store.sessions[0].clone();
 
         // What the prompt does: hold it, do not store it.
-        app.pending_password = Some((wanted.clone(), "typed".into()));
+        let index = app.new_tab(wanted.clone());
+        app.pending_password = Some((app.tabs[index].panes[0].uid, wanted.clone(), "typed".into()));
         assert!(
             app.store.sessions[0].password.is_empty(),
             "nothing is written while the connection is still dialling"
         );
 
-        // A tab for that session whose transport is up lands it.
-        let index = app.new_tab(wanted.clone());
         *app.tabs[index].conn.lock().unwrap() = Some(crate::ssh::client::Connection::test_dead());
         // `test_dead` is not alive; use the poll path only for the "still
         // waiting" half here, then land it through the same call the UI makes.
@@ -7321,6 +7412,45 @@ mod tests {
                 "pane {pane} has no local backend"
             );
         }
+    }
+
+    /// Opening a local tab starts exactly one shell, not two.
+    ///
+    /// `start_local` used to spawn the ptys itself without clearing
+    /// `wants_shell`, and `pump_panes` - which now handles local tabs too -
+    /// spawned a second one for every view on the next frame. The first shell
+    /// could not be typed into and never died: its pty reader kept the master
+    /// open, so the process, its thread and the fd all leaked, and its output
+    /// still went to the same screen.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_tab_starts_one_shell_per_view_no_matter_how_often_it_is_pumped() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Local);
+        session.local_shell = "/bin/sh".into();
+        app.launch(session);
+
+        fn starts(app: &App) -> usize {
+            app.tabs[0]
+                .panes
+                .iter()
+                .filter(|pane| pane.backend.lock().unwrap().is_some())
+                .count()
+        }
+        assert_eq!(starts(&app), 1, "launch starts the first view");
+
+        // What the next frames do.
+        app.pump_panes();
+        assert_eq!(starts(&app), 1, "a pump must not start a second shell");
+        app.pump_panes();
+        assert_eq!(starts(&app), 1, "still one after another frame");
+
+        // And a split gets its own, without touching the first.
+        app.split_tab(0, false);
+        app.pump_panes();
+        assert_eq!(starts(&app), 2, "the split view gets a shell of its own");
+        app.pump_panes();
+        assert_eq!(starts(&app), 2, "and is not duplicated either");
     }
 
     /// The session list has to be on screen before a tab exists.

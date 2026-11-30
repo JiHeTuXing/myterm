@@ -1257,6 +1257,12 @@ impl Store {
 
     pub fn delete_folder(&mut self, folder: &str) {
         let folder = folder.trim_matches('/');
+        // An empty path means the root. `delete_folder("")` would otherwise
+        // match every top-level session and take all of them - reachable only
+        // by a future caller today, which is exactly when it would be missed.
+        if folder.is_empty() {
+            return;
+        }
         self.sessions.retain(|s| {
             let f = s.folder.trim_matches('/');
             !(f == folder || f.starts_with(&format!("{folder}/")))
