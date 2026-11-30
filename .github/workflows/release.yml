@@ -3,9 +3,12 @@ name: release
 on:
   workflow_dispatch:
   push:
+    # `lite` used to be a second release branch, which let the two drift apart
+    # and produced artefacts whose tag named the other branch. Everything lands
+    # on `main` now; a push to any other branch still gets its tests through
+    # pull requests.
     branches:
       - main
-      - lite
     tags:
       - "v*"
 
@@ -140,8 +143,13 @@ jobs:
             upload_url="$(echo "$release" \
               | grep -o 'https://uploads.github.com[^"]*assets{?name,label}' | head -1)"
           else
-            body="$(printf '{"tag_name":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64)."}' \
-              "$tag" "$version" "$GITHUB_RUN_NUMBER")"
+            # `target_commitish` is not optional: without it the release is
+            # created against the repository's default branch, so the tag
+            # pointed at `main` while the artefacts were built from `lite` -
+            # the download and the source it claims to come from disagreed.
+            # Pin the tag to the commit this run actually built.
+            body="$(printf '{"tag_name":"%s","target_commitish":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64)."}' \
+              "$tag" "$GITHUB_SHA" "$version" "$GITHUB_RUN_NUMBER")"
             created="$(curl -sS -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \

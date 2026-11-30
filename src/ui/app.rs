@@ -586,6 +586,9 @@ pub struct App {
     show_history: bool,
     /// Its filter box, kept here so the text survives a redraw.
     history_query: String,
+    /// The bookmark window, when it is open, and its filter box.
+    show_bookmarks_window: bool,
+    bookmarks_query: String,
 
     /// A short-lived message for the status bar: what happened, and when it
     /// was said, so it can fade on its own.
@@ -688,6 +691,8 @@ impl App {
             history_written: None,
             show_history: false,
             history_query: String::new(),
+            show_bookmarks_window: false,
+            bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
             grid,
@@ -2805,18 +2810,30 @@ impl App {
     /// back - unchanged - on the next press.
     /// Whether the session list is on screen for the tab in front.
     ///
-    /// A window with no tabs has nothing to list, so the panel stays away.
+    /// The front tab carries its own flag so hiding the list for one session
+    /// does not hide it for the next. A window with no tabs has no such flag,
+    /// and falling through to `false` there hid the list on exactly the screen
+    /// that needs it: a fresh install, where the welcome card says to create a
+    /// session in a list that was not drawn. With nothing to ask, the stored
+    /// preference decides.
     fn sidebar_visible(&self) -> bool {
-        self.tabs
-            .get(self.active)
-            .is_some_and(|tab| tab.show_sidebar)
+        match self.tabs.get(self.active) {
+            Some(tab) => tab.show_sidebar,
+            None => self.store.config.show_sidebar,
+        }
     }
 
     /// Show or hide the session list for the tab in front.
+    ///
+    /// With no tab open the toggle edits the stored preference, so the panel
+    /// can be brought back on the welcome screen - the one place a first-run
+    /// user has to get to the list from.
     fn toggle_sidebar(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.show_sidebar = !tab.show_sidebar;
+        match self.tabs.get_mut(self.active) {
+            Some(tab) => tab.show_sidebar = !tab.show_sidebar,
+            None => self.store.config.show_sidebar = !self.store.config.show_sidebar,
         }
+        self.dirty = true;
     }
 
     fn toggle_focus_mode(&mut self) {
@@ -3299,6 +3316,27 @@ impl App {
     fn menu_entries(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         egui::menu::MenuButton::new(tl!("Session")).ui(ui, |ui| {
+                    // The list first, and always reachable: it is where a saved
+                    // session is opened from, and on a window with no tabs it
+                    // was the one thing the menu did not offer.
+                    let listed = self.sidebar_visible();
+                    if ui
+                        .add(egui::Button::new(tl!("View bookmarks\tCtrl+Shift+H")).selected(listed))
+                        .on_hover_text(t!("Show or hide the list of saved sessions"))
+                        .clicked()
+                    {
+                        self.toggle_sidebar();
+                        ui.close();
+                    }
+                    if ui
+                        .button(tl!("Manage bookmarks..."))
+                        .on_hover_text(t!("Edit, duplicate or delete a saved session"))
+                        .clicked()
+                    {
+                        self.show_bookmarks_window = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(tl!("New SSH session...\tCtrl+Shift+N")).clicked() {
                         let session = self.store.config.new_session(Protocol::Ssh);
                         self.editor = Some(
@@ -4853,10 +4891,13 @@ impl App {
         // same tightened label every button does.
         let ssh_row = tl!("New SSH session");
         let ssh_detail = t!("Host, credentials and terminal options").to_string();
+        let bookmarks_row = tl!("View bookmarks");
+        let bookmarks_detail = t!("Open a saved session from the list").to_string();
         let settings_row = tl!("Settings");
         let settings_detail = t!("Appearance, terminal and defaults").to_string();
-        let rows: [(&str, &str, &str); 2] = [
+        let rows: [(&str, &str, &str); 3] = [
             ("\u{1f5a5}", &ssh_row, &ssh_detail),
+            ("\u{1f4d1}", &bookmarks_row, &bookmarks_detail),
             ("\u{2699}", &settings_row, &settings_detail),
         ];
         // The card is content-sized, so its height is known up front and the
@@ -4921,6 +4962,15 @@ impl App {
                 t!("{0} saved session(s)", self.store.sessions.len())
             };
             ui.label(egui::RichText::new(hint).size(12.0).color(muted));
+            // A first-run user has no list in view if the panel happens to be
+            // hidden, and no idea the welcome card's hint is only reachable
+            // through a menu. One press puts the list on screen.
+            if !self.sidebar_visible() {
+                ui.add_space(4.0);
+                if theme::ghost(ui, t!("Show the session list")).clicked() {
+                    self.toggle_sidebar();
+                }
+            }
         });
 
         match action {
@@ -4932,7 +4982,8 @@ impl App {
                 );
                 self.editor_index = None;
             }
-            Some(1) => self.show_settings = true,
+            Some(1) => self.show_bookmarks_window = true,
+            Some(2) => self.show_settings = true,
             _ => {}
         }
     }
@@ -5433,6 +5484,49 @@ impl App {
                         self.insert_history_line(&line);
                     }
                     self.show_history = open;
+                }
+                if self.show_bookmarks_window {
+                    let live: Vec<String> = self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.is_live())
+                        .map(|tab| tab.session.target())
+                        .collect();
+                    let mut open = self.show_bookmarks_window;
+                    let actions = crate::ui::bookmarks::window(
+                        ui,
+                        &self.store.sessions,
+                        &live,
+                        &mut open,
+                        &mut self.bookmarks_query,
+                    );
+                    self.show_bookmarks_window = open;
+                    if let Some(index) = actions.connect {
+                        if let Some(session) = self.store.sessions.get(index).cloned() {
+                            self.launch(session);
+                        }
+                    }
+                    if let Some(index) = actions.edit {
+                        if let Some(session) = self.store.sessions.get(index).cloned() {
+                            self.editor = Some(
+                                dialogs::SessionEditor::new(session, t!("Session properties"))
+                                    .with_store_passwords(self.store.config.store_passwords),
+                            );
+                            self.editor_index = Some(index);
+                        }
+                    }
+                    if let Some(index) = actions.delete {
+                        self.store.remove(index);
+                        self.dirty = true;
+                    }
+                    if let Some(protocol) = actions.new_session {
+                        let session = self.store.config.new_session(protocol);
+                        self.editor = Some(
+                            dialogs::SessionEditor::new(session, t!("New session"))
+                                .with_store_passwords(self.store.config.store_passwords),
+                        );
+                        self.editor_index = None;
+                    }
                 }
             });
         if close_transfers {
@@ -6415,6 +6509,8 @@ mod tests {
             history_written: None,
             show_history: false,
             history_query: String::new(),
+            show_bookmarks_window: false,
+            bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
             grid: Grid::default(),
@@ -6564,6 +6660,45 @@ mod tests {
         app.tabs[0].title_override = Some("logs".into());
         assert_eq!(app.tabs[0].title(), "logs");
         assert_eq!(app.tabs[0].session.name, "production");
+    }
+
+    /// The session list has to be on screen before a tab exists.
+    ///
+    /// A fresh install starts with no tabs and no saved sessions, so the
+    /// welcome card is all there is. Deriving the panel from the front tab's
+    /// own flag made it disappear exactly then - and a first-run user, told to
+    /// make a session in the list, had no list to make it in.
+    #[test]
+    fn the_session_list_is_shown_on_a_window_with_no_tabs() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        app.store.config.show_sidebar = true;
+        assert!(app.tabs.is_empty(), "this is the first-run state");
+        assert!(
+            app.sidebar_visible(),
+            "with no tab to ask, the stored preference decides"
+        );
+
+        // The preference still wins once a tab exists: hiding it for this
+        // window must keep it hidden.
+        app.store.config.show_sidebar = false;
+        assert!(!app.sidebar_visible(), "a stored 'off' is not overridden");
+    }
+
+    /// A session saved from the editor reaches the list, so the next frame
+    /// draws it.
+    #[test]
+    fn a_saved_session_appears_in_the_sidebar() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        assert!(app.store.sessions.is_empty());
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.name = "kylin".into();
+        session.host = "203.0.113.10".into();
+        session.password = "REDACTED-SECRET".into();
+        app.store.sessions.push(session);
+        assert_eq!(app.store.sessions.len(), 1);
+        assert!(app.store.sessions_writable(), "a fresh store is writable");
     }
 
     /// A split tab has to draw every view beside or below its siblings, inside

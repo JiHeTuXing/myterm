@@ -3,12 +3,14 @@
 //! * [`app`] - the `eframe::App` shell that owns tabs, modals and the runtime.
 //! * [`terminal`] - the VT100 widget.
 //! * [`sidebar`] - the session tree.
+//! * [`bookmarks`] - every saved session as one flat, searchable list.
 //! * [`browser`] - the dual-pane SFTP / local file browser.
 //! * [`dialogs`] - session properties, credentials, host keys, settings.
 //! * [`properties`] - what one file is, and its permission bits.
 //! * [`theme`] - the design tokens every panel paints with.
 
 pub mod app;
+pub mod bookmarks;
 pub mod browser;
 pub mod caption;
 pub mod dialogs;

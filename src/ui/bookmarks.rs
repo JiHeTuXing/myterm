@@ -1,0 +1,182 @@
+//! The bookmark window: one list of every saved session, with the actions the
+//! sidebar offers but reachable without hunting for a row.
+//!
+//! The sidebar already lists the sessions, so why a second window? Because a
+//! user who has just saved a session and closed its tab has nowhere to see it
+//! if the panel is hidden - and "I saved it, where did it go" is the whole
+//! complaint this window answers. It also gives a plain, sortable view for a
+//! long list where the tree's folders get in the way.
+
+use egui::{RichText, ScrollArea, Vec2};
+
+use crate::config::{Protocol, Session};
+use crate::i18n::tr;
+use crate::ui::theme;
+use crate::{t, tl};
+use crate::util::fuzzy_match;
+
+/// What the user asked for. The app turns these into state changes.
+#[derive(Debug, Default)]
+pub struct Actions {
+    pub connect: Option<usize>,
+    pub edit: Option<usize>,
+    pub delete: Option<usize>,
+    pub new_session: Option<Protocol>,
+    /// The window's close box, or `Esc`.
+    pub close: bool,
+}
+
+/// Draw the bookmark window.
+///
+/// `open` is the app's flag: clearing it from the close box has to survive the
+/// frame, so it is edited in place rather than rebuilt every pass.
+pub fn window(
+    ui: &mut egui::Ui,
+    sessions: &[Session],
+    live: &[String],
+    open: &mut bool,
+    query: &mut String,
+) -> Actions {
+    let mut actions = Actions::default();
+    let mut shown_open = *open;
+
+    egui::Window::new(tl!("Bookmarks"))
+        .id(egui::Id::new("bookmarks"))
+        .open(&mut shown_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(Vec2::new(560.0, 440.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .title_frame(theme::title_frame(ui))
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    theme::field(query)
+                        .hint_text(t!("\u{2315} Search bookmarks"))
+                        .desired_width(ui.available_width() - 120.0),
+                );
+                let count = sessions.len();
+                ui.label(
+                    RichText::new(tl!("{0} saved", count))
+                        .size(11.0)
+                        .color(theme::muted(ui)),
+                );
+                if theme::ghost(ui, t!("+ New")).clicked() {
+                    actions.new_session = Some(Protocol::Ssh);
+                }
+            });
+            ui.add_space(6.0);
+
+            let needle = query.trim();
+            let rows: Vec<(usize, &Session)> = sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| {
+                    needle.is_empty()
+                        || fuzzy_match(&session.name, needle)
+                        || fuzzy_match(&session.host, needle)
+                        || fuzzy_match(&session.username, needle)
+                        || fuzzy_match(&session.folder, needle)
+                })
+                .collect();
+
+            if rows.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if sessions.is_empty() {
+                            t!("No saved bookmarks yet")
+                        } else {
+                            t!("No bookmark matches that")
+                        })
+                        .size(12.0)
+                        .color(theme::muted(ui)),
+                    );
+                    if sessions.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(t!(
+                                "Use Session > New SSH session to save one, and it will be listed here."
+                            ))
+                            .size(11.0)
+                            .color(theme::muted(ui)),
+                        );
+                    }
+                });
+                return;
+            }
+
+            let (accent, muted) = (theme::accent(ui), theme::muted(ui));
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (index, session) in rows {
+                        let on = live.iter().any(|target| *target == session.target());
+                        theme::card_with(ui, 10).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(session.protocol.icon())
+                                        .size(13.0)
+                                        .color(if on { accent } else { muted }),
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(session.title())
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ui.visuals().text_color()),
+                                    );
+                                    // The address is the row's real identity: a
+                                    // list of three sessions called "服务器" is
+                                    // told apart by where they point.
+                                    let place = if session.host.is_empty() {
+                                        tr(session.protocol.label()).to_string()
+                                    } else {
+                                        format!(
+                                            "{}@{}:{}",
+                                            session.username, session.host, session.port
+                                        )
+                                    };
+                                    let detail = if session.folder.is_empty() {
+                                        place
+                                    } else {
+                                        format!("{} \u{00b7} {}", session.folder, place)
+                                    };
+                                    ui.label(
+                                        RichText::new(detail).size(11.0).color(muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button(t!("Delete")).clicked() {
+                                            actions.delete = Some(index);
+                                        }
+                                        if ui.small_button(t!("Edit")).clicked() {
+                                            actions.edit = Some(index);
+                                        }
+                                        if theme::primary(ui, t!("Connect")).clicked() {
+                                            actions.connect = Some(index);
+                                        }
+                                        if on {
+                                            ui.label(
+                                                RichText::new(t!("live"))
+                                                    .size(10.0)
+                                                    .color(accent),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+
+    if !shown_open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.close = true;
+    }
+    *open = shown_open && !actions.close;
+    actions
+}
