@@ -133,9 +133,21 @@ jobs:
           tag="v${version}-build.${GITHUB_RUN_NUMBER}"
           echo "files to publish:"
           ls -lh dist
+          # The version used to sit at 0.8.0 across seven builds, because the
+          # only signal it had was the run number in the tag. Warn - do not
+          # fail - when this version has been released before: a re-run after a
+          # flaky runner is legitimate, and blocking it would be worse than a
+          # warning. What matters is that somebody is told.
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          seen="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${api}/releases?per_page=100" \
+            | grep -o "\"tag_name\":\"v${version}-build\\.[0-9]*\"" | wc -l)"
+          if [ "$seen" -gt 0 ]; then
+            echo "::warning title=Version not iterated::${version} has ${seen} earlier release(s). Bump version in Cargo.toml and Cargo.lock before shipping."
+          fi
           # `gh` is not guaranteed on the runner, so the API is called directly;
           # an exit code of 2 from a missing binary told us nothing useful.
-          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
           release="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "${api}/releases/tags/${tag}" || true)"

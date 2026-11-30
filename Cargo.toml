@@ -1,6 +1,6 @@
 [package]
 name = "myterm"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
 
