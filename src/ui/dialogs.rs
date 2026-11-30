@@ -526,6 +526,9 @@ pub fn challenge_dialog(
 ) -> Option<Reply> {
     let mut answer = None;
     let mut open = true;
+    // Which field should answer an Enter. Set while the body is drawn; the
+    // button row below reads it.
+    let mut field_id: Option<egui::Id> = None;
     let title = match challenge {
         Challenge::Password { host, .. } => t!("Password for {0}", host),
         Challenge::Passphrase { key, .. } => t!("Passphrase for {0}", key.display()),
@@ -551,14 +554,14 @@ pub fn challenge_dialog(
                     if *incorrect {
                         ui.label(RichText::new(tl!("Access denied, try again.")).color(bad));
                     }
-                    field(ui, &mut buffer.secret, false);
+                    field_id = Some(field(ui, &mut buffer.secret, false).id);
                 }
                 Challenge::Passphrase { key, incorrect } => {
                     ui.label(t!("The private key {0} is encrypted.", key.display()));
                     if *incorrect {
                         ui.label(RichText::new(tl!("Wrong passphrase.")).color(bad));
                     }
-                    field(ui, &mut buffer.secret, false);
+                    field_id = Some(field(ui, &mut buffer.secret, false).id);
                 }
                 Challenge::KeyboardInteractive {
                     name,
@@ -578,7 +581,11 @@ pub fn challenge_dialog(
                     for (index, prompt) in prompts.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(&prompt.text);
-                            field(ui, &mut buffer.responses[index], prompt.echo);
+                            let response = field(ui, &mut buffer.responses[index], prompt.echo);
+                            // The last field takes the Enter: a one-field
+                            // prompt is the common case and an Enter there has
+                            // to submit.
+                            field_id = Some(response.id);
                         });
                     }
                 }
@@ -586,9 +593,17 @@ pub fn challenge_dialog(
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if theme::primary(ui, t!("OK")).clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
+                // Enter is scoped to the secret field, not read from the frame.
+                //
+                // Read globally it fired even when the keyboard had moved to
+                // Cancel: the dialog answered OK on the very Enter that
+                // activated Cancel, and on the "try again" path the field still
+                // held the *previous wrong* secret, so cancelling re-submitted
+                // it.
+                let entered_in_field =
+                    field_id.is_some_and(|id| ui.memory(|m| m.has_focus(id)))
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if theme::primary(ui, t!("OK")).clicked() || entered_in_field {
                     answer = Some(match challenge {
                         Challenge::KeyboardInteractive { .. } => {
                             Reply::Responses(buffer.responses.clone())
@@ -607,7 +622,7 @@ pub fn challenge_dialog(
     answer
 }
 
-fn field(ui: &mut Ui, value: &mut String, echo: bool) {
+fn field(ui: &mut Ui, value: &mut String, echo: bool) -> egui::Response {
     let mut edit = theme::field(value).desired_width(220.0);
     if !echo {
         edit = edit.password(true);
@@ -618,6 +633,7 @@ fn field(ui: &mut Ui, value: &mut String, echo: bool) {
     if !response.has_focus() {
         response.request_focus();
     }
+    response
 }
 
 /// Answers collected for the current challenge.

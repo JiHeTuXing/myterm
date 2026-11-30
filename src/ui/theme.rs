@@ -996,6 +996,19 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize>
     picked
 }
 
+/// Whether Escape pressed this frame should close the window that owns `layer`.
+///
+/// `ui.input` is the frame's whole event list, not one widget's: read bare, an
+/// Escape typed into the terminal closed whichever non-modal window happened to
+/// be open behind it. A window answers Escape only when it is the top-most
+/// thing of its order, which is what the user is looking at when they press it.
+pub fn escape_closes(ui: &Ui, layer: egui::LayerId) -> bool {
+    ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && ui
+            .memory(|m| m.areas().top_layer_id(layer.order))
+            .is_some_and(|top| top == layer)
+}
+
 /// A hairline that separates two groups of widgets.
 pub fn hairline(ui: &mut Ui) {
     let color = border(ui);

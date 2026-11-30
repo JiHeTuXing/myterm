@@ -101,6 +101,12 @@ pub struct State {
     /// showing at all.
     pub pick: usize,
     pub suggesting: bool,
+    /// Whether the arrows have actually moved the pick since the list opened.
+    ///
+    /// Gating Tab and Enter on this is what keeps the drop-down from stealing
+    /// the shell's own completion: a list that merely *appeared* must not eat
+    /// the first Tab, or `cd Doc<Tab>` inserts history instead of completing.
+    pub pick_moved: bool,
     /// A suggestion picked this frame, to be written to the shell by the
     /// caller that owns the backend.
     pub apply: Option<String>,
@@ -134,6 +140,7 @@ impl Default for State {
             // Suggesting is the default; the setting turns it off.
             suggest: true,
             pick: 0,
+            pick_moved: false,
             suggesting: false,
             apply: None,
             show_marks: false,
@@ -323,6 +330,7 @@ fn take_suggestion_key(st: &mut State, event: &egui::Event) -> bool {
     match key {
         egui::Key::ArrowDown => {
             st.pick = st.pick.saturating_add(1) % crate::history::SUGGESTIONS;
+            st.pick_moved = true;
             true
         }
         egui::Key::ArrowUp => {
@@ -330,13 +338,14 @@ fn take_suggestion_key(st: &mut State, event: &egui::Event) -> bool {
                 .pick
                 .checked_sub(1)
                 .unwrap_or(crate::history::SUGGESTIONS - 1);
+            st.pick_moved = true;
             true
         }
         // Tab and Enter both take the highlighted line: Tab is what a shell's
         // own completion answers to, and Enter is what the eye expects after
         // walking a list. The command is inserted, not run - a second Enter
         // sends it, which is how every completion behaves.
-        egui::Key::Tab | egui::Key::Enter => {
+        egui::Key::Tab | egui::Key::Enter if st.pick_moved => {
             if let Some(history) = &st.history {
                 let line = st.line.clone();
                 let found = history.lock().unwrap().matches(&line, crate::history::SUGGESTIONS);
@@ -349,6 +358,7 @@ fn take_suggestion_key(st: &mut State, event: &egui::Event) -> bool {
         egui::Key::Escape => {
             st.suggesting = false;
             st.pick = 0;
+            st.pick_moved = false;
             true
         }
         _ => false,
@@ -402,6 +412,7 @@ fn track_line(st: &mut State, event: &egui::Event) {
                     st.line.clear();
                     st.suggesting = false;
                     st.pick = 0;
+                    st.pick_moved = false;
                 }
                 egui::Key::Backspace => {
                     st.line.pop();
@@ -412,6 +423,7 @@ fn track_line(st: &mut State, event: &egui::Event) {
                     st.line.clear();
                     st.suggesting = false;
                     st.pick = 0;
+                    st.pick_moved = false;
                 }
                 _ => {}
             }
@@ -1055,7 +1067,7 @@ pub fn show(
     }
 
     if let Some(notice) = notice {
-        out.restart = notice_strip(ui, notice, style, well, strip);
+        out.restart = notice_strip(ui, notice, style, well, strip, focused);
     }
     // ---- scrollbar ------------------------------------------------------
     // A terminal with history needs a thumb that says how much of it there is
@@ -1293,6 +1305,7 @@ pub fn show(
         st.line.clear();
         st.suggesting = false;
         st.pick = 0;
+        st.pick_moved = false;
         bytes.extend_from_slice(line.as_bytes());
         st.line.push_str(&line);
         type_into(emu, backend, bytes.clone());
@@ -1482,7 +1495,14 @@ fn ime_output(
 /// looks at. The message is one line and truncates: the strip is only so tall,
 /// and the beginning of a long reason is more use than all of a short one
 /// pushed off the edge.
-fn notice_strip(ui: &mut Ui, notice: &Notice, style: &Style<'_>, well: Rect, strip: f32) -> bool {
+fn notice_strip(
+    ui: &mut Ui,
+    notice: &Notice,
+    style: &Style<'_>,
+    well: Rect,
+    strip: f32,
+    focused: bool,
+) -> bool {
     let band = Rect::from_min_size(
         Pos2::new(well.min.x, well.max.y - strip),
         Vec2::new(well.width(), strip),
@@ -1526,11 +1546,20 @@ fn notice_strip(ui: &mut Ui, notice: &Notice, style: &Style<'_>, well: Rect, str
     // Pressing anywhere on the strip, or Enter, starts the session again. A
     // click was the only way before and the button was easy to miss; a keypress
     // is what a user's hands are already on. The hint in the message says so.
+    //
+    // The key only counts when this terminal holds the keyboard. `ui.input` is
+    // the frame's whole event list, not this widget's: read without the guard,
+    // an Enter typed into a search box, the send bar or a password prompt
+    // reconnected whichever restored tab happened to be behind it - and a
+    // restored tab shows this strip on every launch, so the first Enter
+    // anywhere in the window re-dialled and cleared the screen of a session
+    // the user was not looking at.
     let band_response = ui.interact(band, ui.id().with("notice band"), Sense::click());
-    band_response
+    let pressed_here = band_response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
-        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+        .clicked();
+    let entered_here = focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    pressed_here || entered_here
 }
 
 /// How many cells fit in `available`.
@@ -2120,6 +2149,45 @@ mod tests {
         st.suggesting = true;
         let ctrl_c = key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() });
         assert!(!take_suggestion_key(&mut st, &ctrl_c));
+    }
+
+    /// A list that merely appeared does not eat the shell's Tab.
+    ///
+    /// The drop-down opens whenever the typed line has any history match, which
+    /// in a long session is most of the time. Taking Tab on that basis meant
+    /// `cd Doc<Tab>` inserted a history line instead of reaching bash, and the
+    /// same for the first Enter. Both are taken only after the arrows have
+    /// picked something, which is the user saying they want the list.
+    #[test]
+    fn an_unpicked_list_leaves_tab_and_enter_to_the_shell() {
+        let mut st = State::default();
+        st.suggesting = true;
+        assert!(!st.pick_moved);
+
+        let tab = key_event(egui::Key::Tab, Modifiers::default());
+        let enter = key_event(egui::Key::Enter, Modifiers::default());
+        assert!(
+            !take_suggestion_key(&mut st, &tab),
+            "a list nobody has walked through must not take Tab"
+        );
+        assert!(
+            !take_suggestion_key(&mut st, &enter),
+            "nor Enter"
+        );
+
+        // Once an arrow moves the pick, both belong to the list.
+        let down = key_event(egui::Key::ArrowDown, Modifiers::default());
+        assert!(take_suggestion_key(&mut st, &down));
+        assert!(st.pick_moved);
+        assert!(
+            take_suggestion_key(&mut st, &tab),
+            "after a pick, Tab inserts it"
+        );
+
+        // Closing the list clears the claim.
+        st.pick_moved = false;
+        st.suggesting = false;
+        assert!(!take_suggestion_key(&mut st, &enter));
     }
 
     fn key_event(key: egui::Key, modifiers: Modifiers) -> egui::Event {
@@ -3155,23 +3223,52 @@ mod tests {
             "a click on the strip at {at:?} did not ask for the session again",
         );
 
-        // Enter, with the pointer nowhere near the terminal.
-        let entered = frames(
+        // Enter counts only while this terminal holds the keyboard: clicking
+        // it first, then pressing Enter.
+        let enter_event = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let focused_enter = frames(
             Some(&hung_up()),
             vec![
                 vec![],
-                vec![egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(4.0, 4.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(4.0, 4.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(4.0, 4.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![enter_event.clone()],
             ],
         );
         assert!(
-            entered.out.restart,
-            "Enter has to bring the session back without hunting for a button",
+            focused_enter.out.restart,
+            "Enter on a focused terminal has to bring the session back",
+        );
+
+        // And it must NOT count for a terminal that does not have the
+        // keyboard: `ui.input` is the frame's whole event list, so reading it
+        // unguarded reconnected a restored tab from inside any dialog.
+        let unfocused_enter = frames(
+            Some(&hung_up()),
+            vec![vec![], vec![enter_event]],
+        );
+        assert!(
+            !unfocused_enter.out.restart,
+            "an Enter meant for another widget must not reconnect this session",
         );
     }
 

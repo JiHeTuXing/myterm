@@ -1408,7 +1408,7 @@ impl Browser {
         let (_, _, bad, _) = theme::tones(ui);
         let mut decision: Option<bool> = None;
         let mut open = true;
-        egui::Window::new(tl!("Delete this item?"))
+        let window_layer = egui::Window::new(tl!("Delete this item?"))
             .id(egui::Id::new("browser-delete"))
             .open(&mut open)
             .collapsible(false)
@@ -1446,7 +1446,12 @@ impl Browser {
                     }
                 });
             });
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Only when this window is on top: a bare read of the frame's
+        // events let an Escape typed into the terminal dismiss it.
+        if window_layer
+            .as_ref()
+            .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
+        {
             decision = Some(false);
         }
 
@@ -1502,7 +1507,7 @@ impl Browser {
         let mut ok = false;
         let mut cancel = false;
         let mut open = true;
-        egui::Window::new(title)
+        let window_layer = egui::Window::new(title)
             .id(egui::Id::new("browser-prompt"))
             .open(&mut open)
             .collapsible(false)
@@ -1532,7 +1537,10 @@ impl Browser {
                 });
             });
 
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if window_layer
+            .as_ref()
+            .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
+        {
             cancel = true;
         }
 
@@ -1652,9 +1660,18 @@ fn parent_row(row: &mut TableRow<'_, '_>, tag: &str, show_time: bool, muted: Col
     let mut hovered = false;
     // Every column of the row answers to the pointer, so a click anywhere on
     // the line means the same thing - not only the one under the folder glyph.
+    // The id has to differ per column.
+    //
+    // All three shared `ui.id().with(tag)`, and egui keys `WidgetRects` by id:
+    // the second registration replaced the first's rect with its own and
+    // merged the sense, so only the *last* column ever answered - a click on
+    // the folder glyph, the obvious target, did nothing. The column index is
+    // in the id now.
+    let mut column = 0usize;
     let mut grab = |ui: &mut Ui, text: &str, tip: bool| {
         let rect = ui.available_rect_before_wrap();
-        let response = ui.interact(rect, ui.id().with(tag), Sense::click());
+        let response = ui.interact(rect, ui.id().with((tag, column)), Sense::click());
+        column += 1;
         if !text.is_empty() {
             ui.label(RichText::new(text).size(11.5).color(muted));
         }

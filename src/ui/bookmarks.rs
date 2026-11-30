@@ -51,7 +51,7 @@ pub fn window(
     let mut actions = Actions::default();
     let mut shown_open = *open;
 
-    egui::Window::new(tl!("Bookmarks"))
+    let shown = egui::Window::new(tl!("Bookmarks"))
         .id(egui::Id::new("bookmarks"))
         .open(&mut shown_open)
         .collapsible(false)
@@ -68,24 +68,31 @@ pub fn window(
             // so a search box sized from it stretched the window edge to edge
             // and it never shrank back.
             ui.set_width(WIDTH - 32.0);
+            // The buttons are laid out from the right edge first, and the
+            // search box takes exactly what is left. Giving the box a guessed
+            // `WIDTH - 210` left the row 11-23 px wider than the body - three
+            // item gaps that nobody counted - and since `Resize` only grows,
+            // the window followed and clipped `+ Folder`.
             ui.horizontal(|ui| {
-                ui.add(
-                    theme::field(query)
-                        .hint_text(t!("\u{2315} Search bookmarks"))
-                        .desired_width(WIDTH - 210.0),
-                );
-                let count = sessions.len();
-                ui.label(
-                    RichText::new(tl!("{0} saved", count))
-                        .size(11.0)
-                        .color(theme::muted(ui)),
-                );
-                if theme::ghost(ui, t!("+ New")).clicked() {
-                    actions.new_session = Some(Protocol::Ssh);
-                }
-                if theme::ghost(ui, t!("+ Folder")).clicked() {
-                    actions.new_folder = Some(String::new());
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::ghost(ui, t!("+ Folder")).clicked() {
+                        actions.new_folder = Some(String::new());
+                    }
+                    if theme::ghost(ui, t!("+ New")).clicked() {
+                        actions.new_session = Some(Protocol::Ssh);
+                    }
+                    let count = sessions.len();
+                    ui.label(
+                        RichText::new(tl!("{0} saved", count))
+                            .size(11.0)
+                            .color(theme::muted(ui)),
+                    );
+                    ui.add(
+                        theme::field(query)
+                            .hint_text(t!("\u{2315} Search bookmarks"))
+                            .desired_width(ui.available_width()),
+                    );
+                });
             });
             ui.add_space(6.0);
 
@@ -196,7 +203,11 @@ pub fn window(
                 });
         });
 
-    if !shown_open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // Escape closes this window only when it is the thing on top. Read
+    // bare, `ui.input` is the frame's whole event list, so an Escape typed
+    // into the terminal shut a window the user was not looking at.
+    let escaped = shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id));
+    if !shown_open || escaped {
         actions.close = true;
     }
     *open = shown_open && !actions.close;

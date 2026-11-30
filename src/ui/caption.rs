@@ -306,10 +306,18 @@ pub fn drag_only(ui: &mut Ui, area: Rect, name: &str) {
     if area.width() < 8.0 || area.height() <= 0.0 {
         return;
     }
+    // `Sense::DRAG`, not `Sense::drag()`.
+    //
+    // The latter includes `FOCUSABLE`, so a strip this wide takes keyboard
+    // focus on any press inside it - and the status bar is covered by one.
+    // Clicking anywhere on the status bar then took focus off the terminal,
+    // and the next keystroke went nowhere: `take_shortcuts` sees egui wanting
+    // the keyboard and the terminal no longer holding it. `DRAG` is the same
+    // gesture without the focus claim.
     let response = ui.interact(
         area,
         Id::new((name, area.left() as i32, area.top() as i32)),
-        Sense::drag(),
+        Sense::DRAG,
     );
     if response.drag_started() {
         ui.ctx()

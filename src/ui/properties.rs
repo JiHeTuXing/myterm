@@ -357,7 +357,7 @@ impl Properties {
         // window borrows locals rather than `self`, which the contents edit.
         let mut open = self.open;
         let mut closed = false;
-        egui::Window::new(self.title.clone())
+        let window_layer = egui::Window::new(self.title.clone())
             .id(egui::Id::new("file-properties"))
             .open(&mut open)
             .collapsible(false)
@@ -399,7 +399,12 @@ impl Properties {
                     });
                 });
             });
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        // Scoped to the top-most window: otherwise an Escape meant for the
+        // terminal closed the properties pane behind it.
+        if window_layer
+            .as_ref()
+            .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
+        {
             closed = true;
         }
         self.open = open && !closed;

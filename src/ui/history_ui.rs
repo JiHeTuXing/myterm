@@ -7,6 +7,10 @@ use crate::config::APP_NAME;
 use crate::{t, tl};
 use crate::ui::theme;
 
+/// The window's width, in points. 460 fits the filter row and the wrapped
+/// footnote; it is pinned because `Resize` only ever grows a window.
+const WIDTH: f32 = 460.0;
+
 /// Draw the history window. Returns the line the user asked to insert, and
 /// whether the window should close.
 ///
@@ -27,10 +31,19 @@ pub fn history_window(
         .open(open)
         .collapsible(false)
         .resizable(true)
-        .default_size(Vec2::new(460.0, 420.0))
+        // Width pinned, not defaulted. `default_size` is a first-frame hint and
+        // `Resize` only ever grows, so any row wider than the body widens the
+        // window for good. The footer was that row: a `Clear all` button beside
+        // a full sentence in a non-wrapping right-to-left child, ~450-500 px of
+        // content in a 432 px body.
+        .default_width(WIDTH)
+        .min_width(WIDTH)
+        .max_width(WIDTH)
+        .default_height(420.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
+            ui.set_width(WIDTH - 2.0 * 14.0);
             ui.horizontal(|ui| {
                 ui.add(theme::field(query).hint_text(t!("Filter")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -84,25 +97,26 @@ pub fn history_window(
             ui.add_space(4.0);
             theme::hairline(ui);
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(history.len() > 0, egui::Button::new(t!("Clear all")))
-                    .on_hover_text(t!("Removes every recorded command, here and in the file"))
-                    .clicked()
-                {
-                    clear = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(tl!(
-                            "Stored in {0}, plain text. A line starting with a space is not recorded.",
-                            format!("{}/history.toml", APP_NAME)
-                        ))
-                        .size(10.0)
-                        .color(theme::faint(ui)),
-                    );
-                });
-            });
+            if ui
+                .add_enabled(history.len() > 0, egui::Button::new(t!("Clear all")))
+                .on_hover_text(t!("Removes every recorded command, here and in the file"))
+                .clicked()
+            {
+                clear = true;
+            }
+            // On its own line, and wrapped. Beside the button it was a
+            // non-wrapping row of 375-496 px that widened the whole window.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tl!(
+                        "Stored in {0}, plain text. A line starting with a space is not recorded.",
+                        format!("{}/history.toml", APP_NAME)
+                    ))
+                    .size(10.0)
+                    .color(theme::faint(ui)),
+                )
+                .wrap(),
+            );
         });
 
     if clear {
