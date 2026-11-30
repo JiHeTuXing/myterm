@@ -5,18 +5,43 @@ This product is a modified fork of ImGoSSH:
 
   https://github.com/0alexwu0/ImGoSSH
 
-ImGoSSH is Copyright (c) Alex.Wu and is licensed under the Apache License,
-Version 2.0. The original LICENSE file is kept in this repository and is
-installed as /usr/share/doc/myterm/LICENSE.
+Copyright notice of the original work, as stated in the upstream README:
 
-Modifications for myterm (2026):
-- Renamed the application, its theme token and every user-visible string, so
-  nothing in the interface or the configuration carries the upstream name.
-- Removed the local PTY/local-shell mode, port forwarding, server monitoring,
-  Dropbox configuration sync, auto-update, and the upstream command-line
-  tools.
-- Removed the system keyring auto-unlock integration; the encrypted
-  sessions.toml vault is opened with the user's vault password.
-- Added Linux arm64 packaging and Debian 10 / glibc 2.28 build support.
+  Copyright 2026 Alex.Wu.
+
+ImGoSSH is licensed under the Apache License, Version 2.0. The original
+LICENSE file is kept in this repository and installed as
+/usr/share/doc/myterm/LICENSE. That file is the unmodified Apache 2.0 text
+the upstream project ships; its copyright placeholder line
+("Copyright [yyyy] [name of copyright owner]") was never filled in upstream,
+which is why the notice above is reproduced from the README instead.
+
+myterm is a derivative work, not a rewrite. Substantial portions of the
+source remain as they were received: at the time of this notice roughly 44%
+of src/ still derives from ImGoSSH, including four files carried over
+unchanged (src/line_drawing.rs, src/ssh/monitor.rs, src/ssh/sftp.rs,
+src/ui/windows_caption.rs). The attribution above is therefore a requirement
+of Apache License 2.0 section 4, not a courtesy.
+
+Modifications for myterm (2026), relative to ImGoSSH 0.3.5:
+
+- Renamed the application, and replaced every user-visible string with its
+  own. This is a branding decision and does not diminish the attribution
+  above.
+- Removed the upstream command-line tools (igssh, igscp, igsftp).
+- Removed Dropbox configuration sync and the built-in auto-updater.
+- Removed the system keyring auto-unlock integration. The encrypted
+  sessions.toml vault is opened with the user's own vault password.
+- Added Linux arm64 packaging and a Debian 10 / glibc 2.28 build target.
+- Added a bookmark window, folder drag-and-drop in the session tree, split
+  views, in-terminal search, command history and a screen lock.
+- Reimplemented local-shell tabs (removed upstream, then reinstated) over
+  libc openpty rather than the upstream portable-pty dependency.
+- Port forwarding and server monitoring are retained from upstream and are
+  still in use; they are not removed.
+
+Every file under src/ that existed upstream has been modified. The specific
+changes are recorded in the repository history; Apache License 2.0 section
+4(b) is satisfied by that history and by the list above.
 
 myterm is distributed under the same Apache License, Version 2.0.

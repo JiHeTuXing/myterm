@@ -844,18 +844,6 @@ pub fn settings_dialog(
                             t!("Right-click pastes (Shift+right-click opens the menu)"),
                         )
                         .changed();
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 9.0;
-                        for name in crate::config::Palette::names() {
-                            let preset = crate::config::Palette::preset(name);
-                            if palette_swatch(ui, name, &preset, config.palette == name).clicked() {
-                                config.palette = name.to_string();
-                                changed = true;
-                            }
-                        }
-                    });
                     ui.add_space(4.0);
                     ui.label(RichText::new(tl!("Theme")).size(11.5).color(muted));
                     let looks = [
@@ -877,6 +865,45 @@ pub fn settings_dialog(
                     if let Some(index) = theme::segmented(ui, &names, current) {
                         config.theme = looks[index].1;
                         changed = true;
+                    }
+
+                    // Below the theme, and labelled with the ground it belongs
+                    // on: a palette is only half a look, and picking one that
+                    // fights the theme is the mistake this pairing prevents.
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 9.0;
+                        for name in crate::config::Palette::names() {
+                            let preset = crate::config::Palette::preset(name);
+                            let chosen = config.palette == name;
+                            let fits = preset.suits(config.theme);
+                            let response = palette_swatch(ui, name, &preset, chosen);
+                            // A palette of the other brightness is still
+                            // selectable - it is what the user asked for - but
+                            // it is marked, because it will not be drawn until
+                            // a matching theme is picked.
+                            let response = if fits {
+                                response
+                            } else {
+                                response.on_hover_text(t!(
+                                    "This scheme is for the other kind of theme; it takes effect once a matching theme is chosen"
+                                ))
+                            };
+                            if response.clicked() {
+                                config.palette = name.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                    if config.palette_was_overridden() {
+                        ui.label(
+                            RichText::new(tl!(
+                                "The chosen scheme does not match this theme; the theme's own is used."
+                            ))
+                            .size(11.0)
+                            .color(theme::muted(ui)),
+                        );
                     }
 
                     theme::section(ui, tl!("Default session"));

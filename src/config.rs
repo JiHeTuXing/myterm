@@ -447,6 +447,28 @@ pub enum Theme {
     Oled,
 }
 
+impl Theme {
+    /// Whether this theme draws light text on a dark ground.
+    ///
+    /// The palette and the theme are separate settings, and nothing stopped a
+    /// light theme from being paired with a dark palette: a white sidebar
+    /// beside a black terminal, which reads as two applications stapled
+    /// together. `Config::paired_palette` uses this to keep the two in the
+    /// same world.
+    pub fn dark(self) -> bool {
+        !matches!(self, Theme::Light | Theme::Sepia)
+    }
+
+    /// The palette to use with this theme when no explicit choice was made.
+    pub fn default_palette(self) -> &'static str {
+        if self.dark() {
+            "myterm Dark"
+        } else {
+            "myterm Light"
+        }
+    }
+}
+
 /// A 16 colour ANSI palette plus the terminal defaults.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Palette {
@@ -612,6 +634,21 @@ impl Palette {
 
     pub fn names() -> [&'static str; 5] {
         ["myterm Dark", "Charcoal", "Classic", "myterm Light", "Xterm"]
+    }
+
+    /// Whether this palette is meant for a dark ground.
+    ///
+    /// Judged by the background's perceived brightness rather than by the
+    /// preset's name, so a user-defined palette answers correctly too.
+    pub fn is_dark(&self) -> bool {
+        let [r, g, b] = self.background;
+        // Rec. 601 luma; anything under half is a ground light text sits on.
+        (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) < 128.0
+    }
+
+    /// Whether this palette belongs with a theme of the given brightness.
+    pub fn suits(&self, theme: Theme) -> bool {
+        self.is_dark() == theme.dark()
     }
 }
 
@@ -782,8 +819,26 @@ impl Config {
         read_toml(&store_dir().join("config.toml")).unwrap_or_default()
     }
 
+    /// The terminal palette to draw with, corrected to suit the theme.
+    ///
+    /// Theme and palette are separate settings, so a light theme could be
+    /// paired with a dark palette - a white sidebar beside a black terminal.
+    /// Rather than forbid that combination (a user may want it), the palette
+    /// is swapped for the theme's own when the two disagree: the interface
+    /// stays coherent, and the chosen palette takes effect again as soon as a
+    /// matching theme is picked.
     pub fn palette(&self) -> Palette {
-        Palette::preset(&self.palette)
+        let chosen = Palette::preset(&self.palette);
+        if chosen.suits(self.theme) {
+            chosen
+        } else {
+            Palette::preset(self.theme.default_palette())
+        }
+    }
+
+    /// Whether the configured palette had to be overridden to match the theme.
+    pub fn palette_was_overridden(&self) -> bool {
+        !Palette::preset(&self.palette).suits(self.theme)
     }
 
 
@@ -1458,6 +1513,73 @@ mod vault_tests {
         seed(&mut store);
         store.save().unwrap();
         assert!(store.sessions_path.is_dir());
+    }
+
+    /// A theme and a palette of opposite brightness must not be drawn together.
+    ///
+    /// The two are separate settings, so `theme = "light"` with
+    /// `palette = "myterm Dark"` was reachable - and produced a white sidebar
+    /// beside a black terminal, which reads as two applications rather than
+    /// one. The palette is swapped for the theme's own in that case.
+    #[test]
+    fn a_palette_of_the_wrong_brightness_is_replaced_by_the_themes_own() {
+        let mut config = Config::default();
+
+        config.theme = Theme::Light;
+        config.palette = "myterm Dark".into();
+        assert!(config.palette_was_overridden(), "dark palette under a light theme");
+        assert!(
+            !config.palette().is_dark(),
+            "the light theme has to get a light palette"
+        );
+
+        config.theme = Theme::Midnight;
+        config.palette = "myterm Light".into();
+        assert!(config.palette_was_overridden(), "light palette under a dark theme");
+        assert!(config.palette().is_dark(), "a dark theme keeps a dark ground");
+
+        // A pair that already agrees is left exactly as chosen.
+        config.theme = Theme::Midnight;
+        config.palette = "myterm Dark".into();
+        assert!(!config.palette_was_overridden());
+        assert_eq!(config.palette().background, [0x0d, 0x15, 0x20]);
+    }
+
+    /// Every built-in preset is classified by its actual background, so a
+    /// palette added later is covered without being named here.
+    #[test]
+    fn every_palette_knows_which_ground_it_belongs_on() {
+        for name in Palette::names() {
+            let palette = Palette::preset(name);
+            let expected_dark = palette.background[0] < 0x80 && palette.background[1] < 0x80;
+            assert_eq!(
+                palette.is_dark(),
+                expected_dark,
+                "{name} is classified against its own background"
+            );
+        }
+    }
+
+    /// Arguably the important half: every theme gets a palette it can live with.
+    #[test]
+    fn every_theme_pairs_with_a_matching_palette() {
+        for theme in [
+            Theme::Dark,
+            Theme::Light,
+            Theme::Midnight,
+            Theme::FrostIce,
+            Theme::FrostSlate,
+            Theme::Nord,
+            Theme::Dracula,
+            Theme::Sepia,
+            Theme::Oled,
+        ] {
+            let palette = Palette::preset(theme.default_palette());
+            assert!(
+                palette.suits(theme),
+                "{theme:?} is paired with a palette of the wrong brightness"
+            );
+        }
     }
 
     /// An empty folder has to survive a save and a reload.

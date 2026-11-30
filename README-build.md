@@ -24,9 +24,12 @@ send-to-terminals bar.
 
 ## What was removed
 
-Local shell/PTY, port forwarding, server monitoring, reverse workspace
-(sshfs), Dropbox sync, auto-update, and the `igssh`/`igscp`/`igsftp` CLI
-tools.
+Dropbox sync, auto-update, the system keyring auto-unlock, and the
+`igssh`/`igscp`/`igsftp` CLI tools.
+
+Port forwarding, server monitoring and the reverse workspace (sshfs) are
+kept from upstream. The local shell/PTY was removed upstream and has since
+been reinstated here, over `libc` rather than `portable-pty`.
 
 ## Install (Kylin V10)
 
@@ -111,4 +114,4 @@ that runs across V10.
 ## License
 
 Apache License 2.0. See `LICENSE` and `NOTICE`. This project is based on
-myterm by Alex.Wu; modifications are documented in `NOTICE`.
+ImGoSSH by Alex.Wu; modifications are documented in `NOTICE`.

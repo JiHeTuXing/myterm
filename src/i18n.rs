@@ -586,6 +586,8 @@ fn zh(key: &'static str) -> &'static str {
         "Swap in use" => "已用交换空间",
 
         // --- settings -----------------------------------------------------
+        "This scheme is for the other kind of theme; it takes effect once a matching theme is chosen" => "此配色属于另一种明暗主题；选择匹配的主题后才会生效",
+        "The chosen scheme does not match this theme; the theme's own is used." => "所选配色与当前主题明暗不符，已改用主题自带的配色。",
         "Colour scheme" => "配色方案",
         "Palette: {0}" => "配色：{0}",
         "Terminal font size" => "终端字号",
