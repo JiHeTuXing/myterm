@@ -229,8 +229,15 @@ impl Sidebar {
         for folder in branch.folders.values() {
             let open = self.expanded.contains(&folder.path) || !self.filter.is_empty();
             let glyph = if open { "\u{25be}" } else { "\u{25b8}" };
-            let response = row(ui, &format!("{glyph} \u{1f4c1}"), &folder.name, "", false)
-                .on_hover_text(&folder.path);
+            let response = row(
+                ui,
+                &format!("{glyph} \u{1f4c1}"),
+                &folder.name,
+                "",
+                false,
+                Sense::click(),
+            )
+            .on_hover_text(&folder.path);
             if response.clicked() {
                 if open {
                     self.expanded.remove(&folder.path);
@@ -283,16 +290,22 @@ impl Sidebar {
                 t!("Double-click to connect"),
                 t!("Drag onto a folder to file it")
             );
-            // The row is drawn by `row`, but the drag has to be registered on
-            // an id egui knows, so the row's own rect is turned into a drag
-            // source here. `dnd_set_drag_payload` keeps the row in place and
-            // only marks it as the thing being moved; the folder underneath
-            // the pointer is what highlights.
-            let response = row(ui, session.protocol.icon(), &title, &note, on).on_hover_text(tip);
-            let drag_id = egui::Id::new(("session-drag", index));
-            let drag = ui.interact(response.rect, drag_id, Sense::drag());
-            if drag.drag_started() || drag.dragged() {
-                drag.dnd_set_drag_payload(index);
+            // One response carries both gestures. Asking for `drag` with a
+            // second `ui.interact` on the same rect looked harmless and was
+            // not: the later registration wins the pointer, so the drag widget
+            // swallowed every click and right-click on the row and the list
+            // stopped responding to anything but dragging.
+            let response = row(
+                ui,
+                session.protocol.icon(),
+                &title,
+                &note,
+                on,
+                Sense::click_and_drag(),
+            )
+            .on_hover_text(tip);
+            if response.dragged() || response.drag_started() {
+                response.dnd_set_drag_payload(index);
             }
             if response.double_clicked() {
                 actions.connect.push(index);
@@ -327,7 +340,14 @@ impl Sidebar {
 ///
 /// Painted by hand so the highlight spans the whole panel: a hit target only as
 /// wide as the text is maddening to aim at, and the row reads as a row.
-fn row(ui: &mut Ui, glyph: &str, title: &str, note: &str, selected: bool) -> Response {
+fn row(
+    ui: &mut Ui,
+    glyph: &str,
+    title: &str,
+    note: &str,
+    selected: bool,
+    sense: Sense,
+) -> Response {
     let v = ui.visuals();
     let (hover, accent_dim, accent, muted, text) = (
         v.widgets.hovered.weak_bg_fill,
@@ -337,7 +357,7 @@ fn row(ui: &mut Ui, glyph: &str, title: &str, note: &str, selected: bool) -> Res
         v.text_color(),
     );
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 25.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 25.0), sense);
     if selected {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(7), accent_dim);
@@ -478,4 +498,43 @@ fn folder_menu(ui: &mut Ui, path: &str, actions: &mut Actions) {
 /// to cross a folder.
 fn dropped_session(response: &Response) -> Option<usize> {
     response.dnd_release_payload::<usize>().map(|index| *index)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 500.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// A session row's response must sense clicks as well as drags.
+    ///
+    /// Drag support was bolted on with a second `ui.interact` over the row's
+    /// rect. egui hands the pointer to whichever widget registered last, so a
+    /// drag-only target on top of the row swallowed every click and
+    /// right-click: the list looked normal and answered nothing at all. One
+    /// response carrying both gestures is the fix, and this pins the property
+    /// that broke rather than the pixels.
+    #[test]
+    fn a_session_row_senses_clicks_and_drags_in_one_response() {
+        let ctx = egui::Context::default();
+        let mut sense: Option<egui::Sense> = None;
+        let mut output = ctx.run_ui(screen(), |ui| {
+            ui.set_width(250.0);
+            // The exact call a session row makes.
+            let response = row(ui, "x", "prod", "10.0.0.1:22", false, egui::Sense::click_and_drag());
+            sense = Some(response.sense);
+        });
+        output.textures_delta.clear();
+        let sense = sense.expect("the row was drawn");
+        assert!(sense.contains(egui::Sense::CLICK), "a session row has to take clicks");
+        assert!(sense.contains(egui::Sense::DRAG), "and be draggable onto a folder");
+    }
 }

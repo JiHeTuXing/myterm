@@ -15,6 +15,13 @@ use crate::ui::theme;
 use crate::{t, tl};
 use crate::util::fuzzy_match;
 
+/// The window's width, in points.
+///
+/// 520 fits a name, a `user@host:port` line and three buttons on one row
+/// without crowding, and leaves the list readable on a 1280-wide screen where
+/// a full-width window looked like a mistake.
+const WIDTH: f32 = 520.0;
+
 /// What the user asked for. The app turns these into state changes.
 #[derive(Debug, Default)]
 pub struct Actions {
@@ -49,15 +56,23 @@ pub fn window(
         .open(&mut shown_open)
         .collapsible(false)
         .resizable(true)
-        .default_size(Vec2::new(560.0, 440.0))
+        .default_width(WIDTH)
+        .max_width(WIDTH)
+        .min_width(WIDTH)
+        .default_height(440.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
+            // Width is pinned, not merely defaulted. Inside a fresh window
+            // `available_width()` can be the whole screen on the first pass,
+            // so a search box sized from it stretched the window edge to edge
+            // and it never shrank back.
+            ui.set_width(WIDTH - 32.0);
             ui.horizontal(|ui| {
                 ui.add(
                     theme::field(query)
                         .hint_text(t!("\u{2315} Search bookmarks"))
-                        .desired_width(ui.available_width() - 120.0),
+                        .desired_width(WIDTH - 210.0),
                 );
                 let count = sessions.len();
                 ui.label(
