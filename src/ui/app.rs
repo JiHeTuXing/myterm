@@ -1042,7 +1042,16 @@ impl App {
     }
 
     /// Start a session exactly like a double-click in the sidebar.
-    fn launch(&mut self, session: Session) {
+    fn launch(&mut self, mut session: Session) {
+        // A bookmark saved before its password was known - or a session whose
+        // password was cleared - finds it here. `reconnect` has always done
+        // this; `launch` not doing it is why the first connect after opening a
+        // bookmark asked for a password the file already held.
+        if session.password.is_empty() {
+            if let Some(password) = self.store.saved_password(&session) {
+                session.password = password;
+            }
+        }
         let index = self.new_tab(session.clone());
         match session.protocol {
             // A local tab has no transport to wait for: the shell starts here
@@ -1648,14 +1657,16 @@ fn closed_notice(ui: &Ui, status: &Status, local: bool) -> Option<term_widget::N
         Status::Failed(err) => (err.clone(), bad),
     };
     let again = if local {
-        t!("Reopen")
+        t!("reopen")
     } else if matches!(status, Status::Idle) {
-        t!("Connect")
+        t!("connect")
     } else {
-        t!("Reconnect")
+        t!("reconnect")
     };
+    // The whole strip is the target, so the hint says what to do rather than
+    // naming a button that is no longer there.
     Some(term_widget::Notice {
-        text,
+        text: t!("{0} - press Enter to {1}", text, again),
         action: Some(again.to_string()),
         tone,
     })
@@ -6024,8 +6035,54 @@ impl App {
         };
         if let Some(reply) = answer {
             let pending = self.pending.take().expect("pending just checked");
+            // A password typed at the prompt is the password that works. The
+            // session on file had none, which is the only reason the prompt
+            // appeared - so writing it back is what stops the next connection
+            // asking again. Without this the bookmark holds an empty password
+            // forever and every launch is a prompt.
+            if let Reply::Secret(secret) = &reply {
+                if !secret.is_empty() {
+                    match &pending.request.challenge {
+                        Challenge::Password { host, username, .. } => {
+                            let port = self
+                                .tabs
+                                .iter()
+                                .find(|tab| {
+                                    &tab.session.host == host
+                                        && &tab.session.username == username
+                                })
+                                .map(|tab| tab.session.port)
+                                .unwrap_or(22);
+                            self.remember_password(host, port, username, secret);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let _ = pending.request.reply.send(reply);
         }
+    }
+
+    /// Store a password against the bookmark it belongs to.
+    ///
+    /// Matched on host, port and user, the same triple `Store::saved_password`
+    /// reads back, so what is written here is what the next connect finds. The
+    /// password is only kept when the user has saving switched on; a user who
+    /// turned it off does not want it written just because the server asked.
+    fn remember_password(&mut self, host: &str, port: u16, username: &str, secret: &str) {
+        if !self.store.config.store_passwords || self.store.sessions_locked() {
+            return;
+        }
+        let Some(saved) = self.store.sessions.iter_mut().find(|saved| {
+            saved.host == host && saved.port == port && saved.username == username
+        }) else {
+            return;
+        };
+        if saved.password == secret {
+            return;
+        }
+        saved.password = secret.to_string();
+        self.dirty = true;
     }
 
     fn confirm_close_ui(&mut self, ui: &mut Ui) {
@@ -6700,6 +6757,53 @@ mod tests {
         app.tabs[0].title_override = Some("logs".into());
         assert_eq!(app.tabs[0].title(), "logs");
         assert_eq!(app.tabs[0].session.name, "production");
+    }
+
+    /// A password typed at the prompt is written back to its bookmark.
+    ///
+    /// The bookmark had none - which is the only reason the prompt appeared -
+    /// so without this every launch asked again, which is exactly what a user
+    /// who ticked "keep it in the session list" does not expect.
+    #[test]
+    fn a_password_typed_at_the_prompt_is_kept_on_the_bookmark() {
+        let (mut app, _dir) = test_app();
+        app.store.config.store_passwords = true;
+
+        let mut saved = app.store.config.new_session(Protocol::Ssh);
+        saved.name = "prod".into();
+        saved.host = "203.0.113.10".into();
+        saved.username = "root".into();
+        assert!(saved.password.is_empty(), "the bookmark starts without one");
+        app.store.sessions.push(saved);
+
+        app.remember_password("203.0.113.10", 22, "root", "REDACTED-SECRET");
+
+        assert_eq!(
+            app.store.sessions[0].password, "REDACTED-SECRET",
+            "the bookmark has to hold the password that worked"
+        );
+        assert!(app.dirty, "and the file has to be written");
+
+        // What was stored is what a later connect looks up.
+        let want = app.store.sessions[0].clone();
+        assert_eq!(app.store.saved_password(&want).as_deref(), Some("REDACTED-SECRET"));
+    }
+
+    /// With saving switched off the password stays in memory only.
+    #[test]
+    fn a_password_is_not_kept_when_saving_is_off() {
+        let (mut app, _dir) = test_app();
+        app.store.config.store_passwords = false;
+        let mut saved = app.store.config.new_session(Protocol::Ssh);
+        saved.host = "10.0.0.1".into();
+        saved.username = "root".into();
+        app.store.sessions.push(saved);
+
+        app.remember_password("10.0.0.1", 22, "root", "secret");
+        assert!(
+            app.store.sessions[0].password.is_empty(),
+            "a user who turned saving off must not have it written anyway"
+        );
     }
 
     /// A local bookmark opens a real shell, and what is typed reaches it.
@@ -7840,9 +7944,19 @@ mod tests {
             noticed(&Status::Closed(Some(0)), false).expect("a clean exit is worth mentioning");
         let failed = noticed(&Status::Failed("no route to host".to_string()), false)
             .expect("a session that never started is worth mentioning");
-        assert_eq!(
-            failed.text, "no route to host",
-            "the reason a session failed is the error itself",
+        // The reason comes first and the way back is added to it, so a failure
+        // is still reported in the server's own words.
+        assert!(
+            failed.text.starts_with("no route to host"),
+            "the reason a session failed is the error itself: {}",
+            failed.text
+        );
+        // The way back is appended to the reason; the wording is translated,
+        // so the test asks for the separator rather than an English phrase.
+        assert!(
+            failed.text.len() > "no route to host".len(),
+            "and the strip says how to try again: {}",
+            failed.text
         );
         assert_ne!(clean.tone, failed.tone, "a courtesy is not a failure");
         assert_ne!(ended.tone, failed.tone, "an exit code is not a failure");

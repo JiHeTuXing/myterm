@@ -1493,16 +1493,12 @@ fn notice_strip(ui: &mut Ui, notice: &Notice, style: &Style<'_>, well: Rect, str
     let painter = ui.painter_at(band);
     painter.hline(band.x_range(), band.min.y, Stroke::new(1.0, style.border));
 
-    // The button is measured before the message is laid out, so the two cannot
-    // land on top of one another however long either of them turns out to be.
-    // The button paints its text at the same size the probe does, plus the
-    // horizontal padding of a themed button: 32 pt of room is that, generously.
-    let action = notice
-        .action
-        .as_ref()
-        .map(|label| (label, label_width(&painter, label) + 32.0));
+    // No button. The strip is the thing to press: it is the only live part of a
+    // dead terminal, and a target the width of the panel cannot be missed the
+    // way a small button in the corner can. The hint that says so is part of
+    // the message, so it truncates with it instead of colliding.
     let inset = 12.0;
-    let room = (band.width() - 2.0 * inset - action.as_ref().map_or(0.0, |(_, w)| *w)).max(0.0);
+    let room = (band.width() - 2.0 * inset).max(0.0);
     let message = Rect::from_min_size(
         Pos2::new(band.min.x + inset, band.min.y),
         Vec2::new(room, strip),
@@ -1524,37 +1520,17 @@ fn notice_strip(ui: &mut Ui, notice: &Notice, style: &Style<'_>, well: Rect, str
             .selectable(false),
         );
 
-    let Some((label, width)) = action else {
+    if notice.action.is_none() {
         return false;
-    };
-    // The button owns only its own end of the band. Giving it the whole width -
-    // which it used to have - put its hit area under the message as well, so a
-    // press meant for the message landed on the button and the other way round.
-    let box_ = Rect::from_min_max(
-        Pos2::new((band.max.x - inset - width).max(band.min.x), band.min.y),
-        Pos2::new(band.max.x - inset, band.max.y),
-    );
-    ui.new_child(
-        UiBuilder::new()
-            .id_salt("notice action")
-            .max_rect(box_)
-            .layout(Layout::right_to_left(Align::Center)),
-    )
-    .add(egui::Button::new(RichText::new(label.as_str()).size(12.5)).small())
-    .on_hover_cursor(CursorIcon::PointingHand)
-    .clicked()
-}
-
-/// How wide the label of the notice's button is, at the size the button draws it.
-fn label_width(painter: &Painter, label: &str) -> f32 {
-    painter
-        .layout_no_wrap(
-            label.to_string(),
-            FontId::proportional(12.5),
-            Color32::PLACEHOLDER,
-        )
-        .size()
-        .x
+    }
+    // Pressing anywhere on the strip, or Enter, starts the session again. A
+    // click was the only way before and the button was easy to miss; a keypress
+    // is what a user's hands are already on. The hint in the message says so.
+    let band_response = ui.interact(band, ui.id().with("notice band"), Sense::click());
+    band_response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+        || ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 /// How many cells fit in `available`.
@@ -3133,28 +3109,23 @@ mod tests {
         );
     }
 
-    /// The notice is not there to be read and left: its button has to start the
-    /// whole thing over again.
+    /// The notice is not there to be read and left: it has to start the whole
+    /// thing over again.
+    ///
+    /// There is no button any more. A press anywhere on the strip, or Enter,
+    /// brings the session back - the button sat in a corner and was easy to
+    /// miss, and the strip is the only live part of a dead terminal anyway.
     #[test]
-    fn the_notice_button_starts_the_session_again() {
+    fn the_notice_strip_starts_the_session_again() {
         assert!(
             !drawn(None, Vec::new()).out.restart,
             "a session with nothing to say asked for nothing",
         );
+
+        // A click anywhere on the strip.
         let dead = drawn(Some(&hung_up()), Vec::new());
-        let at = dead
-            .boxes
-            .iter()
-            .filter(|boxed| {
-                let strip = dead.grid.y * dead.cell.y;
-                boxed.center().y >= strip
-                    && boxed.max.y <= strip + STRIP
-                    && boxed.width() > 1.0
-                    && boxed.height() > 1.0
-            })
-            .max_by(|a, b| a.max.x.total_cmp(&b.max.x))
-            .expect("the notice painted no button")
-            .center();
+        let strip_top = dead.grid.y * dead.cell.y;
+        let at = egui::pos2(dead.cell.x * 2.0, strip_top + STRIP / 2.0);
         let pressed = egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -3167,8 +3138,6 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         };
-        // The frame that paints the button is the frame that cannot be
-        // pressed: by the time the pointer answers, the button is there.
         let down = frames(
             Some(&hung_up()),
             vec![vec![], vec![egui::Event::PointerMoved(at), pressed.clone()]],
@@ -3183,7 +3152,26 @@ mod tests {
         );
         assert!(
             click.out.restart,
-            "the button at {at:?} did not ask for the session again",
+            "a click on the strip at {at:?} did not ask for the session again",
+        );
+
+        // Enter, with the pointer nowhere near the terminal.
+        let entered = frames(
+            Some(&hung_up()),
+            vec![
+                vec![],
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ],
+        );
+        assert!(
+            entered.out.restart,
+            "Enter has to bring the session back without hunting for a button",
         );
     }
 

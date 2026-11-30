@@ -1102,9 +1102,17 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size(Vec2::new(520.0, 260.0))
+        // Width is pinned, not defaulted. `default_size` is only a hint on the
+        // first frame: the scroll area below asks for all the room it can get,
+        // and with `auto_shrink([false, false])` it got the whole screen, so
+        // the window opened edge to edge and the rows stretched with it.
+        .default_width(520.0)
+        .min_width(420.0)
+        .max_width(760.0)
+        .default_height(300.0)
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
+            ui.set_width(488.0);
             let jobs = queue.jobs();
             if jobs.is_empty() {
                 ui.label(t!("No transfers."));
@@ -1432,6 +1440,10 @@ fn palette_swatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screen to lay the dialogs out on: there is no window here to ask.
+
+    /// A screen to lay the dialogs out on: there is no window here to ask.
 
     /// A screen to lay the dialogs out on: there is no window here to ask.
     fn input() -> egui::RawInput {
