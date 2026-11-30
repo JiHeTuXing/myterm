@@ -69,6 +69,12 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 winit = "0.30"
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
+# A local terminal tab is a fork/exec into a pty. `libc` is the smallest way to
+# get there - it is already in the tree through `ring`, so this adds no crate,
+# only the declaration that lets this code name it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 opt-level = 2
 lto = "thin"

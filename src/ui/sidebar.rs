@@ -23,6 +23,9 @@ pub struct Actions {
     pub new_folder: Option<String>,
     pub rename_folder: Option<String>,
     pub delete_folder: Option<String>,
+    /// A session was dragged onto a folder: `(session, destination path)`. An
+    /// empty path means the top level.
+    pub move_to: Option<(usize, String)>,
     pub open_settings: bool,
 }
 
@@ -71,6 +74,23 @@ impl Branch {
         }
     }
 
+    /// Make sure the folder nodes along `parts` exist, with no session in them.
+    fn touch(&mut self, parts: &[&str]) {
+        let Some((head, rest)) = parts.split_first() else {
+            return;
+        };
+        let child = self.folders.entry((*head).to_string()).or_insert_with(|| Branch {
+            name: (*head).to_string(),
+            path: if self.path.is_empty() {
+                (*head).to_string()
+            } else {
+                format!("{}/{}", self.path, head)
+            },
+            ..Default::default()
+        });
+        child.touch(rest);
+    }
+
     fn matches(&self, filter: &str, sessions: &[Session]) -> bool {
         filter.is_empty()
             || fuzzy_match(&self.name, filter)
@@ -90,7 +110,17 @@ fn session_matches(session: &Session, filter: &str) -> bool {
 
 impl Sidebar {
     /// Draw the panel and report what happened.
-    pub fn ui(&mut self, ui: &mut Ui, sessions: &[Session], live: &[String]) -> Actions {
+    ///
+    /// `folders` is the store's list of paths, which is what makes an empty
+    /// folder visible: the tree below is built from sessions, so a folder with
+    /// nothing in it would otherwise not exist to drop a bookmark onto.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        sessions: &[Session],
+        folders: &[String],
+        live: &[String],
+    ) -> Actions {
         let mut actions = Actions::default();
         let width = ui.available_width();
         let muted = theme::muted(ui);
@@ -113,26 +143,18 @@ impl Sidebar {
                 {
                     actions.swap_side = true;
                 }
-                // One "new" button, with the four kinds behind it: the panel
-                // used to spend a whole footer row on them, which repeated
-                // both the menu bar and this menu.
+                // Two entries: a bookmark, or a folder to put one in. The
+                // protocol is chosen inside the bookmark dialog, so listing
+                // SSH / SFTP / SCP / local here only repeated a field the user
+                // was about to be asked for anyway.
                 ui.menu_button(t!("+"), |ui| {
-                    let kinds = [
-                        (t!("New SSH session"), Some(Protocol::Ssh)),
-                        (t!("New SFTP browser"), Some(Protocol::Sftp)),
-                        (t!("New SCP session"), Some(Protocol::Scp)),
-                        (t!("New folder"), None),
-                    ];
-                    for (label, protocol) in kinds {
-                        if ui.button(label).clicked() {
-                            match protocol {
-                                Some(kind) => {
-                                    actions.new_session = Some((kind, String::new()))
-                                }
-                                None => actions.new_folder = Some(String::new()),
-                            }
-                            ui.close();
-                        }
+                    if ui.button(t!("New bookmark")).clicked() {
+                        actions.new_session = Some((Protocol::Ssh, String::new()));
+                        ui.close();
+                    }
+                    if ui.button(t!("New folder")).clicked() {
+                        actions.new_folder = Some(String::new());
+                        ui.close();
                     }
                 });
             });
@@ -158,15 +180,38 @@ impl Sidebar {
         ui.add_space(4.0);
 
         let mut root = Branch::default();
+        for path in folders {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            root.touch(&parts);
+        }
         for (index, session) in sessions.iter().enumerate() {
             root.insert(&session.folder_parts(), index);
         }
 
-        egui::ScrollArea::vertical()
+        // The blank part of the panel is also a target: right-clicking there
+        // creates at the top level, and dropping there files a session out of
+        // whatever folder it is in. Without this the only way to un-file a
+        // session would be to edit its folder by hand.
+        let background = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.tree(ui, &root, sessions, live, &mut actions);
-            });
+                // Something has to be allocated under the rows for a
+                // right-click to land on, or the empty half of the panel
+                // belongs to no widget and swallows nothing.
+                let rest = ui.available_height().max(60.0);
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), rest), Sense::click());
+                (rect, response)
+            })
+            .inner;
+
+        if let Some(moved) = dropped_session(&background.1) {
+            actions.move_to = Some((moved, String::new()));
+        }
+        background.1.context_menu(|ui| {
+            folder_menu(ui, "", &mut actions);
+        });
 
         actions
     }
@@ -198,6 +243,16 @@ impl Sidebar {
             }
             response.context_menu(|ui| folder_menu(ui, &folder.path, actions));
 
+            // A folder is a drop target for a session dragged from anywhere in
+            // the tree. `dnd_drop_zone` highlights it while something is in
+            // the air, so it is obvious where the session would land.
+            if let Some(moved) = dropped_session(&response) {
+                actions.move_to = Some((moved, folder.path.clone()));
+                // A folder that just received something should be open, or the
+                // session disappears into a closed branch and reads as deleted.
+                self.expanded.insert(folder.path.clone());
+            }
+
             if open {
                 ui.indent(egui::Id::new(&folder.path), |ui| {
                     self.tree(ui, folder, sessions, live, actions);
@@ -221,13 +276,24 @@ impl Sidebar {
             };
             let on = live.iter().any(|target| *target == session.target());
             let tip = format!(
-                "{}\n{}:{}\n{}",
+                "{}\n{}:{}\n{}\n{}",
                 session.target(),
                 session.host,
                 session.port,
-                t!("Double-click to connect")
+                t!("Double-click to connect"),
+                t!("Drag onto a folder to file it")
             );
+            // The row is drawn by `row`, but the drag has to be registered on
+            // an id egui knows, so the row's own rect is turned into a drag
+            // source here. `dnd_set_drag_payload` keeps the row in place and
+            // only marks it as the thing being moved; the folder underneath
+            // the pointer is what highlights.
             let response = row(ui, session.protocol.icon(), &title, &note, on).on_hover_text(tip);
+            let drag_id = egui::Id::new(("session-drag", index));
+            let drag = ui.interact(response.rect, drag_id, Sense::drag());
+            if drag.drag_started() || drag.dragged() {
+                drag.dnd_set_drag_payload(index);
+            }
             if response.double_clicked() {
                 actions.connect.push(index);
             }
@@ -235,6 +301,19 @@ impl Sidebar {
                 self.menu = Some(Target::Session(index));
             }
             response.context_menu(|ui| session_menu(ui, index, actions));
+        }
+    }
+
+    /// Open the folders along `path`, so a newly created one is visible.
+    pub fn expand(&mut self, path: &str) {
+        let mut prefix = String::new();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            prefix = if prefix.is_empty() {
+                part.to_string()
+            } else {
+                format!("{prefix}/{part}")
+            };
+            self.expanded.insert(prefix.clone());
         }
     }
 
@@ -356,13 +435,29 @@ fn session_menu(ui: &mut Ui, index: usize, actions: &mut Actions) {
 }
 
 fn folder_menu(ui: &mut Ui, path: &str, actions: &mut Actions) {
-    if ui.button(t!("New SSH session here")).clicked() {
+    // The same menu serves the blank panel, where `path` is empty: creating
+    // there means the top level, and there is no folder to rename or delete.
+    let at_root = path.is_empty();
+    let new_label = if at_root {
+        t!("New bookmark")
+    } else {
+        t!("New SSH session here")
+    };
+    if ui.button(new_label).clicked() {
         actions.new_session = Some((Protocol::Ssh, path.to_string()));
         ui.close();
     }
-    if ui.button(t!("New subfolder")).clicked() {
+    let folder_label = if at_root {
+        t!("New folder")
+    } else {
+        t!("New subfolder")
+    };
+    if ui.button(folder_label).clicked() {
         actions.new_folder = Some(path.to_string());
         ui.close();
+    }
+    if at_root {
+        return;
     }
     ui.separator();
     if ui.button(t!("Rename folder")).clicked() {
@@ -375,8 +470,12 @@ fn folder_menu(ui: &mut Ui, path: &str, actions: &mut Actions) {
     }
 }
 
-/// Convenience used by the app when a session is dropped onto a folder.
-#[allow(dead_code)]
-fn is_folder_response(response: &Response) -> bool {
-    response.hovered()
+/// The session index dropped on this widget, if a drag ended here.
+///
+/// `Response::dnd_release_payload` only answers on the frame the button is
+/// released and only for the widget the pointer is over, so a drop is a single
+/// event rather than something that fires on every frame the pointer happens
+/// to cross a folder.
+fn dropped_session(response: &Response) -> Option<usize> {
+    response.dnd_release_payload::<usize>().map(|index| *index)
 }

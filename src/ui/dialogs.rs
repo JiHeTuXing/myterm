@@ -128,10 +128,14 @@ impl SessionEditor {
                 ui.end_row();
 
                 ui.label(t!("Protocol"));
+                // Every kind a bookmark can be, so one "New bookmark" dialog
+                // covers the lot: the protocol is a property of the bookmark,
+                // not something to pick from the menu first.
                 let kinds = [
                     Protocol::Ssh,
                     Protocol::Sftp,
                     Protocol::Scp,
+                    Protocol::Local,
                 ];
                 let names: Vec<&str> = kinds.iter().map(|kind| tr(kind.label())).collect();
                 let current = kinds
@@ -202,6 +206,17 @@ impl SessionEditor {
                     theme::field(&mut s.folder).hint_text(t!("Optional")),
                 );
                 ui.end_row();
+
+                // A local bookmark has no host to ask for, and the one thing it
+                // does want - which shell - has no other field to live in.
+                if s.protocol == Protocol::Local {
+                    ui.label(t!("Shell"));
+                    ui.add_sized(
+                        [300.0, theme::field_height(ui)],
+                        theme::field(&mut s.local_shell).hint_text(t!("$SHELL")),
+                    );
+                    ui.end_row();
+                }
 
                 if s.protocol == Protocol::Scp {
                     ui.label(t!("SCP direction"));

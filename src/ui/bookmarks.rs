@@ -22,6 +22,10 @@ pub struct Actions {
     pub edit: Option<usize>,
     pub delete: Option<usize>,
     pub new_session: Option<Protocol>,
+    /// Create a folder, with the parent path as the value.
+    pub new_folder: Option<String>,
+    /// A bookmark was dropped on a folder: `(session, destination)`.
+    pub move_to: Option<(usize, String)>,
     /// The window's close box, or `Esc`.
     pub close: bool,
 }
@@ -63,6 +67,9 @@ pub fn window(
                 );
                 if theme::ghost(ui, t!("+ New")).clicked() {
                     actions.new_session = Some(Protocol::Ssh);
+                }
+                if theme::ghost(ui, t!("+ Folder")).clicked() {
+                    actions.new_folder = Some(String::new());
                 }
             });
             ui.add_space(6.0);

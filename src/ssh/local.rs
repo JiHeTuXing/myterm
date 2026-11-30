@@ -1,0 +1,393 @@
+//! Local terminal tabs: a shell on this machine, attached to the same terminal
+//! widget as an SSH shell.
+//!
+//! The widget does not care where its bytes come from, so a local tab reuses
+//! the SSH shapes exactly: a [`TermSink`] for output, the same input channel
+//! type for keystrokes. What differs is only who sits at the other end.
+//!
+//! This used to exist and was dropped when the project was trimmed to
+//! "SSH/SFTP only". It is back because a terminal client that cannot open a
+//! terminal on the machine it runs on is missing its cheapest feature: the one
+//! that needs no server, no credentials and no network.
+//!
+//! Unix only. Windows would need ConPTY; there `spawn` reports that plainly
+//! instead of failing inside a fork that does not exist.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+use anyhow::Result;
+use tokio::sync::mpsc;
+
+use crate::ssh::client::{TermInput, TermSink};
+
+/// A handle to a running local shell.
+///
+/// Cloneable and cheap, because a split view shares one shell: another view of
+/// the same tab has to type into the same pty, not start a second one.
+#[derive(Clone)]
+pub struct PtyHandle {
+    tx: mpsc::UnboundedSender<TermInput>,
+    /// The child's pid, kept so `close` can hang up on it.
+    pid: Arc<AtomicI32>,
+    alive: Arc<AtomicBool>,
+}
+
+/// The shell to run when the session does not name one.
+///
+/// `$SHELL` is what the user's own terminal uses, and it is the only answer
+/// that is right on a desktop whose login shell is not `/bin/bash`. The
+/// fallbacks are checked for existence rather than assumed: an image without
+/// `bash` should still get a terminal.
+pub fn default_shell() -> String {
+    if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()) {
+        if std::path::Path::new(&shell).exists() {
+            return shell;
+        }
+    }
+    for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/sh"] {
+        if std::path::Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
+/// Split a `shell` line into program and arguments.
+///
+/// A session's shell field is free text, so `bash -l` has to work. The split
+/// is on whitespace and nothing is expanded: quoting rules would imply a shell
+/// is parsing this, which would turn the field into a place to inject a command.
+fn parse_shell(shell: &str) -> (String, Vec<String>) {
+    match Some(shell.trim()).filter(|s| !s.is_empty()) {
+        Some(line) => {
+            let mut parts = line.split_whitespace();
+            let program = parts.next().unwrap_or("/bin/sh").to_string();
+            (program, parts.map(str::to_string).collect())
+        }
+        None => (default_shell(), Vec::new()),
+    }
+}
+
+impl PtyHandle {
+    /// Start `shell` (or `$SHELL`) inside a new pseudo-terminal.
+    ///
+    /// The child is given its own session with the pty as its controlling
+    /// terminal. That is what makes job control, `Ctrl+C` and full-screen
+    /// programs behave: without `setsid` and the `TIOCSCTTY` ioctl the shell
+    /// has no terminal to signal, and `vim` would refuse to start.
+    #[cfg(unix)]
+    pub fn spawn(shell: &str, cols: u16, rows: u16, sink: TermSink) -> Result<Self> {
+        use std::io::{Read, Write};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let (program, args) = parse_shell(shell);
+        let winsize = libc::winsize {
+            ws_row: rows.max(2),
+            ws_col: cols.max(2),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: both fds are written by openpty on success and are ordinary
+        // descriptors owned by this process afterwards.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &winsize,
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!(
+                "opening a pseudo-terminal: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        // The program and its arguments are copied into C strings before the
+        // fork, so the child allocates nothing.
+        let c_program = match std::ffi::CString::new(program.clone()) {
+            Ok(s) => s,
+            Err(_) => {
+                // A NUL in the path cannot be exec'd; clean up and report.
+                unsafe {
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                anyhow::bail!("the shell path contains a NUL byte: {program:?}");
+            }
+        };
+        let mut argv: Vec<std::ffi::CString> = Vec::with_capacity(args.len() + 1);
+        argv.push(c_program.clone());
+        for arg in &args {
+            match std::ffi::CString::new(arg.clone()) {
+                Ok(s) => argv.push(s),
+                Err(_) => {
+                    unsafe {
+                        libc::close(master);
+                        libc::close(slave);
+                    }
+                    anyhow::bail!("a shell argument contains a NUL byte: {arg:?}");
+                }
+            }
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        // SAFETY: fork returns once per process. The child branch below only
+        // calls async-signal-safe functions and `execvp`.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(master);
+                libc::close(slave);
+            }
+            anyhow::bail!("forking a shell: {err}");
+        }
+
+        if pid == 0 {
+            // --- child ---
+            // SAFETY: this branch ends in `execvp` or `_exit`, never returns.
+            unsafe {
+                libc::close(master);
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                libc::dup2(slave, 0);
+                libc::dup2(slave, 1);
+                libc::dup2(slave, 2);
+                if slave > 2 {
+                    libc::close(slave);
+                }
+                // Inheriting the GUI's environment is what makes the shell
+                // usable ($PATH, $HOME, $DISPLAY), so only these two are set.
+                let term = std::ffi::CString::new("TERM=xterm-256color").unwrap();
+                let color = std::ffi::CString::new("COLORTERM=truecolor").unwrap();
+                libc::putenv(term.into_raw());
+                libc::putenv(color.into_raw());
+                libc::execvp(c_program.as_ptr(), argv_ptrs.as_ptr());
+                libc::_exit(127);
+            }
+        }
+
+        // --- parent ---
+        // SAFETY: the slave belongs to the child now; closing our copy is what
+        // lets the pty report end-of-file once the child goes.
+        unsafe {
+            libc::close(slave);
+        }
+        // SAFETY: `master` is an owned fd from openpty and the child holds its
+        // own copy, so owning it here - and closing it on drop - is correct.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(master) };
+        let mut writer = reader
+            .try_clone()
+            .map_err(|e| anyhow::anyhow!("duplicating the terminal descriptor: {e}"))?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let pid_slot = Arc::new(AtomicI32::new(pid));
+        let (tx, mut rx) = mpsc::unbounded_channel::<TermInput>();
+
+        // Output: the reader blocks, so it gets its own thread and pushes into
+        // the sink the UI polls - the same shape SSH uses.
+        let alive_out = alive.clone();
+        let pid_out = pid_slot.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.emit(crate::ssh::client::TermEvent::Data(buf[..n].to_vec())),
+                }
+            }
+            alive_out.store(false, Ordering::SeqCst);
+            let exit = reap(pid_out.load(Ordering::SeqCst));
+            sink.emit(crate::ssh::client::TermEvent::Closed { exit });
+        });
+
+        // Input and resize. One thread so the writes and the window size stay
+        // in order with each other.
+        let alive_in = alive.clone();
+        std::thread::spawn(move || {
+            while let Some(input) = rx.blocking_recv() {
+                match input {
+                    TermInput::Data(bytes) => {
+                        if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                    TermInput::Resize { rows, cols } => {
+                        let size = libc::winsize {
+                            ws_row: rows.max(2),
+                            ws_col: cols.max(2),
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        };
+                        // SAFETY: `writer` still owns the fd, and the kernel
+                        // only reads the struct.
+                        unsafe {
+                            libc::ioctl(writer.as_raw_fd(), libc::TIOCSWINSZ, &size);
+                        }
+                    }
+                    TermInput::Eof => break,
+                }
+            }
+            alive_in.store(false, Ordering::SeqCst);
+        });
+
+        Ok(Self {
+            tx,
+            pid: pid_slot,
+            alive,
+        })
+    }
+
+    /// A Windows build has no local pty here; say so instead of pretending.
+    #[cfg(not(unix))]
+    pub fn spawn(_shell: &str, _cols: u16, _rows: u16, _sink: TermSink) -> Result<Self> {
+        anyhow::bail!("a local terminal is not available in this build")
+    }
+
+    pub fn send(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(TermInput::Data(bytes));
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let _ = self.tx.send(TermInput::Resize { rows, cols });
+    }
+
+    /// Hang up. Closing the pty is what tells the shell it is over; `SIGHUP`
+    /// is what a closed terminal sends and reaches a shell that has left the
+    /// pty's foreground group.
+    #[cfg(unix)]
+    pub fn close(&self) {
+        let _ = self.tx.send(TermInput::Eof);
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: the pid came from our own fork.
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn close(&self) {
+        let _ = self.tx.send(TermInput::Eof);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+/// Collect a child's exit code if it has already finished.
+#[cfg(unix)]
+fn reap(pid: libc::pid_t) -> Option<u32> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut status: libc::c_int = 0;
+    // SAFETY: a plain out-parameter the kernel fills in; the pid is our own.
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    if rc <= 0 {
+        return None;
+    }
+    if libc::WIFEXITED(status) {
+        Some(libc::WEXITSTATUS(status) as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn reap(_pid: i32) -> Option<u32> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shell field accepts arguments, and a bare name is passed through.
+    #[test]
+    fn a_shell_line_is_split_into_program_and_arguments() {
+        let (program, args) = parse_shell("  bash -l -i ");
+        assert_eq!(program, "bash");
+        assert_eq!(args, vec!["-l".to_string(), "-i".to_string()]);
+
+        // Nothing after the program: no arguments, not one empty string.
+        let (program, args) = parse_shell("/bin/zsh");
+        assert_eq!(program, "/bin/zsh");
+        assert!(args.is_empty());
+    }
+
+    /// An empty or missing shell falls back to the environment, and never to
+    /// something that does not exist.
+    #[test]
+    fn an_empty_shell_field_falls_back_to_a_real_program() {
+        for empty in ["", "   "] {
+            let (program, args) = parse_shell(empty);
+            assert!(!program.trim().is_empty());
+            assert!(std::path::Path::new(&program).exists(), "{program} must exist");
+            assert!(args.is_empty());
+        }
+    }
+
+    /// A local shell really starts, echoes what it is told, and reports its
+    /// exit. This is the whole contract the terminal widget relies on.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_shell_starts_reads_input_and_reports_its_exit() {
+        use std::sync::mpsc as std_mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = std_mpsc::channel();
+        let sink = TermSink::new(move |event| {
+            let _ = tx.send(event);
+        });
+        // `sh` rather than the login shell: the test must not depend on what
+        // the machine's user happens to run, and `sh` is always there.
+        let handle = PtyHandle::spawn("/bin/sh", 80, 24, sink).expect("spawn a shell");
+        assert!(handle.is_alive());
+
+        handle.send(b"echo myterm-local-$((6*7))\n".to_vec());
+
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(crate::ssh::client::TermEvent::Data(bytes)) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen.contains("myterm-local-42") {
+                        break;
+                    }
+                }
+                Ok(crate::ssh::client::TermEvent::Closed { .. }) => break,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            seen.contains("myterm-local-42"),
+            "the shell must run what it is sent; saw {seen:?}"
+        );
+
+        handle.close();
+        // The pty closing ends the reader thread, which reports the exit.
+        let mut closed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !closed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(crate::ssh::client::TermEvent::Closed { .. }) => closed = true,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "closing the shell must end the tab");
+    }
+}

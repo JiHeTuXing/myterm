@@ -271,6 +271,13 @@ pub struct Session {
     /// `TERM` value advertised to the server.
     pub term: String,
 
+    /// Local only: the shell to run, e.g. `bash` or `/bin/zsh -l`.
+    ///
+    /// Empty means the login shell from `$SHELL`. Kept apart from `term`,
+    /// which is the *value* of `$TERM`, not the program to start.
+    #[serde(default)]
+    pub local_shell: String,
+
     pub cols: u16,
     pub rows: u16,
     /// Open the SFTP browser next to a newly started terminal.
@@ -341,6 +348,7 @@ impl Session {
             protocol,
             port: 22,
             term: "xterm-256color".into(),
+            local_shell: String::new(),
             cols: 100,
             rows: 30,
             sftp_panel: true,
@@ -802,6 +810,8 @@ impl Config {
 pub struct Store {
     pub config: Config,
     pub sessions: Vec<Session>,
+    /// Folders that exist without a session in them.
+    pub folders: Vec<String>,
     config_path: PathBuf,
     sessions_path: PathBuf,
     access: SessionsAccess,
@@ -865,6 +875,7 @@ impl Store {
         let mut store = Self {
             config,
             sessions: Vec::new(),
+            folders: Vec::new(),
             config_path,
             sessions_path,
             access: SessionsAccess::Plain,
@@ -876,8 +887,9 @@ impl Store {
                 store.access = SessionsAccess::Locked;
             }
             Ok(data) => match Self::parse_sessions(&data) {
-                Ok(sessions) => {
+                Ok((sessions, folders)) => {
                     store.sessions = sessions;
+                    store.folders = folders;
                     store.legacy_sessions = true;
                 }
                 Err(_) => {
@@ -901,9 +913,15 @@ impl Store {
         match &self.access {
             // Never turn a locked, corrupt, or unreadable vault into an empty database.
             SessionsAccess::Locked | SessionsAccess::Unavailable => Ok(()),
+            // Nothing to say yet: no sessions and no folders. Writing here
+            // would create an empty file just because a setting was changed.
+            // An empty folder counts as something to say - it is the whole
+            // reason it is stored.
             SessionsAccess::Plain
                 if self.needs_encryption_prompt()
-                    || (self.sessions.is_empty() && !self.sessions_path.exists()) =>
+                    || (self.sessions.is_empty()
+                        && self.folders.is_empty()
+                        && !self.sessions_path.exists()) =>
             {
                 Ok(())
             }
@@ -922,15 +940,21 @@ impl Store {
         }
     }
 
-    fn parse_sessions(bytes: &[u8]) -> Result<Vec<Session>> {
+    fn parse_sessions(bytes: &[u8]) -> Result<(Vec<Session>, Vec<String>)> {
         let text = std::str::from_utf8(bytes).context("Invalid session encoding")?;
         // TOML diagnostics may quote secrets: never return the original parse error.
         toml::from_str::<SessionsFile>(text)
-            .map(|f| f.session)
+            .map(|f| (f.session, f.folder))
             .map_err(|_| anyhow::anyhow!("Invalid session data"))
     }
 
     fn session_text(&self) -> Result<Zeroizing<String>> {
+        let mut folders = self.folders.clone();
+        // A folder some session names exists whether or not it was ever added
+        // by hand, so the file only has to carry the ones nothing names. Kept
+        // sorted so the file does not churn between saves.
+        folders.sort();
+        folders.dedup();
         Ok(Zeroizing::new(toml::to_string_pretty(&SessionsFile {
             session: self
                 .sessions
@@ -938,6 +962,7 @@ impl Store {
                 .filter(|s| !s.jumpserver)
                 .cloned()
                 .collect(),
+            folder: folders,
         })?))
     }
 
@@ -973,10 +998,11 @@ impl Store {
         anyhow::ensure!(self.sessions_locked(), "Sessions are not locked");
         let data = std::fs::read(&self.sessions_path).context("Reading encrypted sessions")?;
         let (key, text) = vault::Key::open(&data, password)?;
-        let mut saved = Self::parse_sessions(&text)?;
+        let (mut saved, folders) = Self::parse_sessions(&text)?;
         // Sessions made while locked are temporary and must not become persisted on unlock.
         self.sessions.clear();
         self.sessions.append(&mut saved);
+        self.folders = folders;
         self.access = SessionsAccess::Encrypted(key);
         Ok(())
     }
@@ -1021,6 +1047,19 @@ impl Store {
     pub fn rename_folder(&mut self, old: &str, new: &str) {
         let old = old.trim_matches('/');
         let new = new.trim_matches('/');
+        for stored in &mut self.folders {
+            let f = stored.trim_matches('/');
+            if f == old {
+                *stored = new.to_string();
+            } else if let Some(rest) = f.strip_prefix(&format!("{old}/")) {
+                *stored = if new.is_empty() {
+                    rest.to_string()
+                } else {
+                    format!("{new}/{rest}")
+                };
+            }
+        }
+        self.folders.retain(|f| !f.is_empty());
         for s in &mut self.sessions {
             let f = s.folder.trim_matches('/');
             if f == old {
@@ -1041,10 +1080,54 @@ impl Store {
             let f = s.folder.trim_matches('/');
             !(f == folder || f.starts_with(&format!("{folder}/")))
         });
+        self.folders.retain(|f| {
+            let f = f.trim_matches('/');
+            !(f == folder || f.starts_with(&format!("{folder}/")))
+        });
     }
 
+    /// File one session under `folder`. An empty folder means the top level.
+    ///
+    /// Returns whether anything changed, so a drop onto the folder the session
+    /// already lives in does not dirty the file and rewrite it.
+    pub fn move_session(&mut self, index: usize, folder: &str) -> bool {
+        let Some(session) = self.sessions.get_mut(index) else {
+            return false;
+        };
+        let target = folder.trim_matches('/').to_string();
+        if session.folder.trim_matches('/') == target {
+            return false;
+        }
+        session.folder = target;
+        true
+    }
+
+    /// Every folder that exists, whether or not a session is filed in it.
+    ///
+    /// Both sources are needed: a stored folder may be empty (that is the
+    /// point of storing it), and a session can name a folder that was never
+    /// created by hand - a hand-edited file, or a session saved straight into
+    /// a typed path.
     pub fn folders(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        let handle = |out: &mut Vec<String>, path: String| {
+            if !path.is_empty() && !out.contains(&path) {
+                out.push(path);
+            }
+        };
+        for stored in &self.folders {
+            // A stored child implies its parents: "a/b" cannot be shown
+            // without "a" above it.
+            let mut path = String::new();
+            for part in stored.split('/').filter(|p| !p.is_empty()) {
+                path = if path.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{path}/{part}")
+                };
+                handle(&mut out, path.clone());
+            }
+        }
         for s in &self.sessions {
             let mut path = String::new();
             for part in s.folder_parts() {
@@ -1053,13 +1136,33 @@ impl Store {
                 } else {
                     format!("{path}/{part}")
                 };
-                if !out.contains(&path) {
-                    out.push(path.clone());
-                }
+                handle(&mut out, path.clone());
             }
         }
         out.sort();
         out
+    }
+
+    /// Create `folder` (and its parents) with no session in it.
+    ///
+    /// Idempotent: creating a folder that already exists is not an error and
+    /// does not add a duplicate.
+    pub fn ensure_folder(&mut self, folder: &str) {
+        let folder = folder.trim_matches('/');
+        if folder.is_empty() {
+            return;
+        }
+        let mut path = String::new();
+        for part in folder.split('/').filter(|p| !p.is_empty()) {
+            path = if path.is_empty() {
+                part.to_string()
+            } else {
+                format!("{path}/{part}")
+            };
+            if !self.folders.iter().any(|f| f == &path) {
+                self.folders.push(path.clone());
+            }
+        }
     }
 }
 
@@ -1067,6 +1170,13 @@ impl Store {
 struct SessionsFile {
     #[serde(default)]
     session: Vec<Session>,
+    /// Folders with no session in them.
+    ///
+    /// A folder used to exist only while a session named it, so an empty one
+    /// could not be stored - and an empty folder is what a user needs in order
+    /// to drag bookmarks into it. Stored flat: every path, parents included.
+    #[serde(default)]
+    folder: Vec<String>,
 }
 
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -1107,7 +1217,6 @@ mod vault_tests {
     /// Zero in the file means "keep the session however quiet it gets", which
     /// is a number the SSH layer will never reach rather than an `Option` it
     /// does not accept.
-    #[test]
     /// Zero hands the SSH layer its own "no limit", so the session is kept
     /// however quiet the far end goes.
     #[test]
@@ -1274,6 +1383,7 @@ mod vault_tests {
             &store.sessions_path,
             &SessionsFile {
                 session: store.sessions.clone(),
+                folder: Vec::new(),
             },
         )
         .unwrap();
@@ -1348,5 +1458,64 @@ mod vault_tests {
         seed(&mut store);
         store.save().unwrap();
         assert!(store.sessions_path.is_dir());
+    }
+
+    /// An empty folder has to survive a save and a reload.
+    ///
+    /// It exists only so a bookmark can be dropped into it, so if the file
+    /// forgot it the drop target would vanish on the next launch.
+    #[test]
+    fn an_empty_folder_is_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        store.ensure_folder("Clients/Production");
+        store.save().unwrap();
+
+        let reopened = Store::load_from(dir.path(), false);
+        // Both levels are stored, because a child cannot be shown without its
+        // parent and the store is what the tree is built from.
+        assert!(reopened.folders.contains(&"Clients".to_string()));
+        assert!(reopened.folders.contains(&"Clients/Production".to_string()));
+        assert!(reopened.folders().contains(&"Clients/Production".to_string()));
+    }
+
+    /// Creating the same folder twice must not duplicate it.
+    #[test]
+    fn creating_a_folder_twice_keeps_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        store.ensure_folder("Ops");
+        store.ensure_folder("Ops");
+        store.ensure_folder("/Ops/");
+        let count = store.folders.iter().filter(|f| *f == "Ops").count();
+        assert_eq!(count, 1);
+    }
+
+    /// Dropping a bookmark onto a folder files it there, and doing it again
+    /// reports no change so the file is not rewritten for nothing.
+    #[test]
+    fn a_session_moves_between_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        store.sessions.push(Session::new(Protocol::Ssh));
+        assert!(store.move_session(0, "Clients"));
+        assert_eq!(store.sessions[0].folder, "Clients");
+        assert!(!store.move_session(0, "Clients"), "already there");
+        // Dropping on the blank panel takes it back to the top level.
+        assert!(store.move_session(0, ""));
+        assert!(store.sessions[0].folder.is_empty());
+    }
+
+    /// Deleting a folder takes its stored entry with it, and a rename moves it.
+    #[test]
+    fn deleting_a_folder_removes_it_and_renaming_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        store.ensure_folder("Old/Child");
+        store.rename_folder("Old", "New");
+        assert!(store.folders.contains(&"New".to_string()));
+        assert!(store.folders.contains(&"New/Child".to_string()));
+        store.delete_folder("New");
+        assert!(store.folders.is_empty(), "the folder and its child are gone");
     }
 }

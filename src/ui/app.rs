@@ -474,6 +474,7 @@ impl std::ops::DerefMut for Tab {
 
 /// The shared slots of one view, so a connect task can start a shell for it
 /// without keeping the tab borrowed.
+#[derive(Clone)]
 struct PaneHandles {
     emu: Arc<Mutex<Emulator>>,
     backend: Arc<Mutex<Option<Backend>>>,
@@ -1025,13 +1026,73 @@ impl App {
         }
     }
 
+    /// Open the bookmark editor on a new, unsaved session.
+    ///
+    /// Every "new bookmark" entry point goes through here: the protocol is
+    /// picked inside the dialog, so the caller only decides which one to start
+    /// on. Keeping one function means the four menus cannot drift into
+    /// different titles for the same dialog.
+    fn open_new_bookmark(&mut self, protocol: Protocol) {
+        let session = self.store.config.new_session(protocol);
+        self.editor = Some(
+            dialogs::SessionEditor::new(session, t!("New bookmark"))
+                .with_store_passwords(self.store.config.store_passwords),
+        );
+        self.editor_index = None;
+    }
+
     /// Start a session exactly like a double-click in the sidebar.
     fn launch(&mut self, session: Session) {
         let index = self.new_tab(session.clone());
         match session.protocol {
+            // A local tab has no transport to wait for: the shell starts here
+            // and is live by the time this returns, so it must not go through
+            // `start_ssh` and try to dial an empty hostname.
+            Protocol::Local => self.start_local(index),
             Protocol::Scp => self.start_scp(index),
             _ => self.start_ssh(index),
         }
+    }
+
+    /// Open a shell on this machine for a local tab.
+    ///
+    /// The shell is live by the time this returns - there is no transport to
+    /// dial - so unlike `start_ssh` it does not go through the runtime.
+    ///
+    /// Each view gets its own shell. An SSH split can share one transport and
+    /// open a second channel over it, but a local split has no transport to
+    /// share: two views onto one pty would show the same screen twice, which
+    /// is not what a split is for.
+    fn start_local(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let shell = tab.session.local_shell.clone();
+        let cols = tab.session.cols;
+        let rows = tab.session.rows;
+        let Some(ctx) = self.ctx.clone() else { return };
+        let handles: Vec<PaneHandles> = tab
+            .panes
+            .iter()
+            .map(|pane| PaneHandles {
+                emu: pane.emu.clone(),
+                backend: pane.backend.clone(),
+                status: pane.status.clone(),
+            })
+            .collect();
+        for pane in &handles {
+            let sink = Self::sink_for_handles(pane, ctx.clone());
+            match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
+                Ok(handle) => {
+                    *pane.backend.lock().unwrap() = Some(Backend::Local(handle));
+                    *pane.status.lock().unwrap() = Status::Running;
+                }
+                Err(err) => {
+                    *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                }
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// What is on screen right now, in the shape [`session_state`] keeps.
@@ -2243,7 +2304,9 @@ impl eframe::App for App {
                         .map(|tab| tab.session.target())
                         .collect();
                     crate::ui::fill_available(ui, |ui| {
-                        let actions = self.sidebar.ui(ui, &self.store.sessions, &live);
+                        let actions =
+                            self.sidebar
+                                .ui(ui, &self.store.sessions, &self.store.folders, &live);
                         self.apply_sidebar_actions(actions);
                     });
                 });
@@ -2741,15 +2804,7 @@ impl App {
                     let session = self.store.config.new_session(Protocol::Ssh);
                     self.launch(session);
                 }
-                Shortcut::NewSession => {
-                    let protocol = self.store.config.default_protocol;
-                    let session = self.store.config.new_session(protocol);
-                    self.editor = Some(
-                        dialogs::SessionEditor::new(session, t!("New session"))
-                            .with_store_passwords(self.store.config.store_passwords),
-                    );
-                    self.editor_index = None;
-                }
+                Shortcut::NewSession => self.open_new_bookmark(self.store.config.default_protocol),
                 Shortcut::CloseTab => self.close_active_tab(),
                 Shortcut::CloseView => self.close_focused_view(),
                 Shortcut::SplitRight => self.split_tab(self.active, false),
@@ -3187,13 +3242,10 @@ impl App {
             self.dirty = true;
         }
         if let Some((protocol, folder)) = actions.new_session {
-            let mut session = self.store.config.new_session(protocol);
-            session.folder = folder;
-            self.editor = Some(
-                dialogs::SessionEditor::new(session, t!("New session"))
-                    .with_store_passwords(self.store.config.store_passwords),
-            );
-            self.editor_index = None;
+            self.open_new_bookmark(protocol);
+            if let Some(editor) = &mut self.editor {
+                editor.session.folder = folder;
+            }
         }
         if let Some(folder) = actions.new_folder {
             let title = if folder.is_empty() {
@@ -3222,6 +3274,11 @@ impl App {
         if let Some(folder) = actions.delete_folder {
             self.store.delete_folder(&folder);
             self.dirty = true;
+        }
+        if let Some((index, folder)) = actions.move_to {
+            if self.store.move_session(index, &folder) {
+                self.dirty = true;
+            }
         }
         if actions.open_settings {
             self.show_settings = true;
@@ -3337,39 +3394,17 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(tl!("New SSH session...\tCtrl+Shift+N")).clicked() {
+                    // One entry. The protocol - SSH, SFTP, SCP or a local
+                    // shell - is the first field of the dialog that follows,
+                    // so asking which kind first was a menu that only ever
+                    // opened the same form.
+                    if ui.button(tl!("New bookmark...\tCtrl+Shift+N")).clicked() {
                         let session = self.store.config.new_session(Protocol::Ssh);
                         self.editor = Some(
-                            dialogs::SessionEditor::new(session, t!("New session"))
+                            dialogs::SessionEditor::new(session, t!("New bookmark"))
                                 .with_store_passwords(self.store.config.store_passwords),
                         );
                         self.editor_index = None;
-                        ui.close();
-                    }
-                    if ui.button(tl!("New SFTP browser")).clicked() {
-                        let session = self.store.config.new_session(Protocol::Sftp);
-                        self.editor = Some(
-                            dialogs::SessionEditor::new(session, t!("New SFTP session"))
-                                .with_store_passwords(self.store.config.store_passwords),
-                        );
-                        self.editor_index = None;
-                        ui.close();
-                    }
-                    if ui.button(tl!("New SCP session")).clicked() {
-                        let session = self.store.config.new_session(Protocol::Scp);
-                        self.editor = Some(
-                            dialogs::SessionEditor::new(session, t!("New SCP session"))
-                                .with_store_passwords(self.store.config.store_passwords),
-                        );
-                        self.editor_index = None;
-                        ui.close();
-                    }
-                    if ui.button(tl!("New folder")).clicked() {
-                        self.name_prompt = Some(NamePrompt {
-                            title: t!("New folder").to_string(),
-                            value: t!("New folder").to_string(),
-                            kind: NameKind::NewFolder,
-                        });
                         ui.close();
                     }
                     ui.separator();
@@ -3966,12 +4001,7 @@ impl App {
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
         }
         if select == Some(usize::MAX) {
-            let session = self.store.config.new_session(Protocol::Ssh);
-            self.editor = Some(
-                dialogs::SessionEditor::new(session, t!("New session"))
-                    .with_store_passwords(self.store.config.store_passwords),
-            );
-            self.editor_index = None;
+            self.open_new_bookmark(Protocol::Ssh);
             return;
         }
         if let Some(index) = select {
@@ -4974,14 +5004,7 @@ impl App {
         });
 
         match action {
-            Some(0) => {
-                let session = self.store.config.new_session(Protocol::Ssh);
-                self.editor = Some(
-                    dialogs::SessionEditor::new(session, t!("New session"))
-                        .with_store_passwords(self.store.config.store_passwords),
-                );
-                self.editor_index = None;
-            }
+            Some(0) => self.open_new_bookmark(Protocol::Ssh),
             Some(1) => self.show_bookmarks_window = true,
             Some(2) => self.show_settings = true,
             _ => {}
@@ -5520,12 +5543,27 @@ impl App {
                         self.dirty = true;
                     }
                     if let Some(protocol) = actions.new_session {
-                        let session = self.store.config.new_session(protocol);
-                        self.editor = Some(
-                            dialogs::SessionEditor::new(session, t!("New session"))
-                                .with_store_passwords(self.store.config.store_passwords),
-                        );
-                        self.editor_index = None;
+                        self.open_new_bookmark(protocol);
+                    }
+                    if let Some(parent) = actions.new_folder {
+                        self.name_prompt = Some(NamePrompt {
+                            title: if parent.is_empty() {
+                                t!("New folder").to_string()
+                            } else {
+                                t!("New folder in {0}", parent)
+                            },
+                            value: if parent.is_empty() {
+                                t!("New folder").to_string()
+                            } else {
+                                format!("{parent}/{}", t!("New folder"))
+                            },
+                            kind: NameKind::NewFolder,
+                        });
+                    }
+                    if let Some((index, folder)) = actions.move_to {
+                        if self.store.move_session(index, &folder) {
+                            self.dirty = true;
+                        }
                     }
                 }
             });
@@ -5945,13 +5983,15 @@ impl App {
         let value = done.value.trim().to_string();
         match done.kind {
             NameKind::NewFolder => {
-                let mut session = self.store.config.new_session(Protocol::Ssh);
-                session.folder = value;
-                self.editor = Some(
-                    dialogs::SessionEditor::new(session, t!("New session"))
-                        .with_store_passwords(self.store.config.store_passwords),
-                );
-                self.editor_index = None;
+                // A folder on its own. It used to chain straight into a new
+                // bookmark, which made an empty folder impossible to create -
+                // and an empty folder is exactly what a user needs in order to
+                // drag existing bookmarks into it.
+                if !value.is_empty() {
+                    self.store.ensure_folder(&value);
+                    self.sidebar.expand(&value);
+                    self.dirty = true;
+                }
             }
             NameKind::RenameFolder(old) => {
                 if !value.is_empty() && value != old {
@@ -6662,6 +6702,70 @@ mod tests {
         assert_eq!(app.tabs[0].session.name, "production");
     }
 
+    /// A local bookmark opens a real shell, and what is typed reaches it.
+    ///
+    /// This is the end-to-end contract that `ssh::local` cannot prove alone:
+    /// the tab has to be routed to the local backend instead of to `start_ssh`
+    /// (which would try to dial an empty hostname), and the emulator has to
+    /// receive what the pty writes back.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_bookmark_opens_a_shell_that_runs_commands() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Local);
+        session.name = "local".into();
+        session.local_shell = "/bin/sh".into();
+        app.launch(session);
+
+        assert_eq!(app.tabs.len(), 1, "the tab is open");
+        let tab = &app.tabs[0];
+        assert!(
+            matches!(
+                *tab.panes[0].status.lock().unwrap(),
+                Status::Running
+            ),
+            "a local tab is live as soon as it is opened, with no transport to dial"
+        );
+        let backend = tab.panes[0].backend.lock().unwrap();
+        let backend = backend.as_ref().expect("a local backend");
+        assert!(
+            matches!(backend, Backend::Local(_)),
+            "a local tab must not be attached to SSH"
+        );
+        // Send the command the way the widget does, then let the reader thread
+        // deliver the shell's answer.
+        backend.send(b"echo LOCAL_OK_$((6*7))\n".to_vec());
+        let _ = backend;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline {
+            text = app.tabs[0].pane().emu.lock().unwrap().all_text();
+            if text.contains("LOCAL_OK_42") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            text.contains("LOCAL_OK_42"),
+            "the shell's output must reach the screen; saw {text:?}"
+        );
+    }
+
+    /// A saved folder with nothing in it still shows, so it can be a drop
+    /// target before anything has been filed there.
+    #[test]
+    fn an_empty_folder_is_listed_in_the_sidebar() {
+        let (mut app, _dir) = test_app();
+        app.store.ensure_folder("Ops");
+        assert!(app.store.sessions.is_empty());
+        assert!(
+            app.store.folders().contains(&"Ops".to_string()),
+            "the tree is built from this list, so the folder has to be in it"
+        );
+    }
+
     /// The session list has to be on screen before a tab exists.
     ///
     /// A fresh install starts with no tabs and no saved sessions, so the
@@ -6670,7 +6774,6 @@ mod tests {
     /// make a session in the list, had no list to make it in.
     #[test]
     fn the_session_list_is_shown_on_a_window_with_no_tabs() {
-        use super::*;
         let (mut app, _dir) = test_app();
         app.store.config.show_sidebar = true;
         assert!(app.tabs.is_empty(), "this is the first-run state");
