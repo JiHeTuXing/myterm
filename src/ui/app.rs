@@ -2161,7 +2161,7 @@ impl App {
         // The native caption follows the theme too, through DWM rather than
         // winit or a self-drawn frame.
         #[cfg(target_os = "windows")]
-        super::windows_caption::follow(ctx, &theme::tokens(self.store.config.theme, &self.palette));
+        super::windows_caption::follow(ctx, &theme::tokens(self.store.config.theme));
     }
 
     /// The shortcut table, defaults plus the user's overrides.
@@ -5340,9 +5340,10 @@ fn welcome_row(ui: &mut Ui, width: f32, glyph: &str, title: &str, detail: &str) 
         FontId::proportional(11.5),
         muted,
     );
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(title)
+    // No hover text: the row already says its name in full, and a tooltip that
+    // repeats it lands on the row below - which is what made the second and
+    // third entries look like they had overlapping labels.
+    response.on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
 }
 

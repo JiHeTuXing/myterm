@@ -860,8 +860,17 @@ pub fn settings_dialog(
                         .unwrap_or(0);
                     let names: Vec<&str> = LOOKS.iter().map(|look| look.label()).collect();
                     if let Some(index) = theme::segmented(ui, &names, current) {
-                        config.theme = LOOKS[index];
-                        changed = true;
+                        let picked = LOOKS[index];
+                        if picked != config.theme {
+                            // The palette follows the look. Leaving it behind
+                            // meant switching from Paper to Retro kept the
+                            // light scheme, which then silently fell back to
+                            // Retro's own - the stored config saying one thing
+                            // and the window showing another.
+                            config.theme = picked;
+                            config.palette = picked.default_palette().to_string();
+                            changed = true;
+                        }
                     }
                     ui.label(
                         RichText::new(tl!("Modern is the default. Plain is neutral grey, Retro is amber on warm black."))

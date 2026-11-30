@@ -986,7 +986,7 @@ mod tests {
                         apply(ui.ctx(), theme, &palette, 14.0);
                         assert_eq!(
                             ui.ctx().global_style().visuals.dark_mode,
-                            theme != Theme::Light
+                            theme.dark()
                         );
                         egui::CentralPanel::default().show(ui, |ui| {
                             ui.label("SSH 终端");
@@ -1016,7 +1016,7 @@ mod tests {
     fn opening_and_closing_menus_does_not_change_the_native_window() {
         let ctx = Context::default();
         let mut menu_rect = Rect::NOTHING;
-        for theme in [Theme::Midnight, Theme::Light, Theme::Dark] {
+        for theme in [Theme::Modern, Theme::Paper, Theme::Plain] {
             let mut open = false;
             for step in 0..7 {
                 let pointer = menu_rect.center();
