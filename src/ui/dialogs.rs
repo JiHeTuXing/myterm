@@ -845,27 +845,29 @@ pub fn settings_dialog(
                         )
                         .changed();
                     ui.add_space(4.0);
-                    ui.label(RichText::new(tl!("Theme")).size(11.5).color(muted));
-                    let looks = [
-                        ("myterm", crate::config::Theme::Midnight),
-                        ("Dark", crate::config::Theme::Dark),
-                        ("Light", crate::config::Theme::Light),
-                        ("Frost Ice", crate::config::Theme::FrostIce),
-                        ("Frost Slate", crate::config::Theme::FrostSlate),
-                        ("Nord", crate::config::Theme::Nord),
-                        ("Dracula", crate::config::Theme::Dracula),
-                        ("Sepia", crate::config::Theme::Sepia),
-                        ("OLED", crate::config::Theme::Oled),
+                    ui.label(RichText::new(tl!("Look")).size(11.5).color(muted));
+                    // Four complete looks. Each carries its own terminal
+                    // palette, so there is nothing here to mis-match.
+                    const LOOKS: [crate::config::Theme; 4] = [
+                        crate::config::Theme::Modern,
+                        crate::config::Theme::Plain,
+                        crate::config::Theme::Retro,
+                        crate::config::Theme::Paper,
                     ];
-                    let current = looks
+                    let current = LOOKS
                         .iter()
-                        .position(|(_, look)| *look == config.theme)
+                        .position(|look| *look == config.theme)
                         .unwrap_or(0);
-                    let names: Vec<&str> = looks.iter().map(|(name, _)| *name).collect();
+                    let names: Vec<&str> = LOOKS.iter().map(|look| look.label()).collect();
                     if let Some(index) = theme::segmented(ui, &names, current) {
-                        config.theme = looks[index].1;
+                        config.theme = LOOKS[index];
                         changed = true;
                     }
+                    ui.label(
+                        RichText::new(tl!("Modern is the default. Plain is neutral grey, Retro is amber on warm black."))
+                            .size(11.0)
+                            .color(muted),
+                    );
 
                     // Below the theme, and labelled with the ground it belongs
                     // on: a palette is only half a look, and picking one that

@@ -423,28 +423,46 @@ impl Session {
 // Terminal appearance
 // ---------------------------------------------------------------------------
 
+/// The look of the whole window, terminal included.
+///
+/// Four complete looks rather than nine half-configurable ones. A theme used to
+/// be only the interface's colours while the terminal read a separate palette,
+/// so `theme = "light"` with `palette = "myterm Dark"` drew a white sidebar
+/// beside a black terminal. Each variant here fixes its own palette; see
+/// [`Theme::palette`].
+///
+/// The old names are aliases, so a `config.toml` written by an earlier version
+/// keeps working: the six themes that were folded into these four map onto the
+/// nearest surviving look rather than resetting to the default.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
-    Dark,
-    Light,
-    /// The default look: the colours of the application icon, deep navy with
-    /// a cyan accent.
+    /// Neutral greys and a blue accent: iTerm2's default, nothing drawing
+    /// attention to itself.
+    Plain,
+
+    /// Deep navy with cyan - the colours of the application icon. This is the
+    /// look the project has shipped since its first release, and the default.
     #[default]
-    #[serde(alias = "imgo", alias = "ImGo")]
-    Midnight,
-    /// Low-saturation cool grey-blue, soft borders, frosted panels.
-    FrostIce,
-    /// The grey-blue sibling of Frost: quieter, closer to graphite.
-    FrostSlate,
-    /// The Nordic palette: muted blues and greys with a steel accent.
-    Nord,
-    /// Violet on charcoal, after the well-known dark scheme.
-    Dracula,
-    /// Warm paper for long reading sessions.
-    Sepia,
-    /// True black for OLED panels.
-    Oled,
+    #[serde(
+        alias = "midnight",
+        alias = "imgo",
+        alias = "ImGo",
+        alias = "nord",
+        alias = "dracula",
+        alias = "oled",
+        alias = "dark",
+        alias = "frostice",
+        alias = "frostslate"
+    )]
+    Modern,
+
+    /// Warm paper and amber ink, after a phosphor terminal.
+    Retro,
+
+    /// The light look: tinted paper rather than white.
+    #[serde(alias = "light", alias = "sepia")]
+    Paper,
 }
 
 impl Theme {
@@ -456,15 +474,30 @@ impl Theme {
     /// together. `Config::paired_palette` uses this to keep the two in the
     /// same world.
     pub fn dark(self) -> bool {
-        !matches!(self, Theme::Light | Theme::Sepia)
+        !matches!(self, Theme::Paper)
     }
 
-    /// The palette to use with this theme when no explicit choice was made.
+    /// The built-in palette this look is drawn with.
+    ///
+    /// Not a preference: a look owns its terminal colours. The separate
+    /// `palette` setting survives only so a user can swap the sixteen ANSI
+    /// hues *within* the same ground - see [`Config::palette`].
     pub fn default_palette(self) -> &'static str {
-        if self.dark() {
-            "myterm Dark"
-        } else {
-            "myterm Light"
+        match self {
+            Theme::Plain => "Charcoal",
+            Theme::Modern => "myterm Dark",
+            Theme::Retro => "Retro Amber",
+            Theme::Paper => "myterm Light",
+        }
+    }
+
+    /// A human name for the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Plain => "Plain",
+            Theme::Modern => "Modern",
+            Theme::Retro => "Retro",
+            Theme::Paper => "Paper",
         }
     }
 }
@@ -593,6 +626,35 @@ impl Palette {
                     [0xff, 0xff, 0xff],
                 ],
             },
+            // Amber on warm black: a phosphor terminal seen through dust.
+            // The sixteen hues are pulled toward amber so an `ls --color` still
+            // reads as red/green/blue, but everything unlit is the same warm
+            // brown, which is what makes it feel like hardware rather than
+            // like a dark theme with a filter over it.
+            "Retro Amber" => Palette {
+                foreground: [0xe8, 0xc8, 0x84],
+                background: [0x0d, 0x0b, 0x07],
+                cursor: [0xf0, 0xa8, 0x30],
+                selection: [0x3a, 0x2a, 0x12],
+                ansi: [
+                    [0x2a, 0x22, 0x18],
+                    [0xc0, 0x4a, 0x30],
+                    [0x8a, 0x9a, 0x40],
+                    [0xd0, 0x92, 0x28],
+                    [0x6a, 0x7a, 0x9a],
+                    [0xa0, 0x70, 0x80],
+                    [0x7a, 0x9a, 0x90],
+                    [0xc8, 0xb0, 0x88],
+                    [0x4a, 0x3c, 0x2c],
+                    [0xe0, 0x6a, 0x4a],
+                    [0xa8, 0xba, 0x58],
+                    [0xf0, 0xb0, 0x40],
+                    [0x8a, 0x9a, 0xba],
+                    [0xc0, 0x8a, 0x9a],
+                    [0x96, 0xba, 0xac],
+                    [0xf4, 0xe2, 0xb8],
+                ],
+            },
             // The default, and the one the interface is dressed with: the
             // terminal the cat is curled around, cut out of the same navy as
             // the tile it sleeps on - `(10, 19, 33)` to `(19, 36, 61)` across
@@ -632,8 +694,15 @@ impl Palette {
         }
     }
 
-    pub fn names() -> [&'static str; 5] {
-        ["myterm Dark", "Charcoal", "Classic", "myterm Light", "Xterm"]
+    pub fn names() -> [&'static str; 6] {
+        [
+            "myterm Dark",
+            "Charcoal",
+            "Retro Amber",
+            "Classic",
+            "myterm Light",
+            "Xterm",
+        ]
     }
 
     /// Whether this palette is meant for a dark ground.
@@ -758,8 +827,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             language: "auto".into(),
-            theme: Theme::Midnight,
-            palette: "myterm Dark".into(),
+            theme: Theme::default(),
+            palette: Theme::default().default_palette().into(),
             // Use the platform's standard monospace face, with grid and CJK
             // fallbacks installed separately by the terminal renderer.
             font_family: if cfg!(target_os = "windows") {
@@ -1515,6 +1584,52 @@ mod vault_tests {
         assert!(store.sessions_path.is_dir());
     }
 
+    /// A config written before the themes were consolidated still loads.
+    ///
+    /// Nine looks collapsed into four. A user's `config.toml` still says
+    /// `theme = "light"` or `"midnight"`, and silently resetting that to the
+    /// default would look like the setting had been forgotten.
+    #[test]
+    fn the_old_theme_names_still_load_as_the_nearest_look() {
+        let cases = [
+            ("light", Theme::Paper),
+            ("sepia", Theme::Paper),
+            ("midnight", Theme::Modern),
+            ("dark", Theme::Modern),
+            ("oled", Theme::Modern),
+            ("nord", Theme::Modern),
+            ("dracula", Theme::Modern),
+            ("frostice", Theme::Modern),
+            ("frostslate", Theme::Modern),
+        ];
+        for (written, expected) in cases {
+            #[derive(Deserialize)]
+            struct One {
+                theme: Theme,
+            }
+            let parsed = toml::from_str::<One>(&format!("theme = \"{written}\"\n"))
+                .unwrap_or_else(|e| panic!("{written}: {e}"))
+                .theme;
+            assert_eq!(parsed, expected, "{written} should map to {expected:?}");
+        }
+
+        // The four current names round-trip as themselves.
+        for look in [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper] {
+            let text = format!("theme = \"{}\"\n", match look {
+                Theme::Plain => "plain",
+                Theme::Modern => "modern",
+                Theme::Retro => "retro",
+                Theme::Paper => "paper",
+            });
+            #[derive(Deserialize)]
+            struct One {
+                theme: Theme,
+            }
+            let parsed = toml::from_str::<One>(&text).unwrap().theme;
+            assert_eq!(parsed, look);
+        }
+    }
+
     /// A theme and a palette of opposite brightness must not be drawn together.
     ///
     /// The two are separate settings, so `theme = "light"` with
@@ -1525,7 +1640,7 @@ mod vault_tests {
     fn a_palette_of_the_wrong_brightness_is_replaced_by_the_themes_own() {
         let mut config = Config::default();
 
-        config.theme = Theme::Light;
+        config.theme = Theme::Paper;
         config.palette = "myterm Dark".into();
         assert!(config.palette_was_overridden(), "dark palette under a light theme");
         assert!(
@@ -1533,13 +1648,13 @@ mod vault_tests {
             "the light theme has to get a light palette"
         );
 
-        config.theme = Theme::Midnight;
+        config.theme = Theme::Modern;
         config.palette = "myterm Light".into();
         assert!(config.palette_was_overridden(), "light palette under a dark theme");
         assert!(config.palette().is_dark(), "a dark theme keeps a dark ground");
 
         // A pair that already agrees is left exactly as chosen.
-        config.theme = Theme::Midnight;
+        config.theme = Theme::Modern;
         config.palette = "myterm Dark".into();
         assert!(!config.palette_was_overridden());
         assert_eq!(config.palette().background, [0x0d, 0x15, 0x20]);
@@ -1563,17 +1678,7 @@ mod vault_tests {
     /// Arguably the important half: every theme gets a palette it can live with.
     #[test]
     fn every_theme_pairs_with_a_matching_palette() {
-        for theme in [
-            Theme::Dark,
-            Theme::Light,
-            Theme::Midnight,
-            Theme::FrostIce,
-            Theme::FrostSlate,
-            Theme::Nord,
-            Theme::Dracula,
-            Theme::Sepia,
-            Theme::Oled,
-        ] {
+        for theme in [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper] {
             let palette = Palette::preset(theme.default_palette());
             assert!(
                 palette.suits(theme),

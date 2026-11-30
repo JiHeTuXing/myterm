@@ -525,6 +525,9 @@ pub struct App {
     instance: Option<crate::instance::Instance>,
     store: Store,
     palette: Palette,
+    /// The look last applied, so a change to it can be noticed. The palette
+    /// alone was compared, which meant switching theme repainted nothing.
+    theme: crate::config::Theme,
     runtime: Arc<tokio::runtime::Runtime>,
     ctx: Option<Context>,
     tabs: Vec<Tab>,
@@ -635,6 +638,7 @@ impl App {
         #[cfg(target_os = "windows")]
         super::windows_caption::initialize(cc);
         let store = Store::load();
+        let initial_theme = store.config.theme;
         i18n::set(resolve_lang(&store.config.language));
         let palette = store.config.palette();
         let font = FontId::monospace(store.config.font_size);
@@ -664,6 +668,7 @@ impl App {
             instance: None,
             store,
             palette,
+            theme: initial_theme,
             runtime,
             ctx: Some(cc.egui_ctx.clone()),
             tabs: Vec::new(),
@@ -2144,6 +2149,9 @@ fn install_fallback(
 impl App {
     /// Repaint the whole shell with the tokens of the chosen theme.
     fn apply_theme(&self, ctx: &Context) {
+        let t = theme::tokens(self.store.config.theme);
+        log::info!("theme {:?} dark={} surface={:?} panel_fill={:?}",
+            self.store.config.theme, t.dark, t.surface, ctx.global_style().visuals.panel_fill);
         theme::apply(
             ctx,
             self.store.config.theme,
@@ -2172,7 +2180,8 @@ impl App {
             ctx.request_repaint();
         }
         let palette = self.store.config.palette();
-        let palette_changed = palette != self.palette;
+        let theme = self.store.config.theme;
+        let palette_changed = palette != self.palette || theme != self.theme;
         let font = FontId::monospace(self.store.config.font_size);
         let font_changed = font != self.font;
         if palette_changed {
@@ -2183,6 +2192,7 @@ impl App {
                 }
             }
             self.palette = palette;
+            self.theme = theme;
         }
         // The font atlas only exists once a frame is being laid out, which is
         // why the grid is measured here rather than in `with_startup`: the
@@ -2210,6 +2220,26 @@ impl App {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for App {
+    /// The colour the window is cleared to before anything is drawn.
+    ///
+    /// eframe's default is a translucent near-black, which is right for a dark
+    /// look and shows through as system grey under a light one - the panels
+    /// looked painted on a slab of `#939496` while the dialogs were correctly
+    /// light. Clearing to the look's own surface makes the whole window one
+    /// ground, and makes the gaps a resized window shows the right colour.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Not `tokens(...).surface.to_normalized_gamma_f32()`: on the glow
+        // backend this Mesa build declares ARB_framebuffer_sRGB, and the clear
+        // value is then treated as linear while egui paints in gamma space.
+        // The two disagree by exactly the sRGB curve - `#F2F4F7` arrived on
+        // screen as `#939496` - which is invisible on a dark look and obvious
+        // on a light one.
+        //
+        // Taking the value from `visuals` keeps the clear in step with what
+        // egui is actually painting, whichever path the backend takes.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Everything that starts a transfer spawns onto the runtime, and a drop
         // handled here is one of them: `take_dropped_files` queues an upload
@@ -2248,6 +2278,20 @@ impl eframe::App for App {
         // Browser and transfer jobs call `tokio::spawn` straight from the UI.
         let _guard = self.runtime.enter();
         let ctx = ui.ctx().clone();
+
+        // The look is installed on this `Ui` before anything is drawn.
+        //
+        // eframe builds the root `Ui` from a style it took *before* this call,
+        // so writing the style to the context alone dressed the dialogs -
+        // which read `ctx.global_style()` - while the panels went on painting
+        // with the snapshot the root `Ui` still held. That was the grey slab:
+        // `from_gray(148)`, egui's untouched default, beside a correctly
+        // themed dialog. Panels inherit a style from their parent `Ui`, so
+        // setting it here reaches every one of them.
+        ui.set_style(theme::style_for(
+            self.store.config.theme,
+            self.store.config.font_size,
+        ));
 
         self.sync_config(&ctx);
         self.record_window_size(&ctx);
@@ -2292,7 +2336,17 @@ impl eframe::App for App {
             } else {
                 egui::Panel::left("sidebar")
             };
+            // The frame is set explicitly, and from the tokens rather than
+            // from `ui.visuals()`: that is the same stale-style trap the
+            // central panel fell into.
+            let surface = theme::tokens(self.store.config.theme).surface;
             panel
+                .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
+                    top: 0,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                }))
                 .resizable(true)
                 .min_size(160.0)
                 .default_size(width)
@@ -2323,7 +2377,11 @@ impl eframe::App for App {
                 });
         }
 
-        let surface = ui.visuals().panel_fill;
+        // The tokens, not `ui.visuals()`: the outer `Ui` can still be holding
+        // the style from before this frame's `sync_config` applied the look,
+        // which is what left the panels at egui's default grey while the
+        // dialogs were correctly painted.
+        let surface = theme::tokens(self.store.config.theme).surface;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
                 top: 0,
@@ -6576,6 +6634,7 @@ mod tests {
         let app = App {
             #[cfg(windows)]
             instance: None,
+            theme: store.config.theme,
             store,
             palette,
             runtime,

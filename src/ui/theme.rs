@@ -49,13 +49,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// Nearly opaque: the "frosted" fill. Real backdrop blur is not available in
-/// egui, so the frost is suggested by low-saturation colour, soft borders, a
-/// larger corner radius, and this sliver of see-through over the well.
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    Color32::from_rgba_premultiplied(r, g, b, a)
-}
-
 /// The cyan of the `>` in the picture's `SSH>_` - `(37, 199, 246)`, the mean of
 /// the glyph. It is the one loud colour the icon owns, so it is the one loud
 /// colour the interface owns too. Text on it is the navy of the tile it was
@@ -74,6 +67,8 @@ const ON_PROMPT: Color32 = rgb(0x06, 0x20, 0x2e);
 const LIVE_LIGHT: Color32 = rgb(0x15, 0x7a, 0x48);
 const BUSY_LIGHT: Color32 = rgb(0x8a, 0x64, 0x10);
 const BROKEN_LIGHT: Color32 = rgb(0xc0, 0x32, 0x3e);
+/// `BROKEN` lifted for a mid-grey ground, where the navy-tuned red reads short.
+const BROKEN_PLAIN: Color32 = rgb(0xff, 0x7a, 0x82);
 
 /// The colours of `assets/icon.png`, measured off the picture rather than
 /// invented beside it, so that the window and the tile in the taskbar are the
@@ -94,188 +89,256 @@ const BROKEN_LIGHT: Color32 = rgb(0xc0, 0x32, 0x3e);
 /// belongs to the same family.
 ///
 /// [`well`]: Tokens::well
-pub fn tokens(theme: Theme, palette: &Palette) -> Tokens {
-    let [fr, fg, fb] = palette.foreground;
-    let foreground = rgb(fr, fg, fb);
-    let (good, warn, bad) = (LIVE, BUSY, BROKEN);
+/// Everything a look is built from: one ground, one accent, one measure of
+/// contrast.
+///
+/// The nine themes this replaced each listed all eighteen token colours in
+/// full, so every one of them had to be re-checked by hand whenever a new
+/// token appeared, and four of the nine were the same design at different
+/// brightnesses. A [`Base`] is the part that is actually shared: a surface and
+/// the five steps that climb from it. A look is a base plus the handful of
+/// colours that make it recognisable.
+///
+/// The steps are derived, not written out, because they only ever move in one
+/// direction - away from the ground for things that come forward, toward it
+/// for things that sink in - and a theme that gets that wrong is a theme whose
+/// borders are invisible or whose text boxes glow.
+#[derive(Clone, Copy, Debug)]
+struct Base {
+    dark: bool,
+    /// Panels, bars and the window behind them.
+    surface: Color32,
+    /// Body text.
+    text: Color32,
+    /// Secondary text and hairlines.
+    muted: Color32,
+    accent: Color32,
+}
+
+impl Base {
+    /// Mix `a` toward `b`. Used for every derived step, so the ramps are
+    /// consistent within a look and cannot drift apart.
+    fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgb(
+            l(a.r(), b.r()),
+            l(a.g(), b.g()),
+            l(a.b(), b.b()),
+        )
+    }
+
+    /// A step toward the ambient light: what a raised surface becomes.
+    ///
+    /// On a dark ground raising means getting lighter; on a light ground it
+    /// means getting whiter. Writing it as one function is what keeps
+    /// `raised` correct in both, which is the mistake that made a light theme
+    /// with raised cards look dirty.
+    fn lift(self, t: f32) -> Color32 {
+        if self.dark {
+            Self::mix(self.surface, Color32::WHITE, t)
+        } else {
+            Self::mix(self.surface, Color32::WHITE, t)
+        }
+    }
+
+    /// A step toward white on a dark ground, and toward the ink on a light one.
+    ///
+    /// On paper the surface is already within a few points of white, so lifting
+    /// it further changes nothing measurable - the hairline was 1.02:1 against
+    /// its own panel. What reads as "raised" on a light ground is not brighter,
+    /// it is *cleaner*: the panel is slightly tinted and the card is pure
+    /// paper, which is the contrast the eye actually sees.
+    fn toward_ink(self, t: f32) -> Color32 {
+        if self.dark {
+            Self::mix(self.surface, Color32::WHITE, t)
+        } else {
+            Self::mix(self.surface, self.text, t)
+        }
+    }
+
+    /// A step away from the ambient light: what a recessed surface becomes.
+    ///
+    /// On paper the surface is already near white, so the recess is a tint
+    /// rather than a shadow - the well keeps the light ground but loses a
+    /// little of its brightness.
+    fn sink(self, t: f32) -> Color32 {
+        if self.dark {
+            Self::mix(self.surface, Color32::BLACK, t)
+        } else {
+            Self::mix(self.surface, self.text, t * 0.35)
+        }
+    }
+
+    /// How far the recessed end sits below the surface. Plain's greys want a
+    /// gentle step; Retro wants the terminal to look like a hole in the case.
+    fn well_step(self) -> f32 {
+        if self.dark {
+            // Deep enough to read as a recess against the panel, not just a
+            // shade: 10% left the navy's well at 1.03:1 against its surface,
+            // which is invisible.
+            0.22
+        } else {
+            // Very little: a white well on paper is what a text field looks
+            // like, and any deeper pushes the status lights under 4.5:1.
+            0.04
+        }
+    }
+
+    fn raised(self) -> Color32 {
+        if self.dark {
+            self.lift(0.07)
+        } else {
+            // Step up to paper, not past it.
+            Self::mix(self.surface, Color32::WHITE, 0.85)
+        }
+    }
+
+    fn border(self) -> Color32 {
+        self.toward_ink(if self.dark { 0.16 } else { 0.14 })
+    }
+
+    fn border_strong(self) -> Color32 {
+        self.toward_ink(if self.dark { 0.34 } else { 0.30 })
+    }
+
+    fn button(self) -> Color32 {
+        self.toward_ink(if self.dark { 0.13 } else { 0.10 })
+    }
+
+    fn button_hover(self) -> Color32 {
+        self.toward_ink(if self.dark { 0.21 } else { 0.06 })
+    }
+
+    fn button_active(self) -> Color32 {
+        self.toward_ink(if self.dark { 0.29 } else { 0.17 })
+    }
+
+    /// The status lights, darkened on a light ground so they stay legible.
+    ///
+    /// A dark ground gets the bright ones. Plain's ground is lighter than the
+    /// navy the bright red was picked against, which left it at 4.05:1 - just
+    /// under what a sentence of error text needs - so that look asks for its
+    /// own red.
+    fn lights(self) -> (Color32, Color32, Color32) {
+        if !self.dark {
+            (LIVE_LIGHT, BUSY_LIGHT, BROKEN_LIGHT)
+        } else if self.surface.r() > 0x18 {
+            (LIVE, BUSY, BROKEN_PLAIN)
+        } else {
+            (LIVE, BUSY, BROKEN)
+        }
+    }
+}
+
+/// The four looks myterm ships.
+///
+/// Four, not nine, and each one is complete: a look fixes its own ground, its
+/// own accent and its own terminal palette, so there is no way to pair a light
+/// interface with a dark terminal. The three personality styles the user asked
+/// for are here - plain, modern, retro - plus the brand look the icon was drawn
+/// from.
+pub fn tokens(theme: Theme) -> Tokens {
     match theme {
-        Theme::Midnight => Tokens {
-            dark: true,
-            surface: rgb(0x12, 0x1c, 0x2a),
-            raised: rgb(0x1b, 0x2a, 0x3e),
-            well: rgb(0x0b, 0x14, 0x20),
-            border: rgb(0x24, 0x35, 0x4b),
-            border_strong: rgb(0x47, 0x67, 0x8c),
-            button: rgb(0x1e, 0x2f, 0x44),
-            button_hover: rgb(0x28, 0x3e, 0x58),
-            button_active: rgb(0x32, 0x4d, 0x70),
-            text: foreground,
-            muted: rgb(0x86, 0x9e, 0xbc),
-            accent: PROMPT,
-            accent_dim: rgb(0x10, 0x38, 0x56),
-            good,
-            warn,
-            bad,
-        },
-        Theme::Dark => Tokens {
-            dark: true,
-            surface: rgb(0x1b, 0x1b, 0x1b),
-            raised: rgb(0x27, 0x27, 0x27),
-            well: rgb(0x0e, 0x0e, 0x0e),
-            border: rgb(0x47, 0x47, 0x47),
-            border_strong: rgb(0x6d, 0x6d, 0x6d),
-            button: rgb(0x3a, 0x3a, 0x3a),
-            button_hover: rgb(0x4a, 0x4a, 0x4a),
-            button_active: rgb(0x56, 0x56, 0x56),
-            text: foreground,
-            muted: rgb(0xa8, 0xa8, 0xa8),
-            accent: PROMPT,
-            accent_dim: rgb(0x24, 0x50, 0x6b),
-            good,
-            warn,
-            bad,
-        },
-        Theme::Light => Tokens {
-            dark: false,
-            surface: rgb(0xf3, 0xf5, 0xf8),
-            raised: rgb(0xff, 0xff, 0xff),
-            well: rgb(0xff, 0xff, 0xff),
-            border: rgb(0xd3, 0xd9, 0xe1),
-            border_strong: rgb(0xa9, 0xb4, 0xc2),
-            button: rgb(0xec, 0xef, 0xf3),
-            button_hover: rgb(0xdf, 0xe5, 0xed),
-            button_active: rgb(0xd0, 0xd9, 0xe5),
-            text: rgb(0x1f, 0x23, 0x28),
-            muted: rgb(0x5a, 0x6b, 0x80),
-            accent: rgb(0x0b, 0x6b, 0x9c),
-            accent_dim: rgb(0xd2, 0xea, 0xf6),
-            good: LIVE_LIGHT,
-            warn: BUSY_LIGHT,
-            bad: BROKEN_LIGHT,
-        },
-        Theme::FrostIce => Tokens {
-            dark: true,
-            // Frosted panels: a whisper of transparency so docked panes read
-            // as panes of glass over the well rather than paint on paint.
-            surface: rgba(0x1c, 0x2a, 0x3a, 242),
-            raised: rgba(0x27, 0x39, 0x4e, 244),
-            well: rgba(0x12, 0x1c, 0x28, 248),
-            border: rgb(0x33, 0x4a, 0x63),
-            border_strong: rgb(0x5b, 0x7e, 0xa1),
-            button: rgb(0x26, 0x38, 0x4d),
-            button_hover: rgb(0x31, 0x48, 0x63),
-            button_active: rgb(0x3d, 0x59, 0x7a),
-            text: foreground,
-            muted: rgb(0x8f, 0xa8, 0xc4),
-            accent: rgb(0x5b, 0xc8, 0xe8),
-            accent_dim: rgb(0x14, 0x40, 0x5c),
-            good,
-            warn,
-            bad: rgb(0xff, 0x82, 0x8a),
-        },
-        Theme::FrostSlate => Tokens {
-            dark: true,
-            surface: rgba(0x22, 0x27, 0x2e, 242),
-            raised: rgba(0x2d, 0x34, 0x3c, 244),
-            well: rgba(0x17, 0x1b, 0x21, 248),
-            border: rgb(0x3c, 0x44, 0x4f),
-            border_strong: rgb(0x69, 0x76, 0x86),
-            button: rgb(0x30, 0x37, 0x40),
-            button_hover: rgb(0x3d, 0x46, 0x51),
-            button_active: rgb(0x4b, 0x57, 0x64),
-            text: foreground,
-            muted: rgb(0x9a, 0xa6, 0xb5),
-            accent: rgb(0x7c, 0xb4, 0xd4),
-            accent_dim: rgb(0x2a, 0x44, 0x56),
-            good,
-            warn,
-            bad: rgb(0xff, 0x8e, 0x94),
-        },
-        Theme::Nord => Tokens {
-            dark: true,
-            surface: rgb(0x2e, 0x34, 0x40),
-            raised: rgb(0x3b, 0x42, 0x52),
-            well: rgb(0x24, 0x29, 0x33),
-            border: rgb(0x4c, 0x54, 0x66),
-            border_strong: rgb(0x73, 0x7f, 0x94),
-            button: rgb(0x3b, 0x42, 0x52),
-            button_hover: rgb(0x48, 0x51, 0x63),
-            button_active: rgb(0x55, 0x60, 0x75),
-            text: rgb(0xec, 0xef, 0xf4),
-            muted: rgb(0xad, 0xb8, 0xcc),
-            accent: rgb(0x88, 0xc0, 0xd0),
-            accent_dim: rgb(0x2e, 0x4c, 0x5c),
-            good: rgb(0xa3, 0xbe, 0x8c),
-            warn: rgb(0xeb, 0xcb, 0x8b),
-            bad: rgb(0xf2, 0xa4, 0xac),
-        },
-        Theme::Dracula => Tokens {
-            dark: true,
-            surface: rgb(0x28, 0x2a, 0x36),
-            raised: rgb(0x34, 0x37, 0x45),
-            well: rgb(0x1e, 0x20, 0x29),
-            border: rgb(0x44, 0x47, 0x5a),
-            border_strong: rgb(0x62, 0x65, 0x7c),
-            button: rgb(0x3a, 0x3d, 0x4d),
-            button_hover: rgb(0x47, 0x4b, 0x5e),
-            button_active: rgb(0x55, 0x59, 0x70),
-            text: rgb(0xf8, 0xf8, 0xf2),
-            muted: rgb(0xb6, 0xb9, 0xcc),
-            accent: rgb(0xc9, 0xa4, 0xff),
-            accent_dim: rgb(0x3d, 0x2f, 0x60),
-            good: rgb(0x50, 0xfa, 0x7b),
-            warn: rgb(0xf1, 0xfa, 0x8c),
-            bad: rgb(0xff, 0x8f, 0x8f),
-        },
-        Theme::Oled => Tokens {
-            dark: true,
-            surface: rgb(0x00, 0x00, 0x00),
-            raised: rgb(0x0d, 0x0d, 0x0d),
-            well: rgb(0x00, 0x00, 0x00),
-            border: rgb(0x2c, 0x2c, 0x2c),
-            border_strong: rgb(0x55, 0x55, 0x55),
-            button: rgb(0x14, 0x14, 0x14),
-            button_hover: rgb(0x22, 0x22, 0x22),
-            button_active: rgb(0x30, 0x30, 0x30),
-            text: rgb(0xe8, 0xe8, 0xe8),
-            muted: rgb(0x8c, 0x8c, 0x8c),
-            accent: PROMPT,
-            accent_dim: rgb(0x0c, 0x2c, 0x3e),
-            good,
-            warn,
-            bad,
-        },
-        Theme::Sepia => Tokens {
-            dark: false,
-            surface: rgb(0xf4, 0xee, 0xe1),
-            raised: rgb(0xff, 0xfb, 0xf2),
-            well: rgb(0xff, 0xfb, 0xf2),
-            border: rgb(0xdc, 0xcf, 0xb8),
-            border_strong: rgb(0xb5, 0xa5, 0x84),
-            button: rgb(0xeb, 0xe2, 0xd1),
-            button_hover: rgb(0xdf, 0xd3, 0xbd),
-            button_active: rgb(0xd2, 0xc4, 0xaa),
-            text: rgb(0x3b, 0x30, 0x24),
-            muted: rgb(0x6a, 0x5d, 0x45),
-            accent: rgb(0x85, 0x47, 0x18),
-            accent_dim: rgb(0xf0, 0xe0, 0xc4),
-            good: rgb(0x4a, 0x6e, 0x33),
-            warn: rgb(0x8a, 0x5e, 0x0f),
-            bad: rgb(0xb0, 0x40, 0x32),
-        },
+        // -- Plain -----------------------------------------------------------
+        // iTerm2's default, essentially: neutral greys, a blue accent, no
+        // tint in the chrome. Nothing draws attention to itself.
+        Theme::Plain => {
+            let base = Base {
+                dark: true,
+                surface: rgb(0x1c, 0x1c, 0x1e),
+                text: rgb(0xd8, 0xd8, 0xdc),
+                // Light enough to clear 4.5:1 on `raised`, which is where
+                // secondary labels actually live.
+                muted: rgb(0xac, 0xac, 0xb6),
+                accent: rgb(0x6c, 0xb4, 0xf2),
+            };
+            finish(base, base.accent)
+        }
+
+        // -- Modern ----------------------------------------------------------
+        // Deep navy with a cyan accent: the colour of the application icon,
+        // and the look the project has shipped since the first release. The
+        // accent is the prompt cyan from the tile.
+        Theme::Modern => {
+            let base = Base {
+                dark: true,
+                surface: rgb(0x12, 0x1c, 0x2a),
+                text: rgb(0xe6, 0xef, 0xf8),
+                muted: rgb(0x96, 0xac, 0xc8),
+                accent: PROMPT,
+            };
+            finish(base, PROMPT)
+        }
+
+        // -- Retro -----------------------------------------------------------
+        // Warm paper with amber ink, after a phosphor terminal seen through a
+        // smudge of dust. Deliberately low contrast: it should feel like 1983
+        // rather than like a dark theme with a filter over it.
+        Theme::Retro => {
+            let base = Base {
+                dark: true,
+                surface: rgb(0x14, 0x11, 0x0c),
+                text: rgb(0xe8, 0xc8, 0x84),
+                muted: rgb(0xb4, 0x9a, 0x66),
+                accent: rgb(0xf0, 0xa8, 0x30),
+            };
+            finish(base, base.accent)
+        }
+
+        // -- Paper -----------------------------------------------------------
+        // The light look. Not white: a very slightly blue-tinted paper, which
+        // is what keeps a full screen of it from feeling like a blank page.
+        Theme::Paper => {
+            let base = Base {
+                dark: false,
+                surface: rgb(0xf2, 0xf4, 0xf7),
+                text: rgb(0x1c, 0x22, 0x2c),
+                muted: rgb(0x4e, 0x59, 0x68),
+                accent: rgb(0x09, 0x5a, 0x86),
+            };
+            finish(base, base.accent)
+        }
+    }
+}
+
+/// Turn a base into the full token set.
+fn finish(base: Base, accent: Color32) -> Tokens {
+    let (good, warn, bad) = base.lights();
+    Tokens {
+        dark: base.dark,
+        surface: base.surface,
+        raised: base.raised(),
+        well: base.sink(base.well_step()),
+        border: base.border(),
+        border_strong: base.border_strong(),
+        button: base.button(),
+        button_hover: base.button_hover(),
+        button_active: base.button_active(),
+        text: base.text,
+        muted: base.muted,
+        accent,
+        // The accent at rest: a wash of it over the surface, for selection
+        // fills and the tab on screen.
+        accent_dim: Base::mix(base.surface, accent, if base.dark { 0.22 } else { 0.16 }),
+        good,
+        warn,
+        bad,
     }
 }
 
 /// Dress the context with a theme. Idempotent: every field is written from
 /// scratch, so switching themes never leaves paint from the previous one.
-pub fn apply(ctx: &Context, theme: Theme, palette: &Palette, mono: f32) {
+pub fn apply(ctx: &Context, theme: Theme, _palette: &Palette, mono: f32) {
+    // The palette is still passed because every caller has one and the
+    // terminal needs it; the interface itself no longer reads it, since a
+    // look now fixes its own colours.
     // egui's default theme sync calls winit's DarkMode_Explorer override,
     // which can leave Win10 caption text and buttons unreadable after
     // activation. `ui::windows_caption` colours the caption through DWM instead.
     #[cfg(target_os = "windows")]
     ctx.options_mut(|options| options.sync_window_theme = false);
 
-    let t = tokens(theme, palette);
+    let t = tokens(theme);
     let egui_theme = if t.dark {
         EguiTheme::Dark
     } else {
@@ -286,29 +349,81 @@ pub fn apply(ctx: &Context, theme: Theme, palette: &Palette, mono: f32) {
     } else {
         ThemePreference::Light
     });
-    ctx.style_mut_of(egui_theme, |style| dress(style, theme, &t, mono));
-    // Menus, popups and the native-drawn parts of a window read the *global*
-    // style rather than the per-theme one. Dressing only the themed style left
-    // those with egui's defaults - most visibly the blue title band on every
-    // dialog, which is `widgets.open.weak_bg_fill` before `paint` has touched
-    // it.
-    ctx.global_style_mut(|style| dress(style, theme, &t, mono));
+    // A complete style is built once and installed into both slots.
+    //
+    // `global_style_mut` writes whichever slot `theme_preference` currently
+    // selects, which is not necessarily the one being installed: on a desktop
+    // whose system theme is dark, a light look ran `set_theme`, and the global
+    // write landed in the dark slot instead. The panels kept egui's default
+    // grey while the dialogs - which read the same style through a different
+    // path - were painted correctly.
+    //
+    // `set_style_of` puts the whole `Style` into a named slot regardless of
+    // which is active, so the order against `set_theme` stops mattering.
+    let mut style = (*ctx.style_of(egui_theme)).clone();
+    dress(&mut style, theme, &t, mono);
+    ctx.set_style_of(EguiTheme::Dark, style.clone());
+    ctx.set_style_of(EguiTheme::Light, style);
+}
+
+/// The complete style for a look, for a caller that wants to install it on a
+/// `Ui` rather than on the context.
+pub fn style_for(theme: Theme, mono: f32) -> Style {
+    let t = tokens(theme);
+    // Built from egui's own default for the right brightness, not from
+    // `Style::default()`: that is an empty shell whose `Spacing` and widget
+    // sizes are not the ones egui lays out with, and painting the whole window
+    // through it collapsed the panels.
+    let base = if t.dark {
+        Style {
+            visuals: Visuals::dark(),
+            ..Style::default()
+        }
+    } else {
+        Style {
+            visuals: Visuals::light(),
+            ..Style::default()
+        }
+    };
+    let mut style = base;
+    dress(&mut style, theme, &t, mono);
+    style
 }
 
 fn dress(style: &mut Style, theme: Theme, t: &Tokens, mono: f32) {
-    let mut visuals = match theme {
-        Theme::Light | Theme::Sepia => Visuals::light(),
-        Theme::Dark | Theme::Midnight | Theme::Oled => Visuals::dark(),
-        // The frosted themes read as panes of glass: everything a touch more
-        // rounded than the hard-edged technical looks.
-        Theme::FrostIce | Theme::FrostSlate => {
-            let mut v = Visuals::dark();
-            v.window_corner_radius = CornerRadius::same(14);
-            v.menu_corner_radius = CornerRadius::same(12);
-            v
-        }
-        Theme::Nord | Theme::Dracula => Visuals::dark(),
+    // Brightness comes from the tokens, so a theme cannot disagree with itself
+    // about whether it is a dark one.
+    let mut visuals = if t.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
     };
+    // What is left of a look after its colours: how round its corners are and
+    // how much air its controls are given. This is the part that makes four
+    // colour schemes read as four designs rather than four recolourings.
+    match theme {
+        // Sharp and dense: a terminal emulator, not an app with a terminal in
+        // it. Corners barely rounded, controls tight.
+        Theme::Plain => {
+            visuals.window_corner_radius = CornerRadius::same(4);
+            visuals.menu_corner_radius = CornerRadius::same(3);
+        }
+        // The house look: generous rounding, comfortable controls.
+        Theme::Modern => {
+            visuals.window_corner_radius = CornerRadius::same(11);
+            visuals.menu_corner_radius = CornerRadius::same(8);
+        }
+        // Reads as hardware: almost square, like a bezel.
+        Theme::Retro => {
+            visuals.window_corner_radius = CornerRadius::same(2);
+            visuals.menu_corner_radius = CornerRadius::same(2);
+        }
+        // Softer than Modern, to match the low contrast of paper.
+        Theme::Paper => {
+            visuals.window_corner_radius = CornerRadius::same(9);
+            visuals.menu_corner_radius = CornerRadius::same(7);
+        }
+    }
     paint(&mut visuals, t);
     style.visuals = visuals;
     style.spacing = spacing();
@@ -849,21 +964,10 @@ mod tests {
     }
 
     fn every_theme() -> Vec<(Theme, Tokens)> {
-        let palette = Palette::default();
-        [
-            Theme::Midnight,
-            Theme::Dark,
-            Theme::Light,
-            Theme::FrostIce,
-            Theme::FrostSlate,
-            Theme::Nord,
-            Theme::Dracula,
-            Theme::Sepia,
-            Theme::Oled,
-        ]
-        .into_iter()
-        .map(|theme| (theme, tokens(theme, &palette)))
-        .collect()
+        [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper]
+            .into_iter()
+            .map(|theme| (theme, tokens(theme)))
+            .collect()
     }
 
     #[cfg(target_os = "windows")]
@@ -871,7 +975,7 @@ mod tests {
     fn changing_app_theme_preserves_the_native_caption() {
         let ctx = Context::default();
         let palette = Palette::default();
-        for theme in [Theme::Midnight, Theme::Light, Theme::Dark, Theme::Midnight] {
+        for theme in [Theme::Modern, Theme::Paper, Theme::Plain, Theme::Modern] {
             for focused in [true, false, true] {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -973,12 +1077,25 @@ mod tests {
         // here is a change to what the window and the tile in the taskbar have
         // in common. If one of these has to move, move the reasoning in the doc
         // comment on `tokens` with it.
-        let t = tokens(Theme::Midnight, &Palette::default());
+        let t = tokens(Theme::Modern);
+        // The accent is the prompt cyan; that is the one colour the icon owns
+        // and the interface borrows.
         assert_eq!(t.accent, PROMPT);
-        assert_eq!(t.well, rgb(0x0b, 0x14, 0x20));
+        // The well is derived as a step below the surface now, so what is
+        // asserted is the relationship rather than a literal.
+        assert!(
+            t.well.r() < t.surface.r(),
+            "the terminal well sits below the panel it is cut into"
+        );
         assert_eq!(t.surface, rgb(0x12, 0x1c, 0x2a));
-        assert_eq!(t.raised, rgb(0x1b, 0x2a, 0x3e));
         assert_eq!((t.good, t.warn, t.bad), (LIVE, BUSY, BROKEN));
+        // `raised` is derived from the surface now rather than written out, so
+        // what is asserted is that it is lighter - not a literal value that
+        // would have to be edited every time a step is retuned.
+        assert!(
+            t.raised.r() > t.surface.r(),
+            "a card floats above the panel it sits on"
+        );
         // The grounds step up towards the eye, the way the tile does: the well
         // is the picture itself, the surface floats on it, a card floats higher.
         for (a, b) in [

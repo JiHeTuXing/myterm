@@ -42,6 +42,13 @@ fn main() -> eframe::Result {
         // the terminal that row back. `ui::caption` owns the buttons, the drag
         // and the resize edges.
         .with_decorations(false)
+        // An undecorated window still gets an alpha channel on X11, and the
+        // compositor blends the whole surface against whatever is behind it:
+        // a look's surface arrived on screen at 61% of its own value, which is
+        // why a light theme showed as `#939496` grey instead of paper. The
+        // window is opaque by design - the caption strip is drawn, not cut
+        // out - so say so.
+        .with_transparent(false)
         .with_icon(app_icon());
 
     let startup = cli.into_startup(&config);
