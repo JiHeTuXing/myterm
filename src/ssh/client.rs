@@ -61,6 +61,10 @@ pub enum Challenge {
     Password {
         host: String,
         username: String,
+        /// Part of the identity: the same host on two ports is two sessions,
+        /// and a password saved for one must not land on the other. The UI
+        /// used to guess this by scanning open tabs and falling back to 22.
+        port: u16,
         incorrect: bool,
     },
     KeyboardInteractive {
@@ -468,6 +472,7 @@ impl Connection {
         let auth = AuthContext {
             username: username.clone(),
             host: host.clone(),
+            port,
             password,
             private_key,
             use_agent,
@@ -1216,6 +1221,7 @@ async fn socks5_handshake(socket: &mut TcpStream) -> Result<(String, u16)> {
 struct AuthContext {
     username: String,
     host: String,
+    port: u16,
     password: Option<String>,
     private_key: Option<PathBuf>,
     use_agent: bool,
@@ -1267,6 +1273,7 @@ impl AuthContext {
                         .ask(Challenge::Password {
                             host: self.host.clone(),
                             username: self.username.clone(),
+                            port: self.port,
                             incorrect,
                         })
                         .await

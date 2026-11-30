@@ -548,9 +548,16 @@ pub fn challenge_dialog(
                 Challenge::Password {
                     host,
                     username,
+                    port,
                     incorrect,
                 } => {
-                    ui.label(format!("{username}@{host}"));
+                    // The port is part of the identity: the same host on 22 and
+                    // 2222 are two sessions, and the prompt says which.
+                    ui.label(if *port == 22 {
+                        format!("{username}@{host}")
+                    } else {
+                        format!("{username}@{host}:{port}")
+                    });
                     if *incorrect {
                         ui.label(RichText::new(tl!("Access denied, try again.")).color(bad));
                     }

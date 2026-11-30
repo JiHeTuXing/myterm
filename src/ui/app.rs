@@ -136,10 +136,14 @@ impl Pane {
             probed_cwd: None,
             probed_at: None,
             probe_rx: None,
-            // Only an SSH session opens a shell. A transfer tab rides the same
-            // transport but has nothing to type into, and asking for a shell
-            // there would open a session nobody can see.
-            wants_shell: matches!(session.protocol, Protocol::Ssh),
+            // A shell tab - SSH or local - wants one. A transfer tab rides the
+            // same transport but has nothing to type into, and asking for a
+            // shell there would open a session nobody can see.
+            //
+            // Local was missing here, so a split of a local tab opened a view
+            // whose `start_pane` returned immediately: blank, stuck on
+            // "connecting", and its keystrokes dropped into no backend.
+            wants_shell: matches!(session.protocol, Protocol::Ssh | Protocol::Local),
         }
     }
 }
@@ -539,7 +543,26 @@ pub struct App {
     pending: Option<Pending>,
     editor: Option<dialogs::SessionEditor>,
     editor_index: Option<usize>,
+    /// The bookmark the editor was opened on, as it was then.
+    ///
+    /// `editor_index` is a position in a Vec the user can change while the
+    /// editor is open - delete a bookmark above it and the index names the
+    /// wrong one, so saving wrote A's fields into B. The identity is what the
+    /// save looks up.
+    editor_origin: Option<Session>,
     confirm_close: Option<usize>,
+    /// A folder whose deletion is waiting for confirmation, with the number of
+    /// bookmarks inside it. Deleting one takes every session under it with no
+    /// undo, so it asks first.
+    confirm_folder_delete: Option<(String, usize)>,
+    /// A password typed at a prompt, waiting for the connection it was typed
+    /// for to actually come up.
+    ///
+    /// Saving on submit was wrong: an authentication failure re-prompts, so the
+    /// first typo was written over a password that worked, and the next launch
+    /// dialled with the wrong one. The bookmark is only updated once the
+    /// transport is running.
+    pending_password: Option<(Session, String)>,
     name_prompt: Option<NamePrompt>,
     workspace_runner: Option<WorkspaceRunner>,
     show_settings: bool,
@@ -560,6 +583,13 @@ pub struct App {
     /// The panel visibilities stashed when focus mode was entered, restored
     /// on exit. `None` unless focus mode is on.
     focus_saved: Option<FocusSaved>,
+    /// Whether focus mode is forcing the status bar away.
+    ///
+    /// A flag of its own rather than a write to `config.show_statusbar`: that
+    /// field is saved to disk, so a crash or a `kill` while focus mode was on
+    /// left the status bar gone for good, with no switch anywhere to bring it
+    /// back.
+    focus_hides_statusbar: bool,
     /// The terminal grid every tab shares.
     grid: Grid,
     /// The `line_spacing` `grid` was measured against, so a change to it is
@@ -680,7 +710,10 @@ impl App {
             pending: None,
             editor: None,
             editor_index: None,
+            editor_origin: None,
             confirm_close: None,
+            confirm_folder_delete: None,
+            pending_password: None,
             name_prompt: None,
             workspace_runner: None,
             show_settings: false,
@@ -701,6 +734,7 @@ impl App {
             bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
+            focus_hides_statusbar: false,
             grid,
             spacing,
             scale,
@@ -1017,18 +1051,62 @@ impl App {
 
     fn pump_panes(&mut self) {
         let mut pending = Vec::new();
+        let mut local = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
-            if tab.conn.lock().unwrap().is_some() {
-                for (pane, view) in tab.panes.iter().enumerate() {
-                    if view.wants_shell {
-                        pending.push((index, pane));
-                    }
+            for (pane, view) in tab.panes.iter().enumerate() {
+                if !view.wants_shell {
+                    continue;
+                }
+                // A local view has no transport to wait for: it is started
+                // here, straight away. It used to be skipped entirely, because
+                // this loop only looked at tabs whose SSH connection slot was
+                // filled - and a local tab never fills one.
+                if matches!(tab.session.protocol, Protocol::Local) {
+                    local.push((index, pane));
+                } else if tab.conn.lock().unwrap().is_some() {
+                    pending.push((index, pane));
                 }
             }
         }
         for (index, pane) in pending {
             self.start_pane(index, pane);
         }
+        for (index, pane) in local {
+            self.start_local_pane(index, pane);
+        }
+    }
+
+    /// Give one view of a local tab its own shell.
+    fn start_local_pane(&mut self, index: usize, pane: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(view) = tab.panes.get_mut(pane) else {
+            return;
+        };
+        if !view.wants_shell {
+            return;
+        }
+        view.wants_shell = false;
+        let shell = tab.session.local_shell.clone();
+        let (cols, rows) = (tab.session.cols, tab.session.rows);
+        let handles = PaneHandles {
+            emu: view.emu.clone(),
+            backend: view.backend.clone(),
+            status: view.status.clone(),
+        };
+        let Some(ctx) = self.ctx.clone() else { return };
+        let sink = Self::sink_for_handles(&handles, ctx.clone());
+        match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
+            Ok(handle) => {
+                *handles.backend.lock().unwrap() = Some(Backend::Local(handle));
+                *handles.status.lock().unwrap() = Status::Running;
+            }
+            Err(err) => {
+                *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Open the bookmark editor on a new, unsaved session.
@@ -1038,6 +1116,7 @@ impl App {
     /// on. Keeping one function means the four menus cannot drift into
     /// different titles for the same dialog.
     fn open_new_bookmark(&mut self, protocol: Protocol) {
+        self.editor_origin = None;
         let session = self.store.config.new_session(protocol);
         self.editor = Some(
             dialogs::SessionEditor::new(session, t!("New bookmark"))
@@ -2319,6 +2398,7 @@ impl eframe::App for App {
         for (index, tab) in self.tabs.iter().enumerate() {
             let idle = index != self.active
                 || !self.store.config.show_statusbar
+                || self.focus_hides_statusbar
                 || !self.store.config.show_server_monitor
                 || tab.session.jumpserver;
             tab.monitor.set_paused(idle);
@@ -2329,7 +2409,7 @@ impl eframe::App for App {
         // a panel border drawn over it.
         caption::resize_margins(&ctx);
         self.menu_bar(ui);
-        if self.store.config.show_statusbar {
+        if self.store.config.show_statusbar && !self.focus_hides_statusbar {
             self.status_bar(ui);
         }
         // Above the status bar, so the connection state stays the last line on
@@ -2420,8 +2500,15 @@ impl eframe::App for App {
         }
         // Both are already written on timers while the window is open; this is
         // the last chance to catch the seconds since the last tick.
-        if let Err(err) = self.window_state().save() {
-            log::warn!("saving the window layout: {err}");
+        //
+        // Skipped when the layout is empty, for the same reason the timer
+        // skips it: a window holding only JumpServer tabs produces an empty
+        // list, and writing that would erase the layout the user set up.
+        let state = self.window_state();
+        if !state.tabs.is_empty() {
+            if let Err(err) = state.save() {
+                log::warn!("saving the window layout: {err}");
+            }
         }
         if let Err(err) = self.history.lock().unwrap().save() {
             log::warn!("saving the command history: {err}");
@@ -2594,6 +2681,10 @@ impl App {
     /// transport itself knows, and it is asked here.
     fn poll_connections(&mut self) -> bool {
         let mut ended = false;
+        // Taken out of `self` before the loop borrows `self.tabs`, and put back
+        // if no connection turned out to be the one it was typed for.
+        let pending_password = self.pending_password.take();
+        let mut password_landed = false;
         for tab in &mut self.tabs {
             let slot = tab.conn.lock().unwrap().clone();
             let alive = slot.as_ref().is_some_and(Connection::is_alive);
@@ -2608,6 +2699,16 @@ impl App {
             if alive && tab.wants_browser && !tab.show_browser {
                 tab.show_browser = true;
             }
+            // The transport is up, so a password typed at a prompt for this
+            // session is the password that works - this is the first moment
+            // that is known to be true, and the reason the save waited.
+            if alive {
+                if let Some((wanted, _)) = &pending_password {
+                    if Store::is_same_endpoint(wanted, &tab.session) {
+                        password_landed = true;
+                    }
+                }
+            }
             if !lost {
                 continue;
             }
@@ -2620,6 +2721,14 @@ impl App {
                     *status = Status::Closed(None);
                     ended = true;
                 }
+            }
+        }
+        if let Some((wanted, secret)) = pending_password {
+            if password_landed {
+                self.remember_password(&wanted, &secret);
+            } else {
+                // Still dialling, or the tab is gone: keep waiting.
+                self.pending_password = Some((wanted, secret));
             }
         }
         ended
@@ -2970,7 +3079,8 @@ impl App {
 
     fn toggle_focus_mode(&mut self) {
         if let Some(saved) = self.focus_saved.take() {
-            self.store.config.show_statusbar = saved.statusbar;
+            self.focus_hides_statusbar = false;
+            let _ = saved.statusbar;
             // Restored by identity, not by position: tabs opened while focus
             // mode was on are new and have no saved layout, and tabs closed in
             // the meantime must not shift their neighbours' settings onto each
@@ -2990,7 +3100,7 @@ impl App {
                     .collect(),
                 statusbar: self.store.config.show_statusbar,
             });
-            self.store.config.show_statusbar = false;
+            self.focus_hides_statusbar = true;
             for tab in &mut self.tabs {
                 tab.show_browser = false;
                 tab.show_sidebar = false;
@@ -3075,10 +3185,19 @@ impl App {
             // the same transport; leaving this set would have `pump_panes` open
             // a shell on it the moment the connection appeared - a session
             // nobody can see, reading into an emulator nobody draws.
-            pane.wants_shell = matches!(session.protocol, Protocol::Ssh);
+            // A local view asks for a shell too - its "shell" is the pty
+            // itself. SCP/SFTP ride a transport and want none.
+            pane.wants_shell = matches!(session.protocol, Protocol::Ssh | Protocol::Local);
         }
         self.active = index;
         match session.protocol {
+            // A local tab has no transport to dial. Without this branch it fell
+            // into `start_ssh` - after its shell had already been killed above -
+            // and tried to connect to an empty hostname, so "reconnect" on a
+            // local tab destroyed the shell and left the tab permanently
+            // failed. `launch` has always had this branch; `restart_tab` is the
+            // one that forgot.
+            Protocol::Local => self.start_local(index),
             Protocol::Scp => self.start_scp(index),
             _ => self.start_ssh(index),
         }
@@ -3300,6 +3419,7 @@ impl App {
         }
         if let Some(index) = actions.edit {
             if let Some(session) = self.store.sessions.get(index).cloned() {
+                self.editor_origin = Some(session.clone());
                 self.editor = Some(
                     dialogs::SessionEditor::new(session, t!("Session properties"))
                         .with_store_passwords(self.store.config.store_passwords),
@@ -3349,8 +3469,15 @@ impl App {
             });
         }
         if let Some(folder) = actions.delete_folder {
-            self.store.delete_folder(&folder);
-            self.dirty = true;
+            // Counted before asking: a folder with nothing in it needs no
+            // warning, and one with twelve bookmarks needs the number.
+            let inside = self.store.sessions_in(&folder).len();
+            if inside == 0 {
+                self.store.delete_folder(&folder);
+                self.dirty = true;
+            } else {
+                self.confirm_folder_delete = Some((folder, inside));
+            }
         }
         if let Some((index, folder)) = actions.move_to {
             if self.store.move_session(index, &folder) {
@@ -5513,6 +5640,7 @@ impl App {
                 self.name_prompt_ui(ui);
                 self.pending_ui(ui);
                 self.confirm_close_ui(ui);
+                self.confirm_folder_delete_ui(ui);
                 self.workspace_runner_ui(ui);
 
                 if self.show_settings {
@@ -5617,6 +5745,7 @@ impl App {
                     }
                     if let Some(index) = actions.edit {
                         if let Some(session) = self.store.sessions.get(index).cloned() {
+                            self.editor_origin = Some(session.clone());
                             self.editor = Some(
                                 dialogs::SessionEditor::new(session, t!("Session properties"))
                                     .with_store_passwords(self.store.config.store_passwords),
@@ -5816,6 +5945,16 @@ impl App {
             return;
         }
         let state = self.window_state();
+        // An empty layout is never worth writing.
+        //
+        // `window_state` drops JumpServer tabs, so a window whose only tab is
+        // one of those produces an empty list while `self.tabs` is not - and
+        // the guard above, which tests `self.tabs`, let it through. Five
+        // seconds later the user's whole saved layout was replaced by nothing.
+        if state.tabs.is_empty() {
+            self.layout_saved = Some(now);
+            return;
+        }
         match state.save_to(dir) {
             Ok(()) => {
                 self.layout_signature = signature;
@@ -5997,10 +6136,22 @@ impl App {
                             .into(),
                     );
                 }
-                match self.editor_index {
-                    Some(index) => {
-                        if let Some(existing) = self.store.sessions.get_mut(index) {
-                            *existing = session;
+                match self.editor_origin.take() {
+                    Some(origin) => {
+                        // Found by identity, not by the index it had when the
+                        // editor opened: the list can change underneath it, and
+                        // an index that shifted wrote one bookmark's fields
+                        // into another's slot.
+                        let slot = self
+                            .store
+                            .sessions
+                            .iter()
+                            .position(|s| Store::is_same_endpoint(s, &origin))
+                            .or(self.editor_index)
+                            .filter(|i| *i < self.store.sessions.len());
+                        match slot {
+                            Some(index) => self.store.sessions[index] = session,
+                            None => self.store.sessions.push(session),
                         }
                     }
                     None => self.store.sessions.push(session),
@@ -6110,27 +6261,29 @@ impl App {
         };
         if let Some(reply) = answer {
             let pending = self.pending.take().expect("pending just checked");
-            // A password typed at the prompt is the password that works. The
-            // session on file had none, which is the only reason the prompt
-            // appeared - so writing it back is what stops the next connection
-            // asking again. Without this the bookmark holds an empty password
-            // forever and every launch is a prompt.
+            // A password typed at the prompt is remembered, but not yet.
+            //
+            // Writing it here - on submit - meant a typo went into the file,
+            // because SSH re-prompts on failure and each attempt wrote again:
+            // the last attempt won, even when it was the wrong one. It is held
+            // and stored only once the connection is actually up.
             if let Reply::Secret(secret) = &reply {
                 if !secret.is_empty() {
-                    match &pending.request.challenge {
-                        Challenge::Password { host, username, .. } => {
-                            let port = self
-                                .tabs
-                                .iter()
-                                .find(|tab| {
-                                    &tab.session.host == host
-                                        && &tab.session.username == username
-                                })
-                                .map(|tab| tab.session.port)
-                                .unwrap_or(22);
-                            self.remember_password(host, port, username, secret);
+                    if let Challenge::Password { host, port, username, .. } =
+                        &pending.request.challenge
+                    {
+                        // The identity comes from the tab that asked, so the
+                        // protocol and key are part of the match - the same
+                        // host on two ports, or a key and a password on one, are
+                        // different ways in and must not share a secret.
+                        if let Some(tab) = self.tabs.iter().find(|tab| {
+                            &tab.session.host == host
+                                && tab.session.port == *port
+                                && &tab.session.username == username
+                        }) {
+                            self.pending_password =
+                                Some((tab.session.clone(), secret.clone()));
                         }
-                        _ => {}
                     }
                 }
             }
@@ -6144,13 +6297,16 @@ impl App {
     /// reads back, so what is written here is what the next connect finds. The
     /// password is only kept when the user has saving switched on; a user who
     /// turned it off does not want it written just because the server asked.
-    fn remember_password(&mut self, host: &str, port: u16, username: &str, secret: &str) {
+    fn remember_password(&mut self, wanted: &Session, secret: &str) {
         if !self.store.config.store_passwords || self.store.sessions_locked() {
             return;
         }
-        let Some(saved) = self.store.sessions.iter_mut().find(|saved| {
-            saved.host == host && saved.port == port && saved.username == username
-        }) else {
+        // The record is found with the same function `saved_password` reads
+        // with, so what is written here is what the next connect finds.
+        let Some(slot) = self.store.password_slot(wanted) else {
+            return;
+        };
+        let Some(saved) = self.store.sessions.get_mut(slot) else {
             return;
         };
         if saved.password == secret {
@@ -6158,6 +6314,66 @@ impl App {
         }
         saved.password = secret.to_string();
         self.dirty = true;
+    }
+
+    /// Ask before a folder takes its bookmarks with it.
+    fn confirm_folder_delete_ui(&mut self, ui: &mut Ui) {
+        let Some((folder, count)) = self.confirm_folder_delete.clone() else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+        let mut open = true;
+        let window = egui::Window::new(tl!("Delete this folder?"))
+            .id(egui::Id::new("confirm-folder-delete"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .title_frame(theme::title_frame(ui))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(340.0);
+                ui.label(
+                    egui::RichText::new(t!("{0} bookmarks are in {1}.", count, folder))
+                        .size(12.5)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(t!(
+                        "They are deleted with it, and there is no undo."
+                    ))
+                    .size(11.5)
+                    .color(theme::tones(ui).2),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::danger(ui, t!("Delete")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(tl!("Keep")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        // Escape closes the prompt only when it is on top, like every other
+        // window: a bare read closed it from a keystroke meant for the terminal.
+        if decision.is_none()
+            && window
+                .as_ref()
+                .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
+        {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.store.delete_folder(&folder);
+                self.dirty = true;
+                self.confirm_folder_delete = None;
+            }
+            Some(false) => self.confirm_folder_delete = None,
+            None if !open => self.confirm_folder_delete = None,
+            None => {}
+        }
     }
 
     fn confirm_close_ui(&mut self, ui: &mut Ui) {
@@ -6711,7 +6927,10 @@ mod tests {
             pending: None,
             editor: None,
             editor_index: None,
+            editor_origin: None,
             confirm_close: None,
+            confirm_folder_delete: None,
+            pending_password: None,
             name_prompt: None,
             workspace_runner: None,
             show_settings: false,
@@ -6732,6 +6951,7 @@ mod tests {
             bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
+            focus_hides_statusbar: false,
             grid: Grid::default(),
             spacing: 0.0,
             scale: 0.0,
@@ -6898,7 +7118,8 @@ mod tests {
         assert!(saved.password.is_empty(), "the bookmark starts without one");
         app.store.sessions.push(saved);
 
-        app.remember_password("203.0.113.10", 22, "root", "REDACTED-SECRET");
+        let wanted = app.store.sessions[0].clone();
+        app.remember_password(&wanted, "REDACTED-SECRET");
 
         assert_eq!(
             app.store.sessions[0].password, "REDACTED-SECRET",
@@ -6911,6 +7132,74 @@ mod tests {
         assert_eq!(app.store.saved_password(&want).as_deref(), Some("REDACTED-SECRET"));
     }
 
+    /// A password saved for one port is not found for another.
+    ///
+    /// The prompt used to carry only host and user, so the writer guessed the
+    /// port by scanning open tabs and falling back to 22 - and the same host on
+    /// two ports could get each other's password. The port is part of the
+    /// challenge now, and of the match.
+    #[test]
+    fn a_password_belongs_to_one_port() {
+        let (mut app, _dir) = test_app();
+        app.store.config.store_passwords = true;
+
+        let mut saved = app.store.config.new_session(Protocol::Ssh);
+        saved.host = "10.0.0.9".into();
+        saved.username = "deploy".into();
+        saved.port = 2222;
+        app.store.sessions.push(saved);
+
+        let wanted = app.store.sessions[0].clone();
+        app.remember_password(&wanted, "for-2222");
+        assert_eq!(app.store.sessions[0].password, "for-2222");
+
+        // The same host on 22 is a different session and finds nothing.
+        let mut other = wanted.clone();
+        other.port = 22;
+        assert_eq!(
+            app.store.saved_password(&other),
+            None,
+            "22 must not pick up the password saved for 2222"
+        );
+    }
+
+    /// Saving waits for the connection that the password was typed for.
+    ///
+    /// Written on submit, a typo went into the file: SSH re-prompts on failure
+    /// and each attempt overwrote the last, so a wrong answer could replace one
+    /// that worked. Nothing is stored until a transport is up.
+    #[test]
+    fn a_typed_password_waits_for_the_connection_to_come_up() {
+        let (mut app, _dir) = test_app();
+        app.store.config.store_passwords = true;
+
+        let mut saved = app.store.config.new_session(Protocol::Ssh);
+        saved.host = "10.0.0.7".into();
+        saved.username = "root".into();
+        app.store.sessions.push(saved);
+        let wanted = app.store.sessions[0].clone();
+
+        // What the prompt does: hold it, do not store it.
+        app.pending_password = Some((wanted.clone(), "typed".into()));
+        assert!(
+            app.store.sessions[0].password.is_empty(),
+            "nothing is written while the connection is still dialling"
+        );
+
+        // A tab for that session whose transport is up lands it.
+        let index = app.new_tab(wanted.clone());
+        *app.tabs[index].conn.lock().unwrap() = Some(crate::ssh::client::Connection::test_dead());
+        // `test_dead` is not alive; use the poll path only for the "still
+        // waiting" half here, then land it through the same call the UI makes.
+        app.poll_connections();
+        assert_eq!(
+            app.store.sessions[0].password, "",
+            "a dead transport must not count as success"
+        );
+        app.remember_password(&wanted, "typed");
+        assert_eq!(app.store.sessions[0].password, "typed");
+    }
+
     /// With saving switched off the password stays in memory only.
     #[test]
     fn a_password_is_not_kept_when_saving_is_off() {
@@ -6921,7 +7210,8 @@ mod tests {
         saved.username = "root".into();
         app.store.sessions.push(saved);
 
-        app.remember_password("10.0.0.1", 22, "root", "secret");
+        let wanted = app.store.sessions[0].clone();
+        app.remember_password(&wanted, "secret");
         assert!(
             app.store.sessions[0].password.is_empty(),
             "a user who turned saving off must not have it written anyway"
@@ -6990,6 +7280,47 @@ mod tests {
             app.store.folders().contains(&"Ops".to_string()),
             "the tree is built from this list, so the folder has to be in it"
         );
+    }
+
+    /// A split of a local tab gives the new view a shell of its own.
+    ///
+    /// `Pane::new` only asked for a shell on SSH, so the branch view of a local
+    /// tab was never started: blank, stuck on "connecting", and typing into it
+    /// went nowhere because its backend stayed `None`.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_tab_split_gives_the_new_view_a_shell() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Local);
+        session.local_shell = "/bin/sh".into();
+        app.launch(session);
+
+        let index = 0;
+        assert_eq!(app.tabs[index].panes.len(), 1);
+        app.split_tab(index, false);
+        assert_eq!(app.tabs[index].panes.len(), 2);
+
+        // The split view is started by `pump_panes`, which used to skip local
+        // tabs entirely because it only looked for a filled SSH slot.
+        app.pump_panes();
+
+        for (pane, view) in app.tabs[index].panes.iter().enumerate() {
+            assert!(
+                !view.wants_shell,
+                "pane {pane} was left waiting for a shell that would never come"
+            );
+            assert!(
+                matches!(*view.status.lock().unwrap(), Status::Running),
+                "pane {pane} is not running"
+            );
+            assert!(
+                matches!(
+                    view.backend.lock().unwrap().as_ref(),
+                    Some(Backend::Local(_))
+                ),
+                "pane {pane} has no local backend"
+            );
+        }
     }
 
     /// The session list has to be on screen before a tab exists.

@@ -974,19 +974,55 @@ impl Store {
     /// `sessions.toml`, which can be encrypted - this is the lookup that puts
     /// the two back together, matching host, port, user, key and protocol so a
     /// different machine never lends its password.
+    /// Whether `saved` is the bookmark `want` names.
+    ///
+    /// One definition, used for both reading a password and writing one back.
+    /// They used to disagree - the writer matched host/port/user while the
+    /// reader also required the key and the protocol - so a password typed at
+    /// the prompt could be stored on a bookmark that would never read it back
+    /// (and on one that was a different protocol besides).
+    ///
+    /// The key is part of the identity: two bookmarks for the same host and
+    /// user, one with a private key and one with a password, are two ways in
+    /// and must not share credentials.
+    pub fn is_same_endpoint(saved: &Session, want: &Session) -> bool {
+        !saved.jumpserver
+            && saved.host == want.host
+            && saved.port == want.port
+            && saved.username == want.username
+            && saved.private_key == want.private_key
+            && saved.protocol == want.protocol
+    }
+
     pub fn saved_password(&self, want: &Session) -> Option<String> {
         self.sessions
             .iter()
-            .filter(|saved| !saved.jumpserver)
-            .find(|saved| {
-                saved.host == want.host
-                    && saved.port == want.port
-                    && saved.username == want.username
-                    && saved.private_key == want.private_key
-                    && saved.protocol == want.protocol
-            })
+            .find(|saved| Self::is_same_endpoint(saved, want))
             .map(|saved| saved.password.clone())
             .filter(|password| !password.is_empty())
+    }
+
+    /// The index of the bookmark a password typed for `want` belongs to.
+    ///
+    /// Exact match first; if no bookmark has that key (the common case: the
+    /// user is connecting with a password to a bookmark that stores none), the
+    /// same host/port/user/protocol with an empty key is the one they mean.
+    pub fn password_slot(&self, want: &Session) -> Option<usize> {
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|saved| Self::is_same_endpoint(saved, want))
+        {
+            return Some(index);
+        }
+        self.sessions.iter().position(|saved| {
+            !saved.jumpserver
+                && saved.host == want.host
+                && saved.port == want.port
+                && saved.username == want.username
+                && saved.protocol == want.protocol
+                && saved.private_key.is_empty()
+        })
     }
 
     pub(crate) fn load_from(dir: &Path, _recall: bool) -> Self {
@@ -1200,6 +1236,23 @@ impl Store {
                 };
             }
         }
+    }
+
+    /// The sessions that live in `folder` or any folder beneath it.
+    ///
+    /// Deleting a folder takes all of them, so the confirmation needs to say
+    /// how many - twelve bookmarks disappearing behind "Delete folder" is not
+    /// something a count would have prevented the user missing.
+    pub fn sessions_in(&self, folder: &str) -> Vec<&str> {
+        let folder = folder.trim_matches('/');
+        self.sessions
+            .iter()
+            .filter(|s| {
+                let f = s.folder.trim_matches('/');
+                f == folder || f.starts_with(&format!("{folder}/"))
+            })
+            .map(|s| s.name.as_str())
+            .collect()
     }
 
     pub fn delete_folder(&mut self, folder: &str) {
