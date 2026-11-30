@@ -1459,7 +1459,12 @@ impl App {
     }
 
     /// Close one view of a tab; the tab itself goes when its last view does.
-    fn close_view(&mut self, index: usize, pane: usize) {
+    /// Close one view of a split.
+    ///
+    /// `deliberate` marks a click on the view's own close chip, which is the
+    /// confirmation; the shortcut and the menu still ask, because neither is
+    /// aimed at a particular view.
+    fn close_view(&mut self, index: usize, pane: usize, deliberate: bool) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -1468,7 +1473,7 @@ impl App {
         };
         let live = view.status.lock().unwrap().is_live();
         let last = tab.panes.len() == 1;
-        if live && last && self.store.config.confirm_close {
+        if live && last && self.store.config.confirm_close && !deliberate {
             self.confirm_close = Some(index);
             return;
         }
@@ -1558,6 +1563,9 @@ enum TabMenuAction {
     ToggleBrowser,
     SplitRight,
     SplitDown,
+    /// Close from the tab's own X: the click is the confirmation.
+    CloseTabHere,
+    /// Close from the context menu, which asks first.
     CloseTab,
     CloseOtherTabs,
     CloseTabsRight,
@@ -3091,7 +3099,7 @@ impl App {
             return;
         };
         let pane = tab.focused;
-        self.close_view(self.active, pane);
+        self.close_view(self.active, pane, false);
     }
 
     fn cycle_tab(&mut self, delta: isize) {
@@ -4020,7 +4028,7 @@ impl App {
                                 let (response, close_button) =
                                     tab_button(ui, &label, dot, index == self.active, index, views);
                                 if close_button.clicked() {
-                                    menu_action = Some((index, TabMenuAction::CloseTab));
+                                    menu_action = Some((index, TabMenuAction::CloseTabHere));
                                 } else if response.clicked() {
                                     select = Some(index);
                                 }
@@ -4122,7 +4130,8 @@ impl App {
             TabMenuAction::ToggleBrowser => self.toggle_browser_for(index),
             TabMenuAction::SplitRight => self.split_tab(index, false),
             TabMenuAction::SplitDown => self.split_tab(index, true),
-            TabMenuAction::CloseTab => self.close_tab_for_user(index),
+            TabMenuAction::CloseTabHere => self.close_tab_for_user(index, true),
+            TabMenuAction::CloseTab => self.close_tab_for_user(index, false),
             TabMenuAction::CloseOtherTabs => {
                 for other in (0..self.tabs.len()).rev() {
                     if other != index {
@@ -4141,12 +4150,19 @@ impl App {
 
     /// Close a tab the user asked for, with the same confirmation a shortcut
     /// gets.
-    fn close_tab_for_user(&mut self, index: usize) {
+    /// Close a tab the user asked for.
+    ///
+    /// `deliberate` means the request came from the tab's own close box: the
+    /// user aimed at the X and pressed it, which is the confirmation. Asking
+    /// again after a click that specific is one dialog too many - the prompt
+    /// stays for the keyboard shortcut and the menu, where a stray chord or a
+    /// mis-aimed item is the thing worth catching.
+    fn close_tab_for_user(&mut self, index: usize, deliberate: bool) {
         let live = self
             .tabs
             .get(index)
             .is_some_and(|tab| tab.is_live());
-        if live && self.store.config.confirm_close {
+        if live && self.store.config.confirm_close && !deliberate {
             self.active = index;
             self.confirm_close = Some(index);
             return;
@@ -4534,7 +4550,7 @@ impl App {
         }
 
         if close_view {
-            self.close_view(index, pane);
+            self.close_view(index, pane, true);
             return;
         }
 
@@ -6211,7 +6227,7 @@ impl App {
             }
             TerminalMenuAction::ToggleBrowser => self.toggle_browser_for(index),
             TerminalMenuAction::CloseTab => self.close_tab(index),
-            TerminalMenuAction::CloseView => self.close_view(index, pane),
+            TerminalMenuAction::CloseView => self.close_view(index, pane, false),
             TerminalMenuAction::CloseOtherViews => self.close_other_views(index, pane),
             TerminalMenuAction::CloseViewsAfter => self.close_views_after(index, pane),
             TerminalMenuAction::SplitRight => self.split_tab(index, false),
@@ -6555,6 +6571,52 @@ mod tests {
         );
     }
 
+    /// The tab's own X closes without asking; the shortcut still asks.
+    ///
+    /// Aiming at a 16px close box and pressing it is a clearer statement of
+    /// intent than a keyboard chord, so asking again there is one dialog too
+    /// many. The chord and the menu keep their confirmation, where a slip is
+    /// worth catching.
+    #[test]
+    fn the_tab_close_box_closes_without_asking_but_the_shortcut_still_asks() {
+        let (mut app, _dir) = test_app();
+        app.store.config.confirm_close = true;
+
+        // The close box.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+        app.close_tab_for_user(0, true);
+        assert_eq!(app.confirm_close, None, "the X is the confirmation");
+        assert!(app.tabs.is_empty(), "and the tab is gone");
+
+        // The shortcut.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+        app.close_active_tab();
+        assert_eq!(app.confirm_close, Some(0), "the chord still asks");
+        assert_eq!(app.tabs.len(), 1, "and the tab is still open");
+    }
+
+    /// A view's close chip behaves the same way, for the same reason.
+    #[test]
+    fn a_view_close_chip_closes_without_asking_but_the_shortcut_still_asks() {
+        let (mut app, _dir) = test_app();
+        app.store.config.confirm_close = true;
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        // One view, so closing it closes the tab - and the chip means it.
+        app.close_view(0, 0, true);
+        assert_eq!(app.confirm_close, None, "the chip is the confirmation");
+        assert!(app.tabs.is_empty(), "the last view took the tab with it");
+
+        // The shortcut over the same state asks first.
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+        app.close_view(0, 0, false);
+        assert_eq!(app.confirm_close, Some(0), "the chord still asks");
+    }
+
     /// An SCP tab carries a transfer, not a shell. Asking for one would open a
     /// session nobody can see, reading into an emulator nobody draws.
     #[test]
@@ -6750,21 +6812,21 @@ mod tests {
         assert_eq!(tab.splits.iter().filter(|s| s.stacked).count(), 1);
 
         // Closing the focused view hands the keyboard to a survivor.
-        app.close_view(0, 2);
+        app.close_view(0, 2, false);
         assert_eq!(app.tabs[0].panes.len(), 2);
         assert!(app.tabs[0].focused < 2);
-        app.close_view(0, 1);
+        app.close_view(0, 1, false);
         assert_eq!(app.tabs[0].panes.len(), 1);
         assert_eq!(app.tabs[0].focused, 0);
         // The last view is the tab, and a live tab asks before it goes.
         app.store.config.confirm_close = true;
-        app.close_view(0, 0);
+        app.close_view(0, 0, false);
         assert_eq!(app.tabs.len(), 1, "a live last view must ask first");
         assert_eq!(app.confirm_close, Some(0));
         // Once the tab is no longer live, closing its last view closes it.
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Closed(Some(0));
         app.confirm_close = None;
-        app.close_view(0, 0);
+        app.close_view(0, 0, false);
         assert!(app.tabs.is_empty(), "a tab cannot outlive its last view");
         ctx.request_repaint();
     }
@@ -7084,7 +7146,7 @@ mod tests {
             app.split_tab(0, false);
         }
         let before: Vec<u64> = app.tabs[0].panes.iter().map(|pane| pane.uid).collect();
-        app.close_view(0, 1);
+        app.close_view(0, 1, false);
         let tab = &app.tabs[0];
         assert_eq!(tab.panes.len(), 4);
 
@@ -7135,7 +7197,7 @@ mod tests {
                 if split_at != close_at {
                     // Close a view that is not the one holding the keyboard.
                     app.tabs[0].focused = split_at.min(5);
-                    app.close_view(0, close_at.min(5));
+                    app.close_view(0, close_at.min(5), false);
                 }
                 let tab = &app.tabs[0];
                 let mut seen = std::collections::HashSet::new();
