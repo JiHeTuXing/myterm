@@ -287,32 +287,28 @@ impl SessionEditor {
         ui.separator();
 
         let mut remove: Option<usize> = None;
-        // Four columns, and the describing line underneath.
+        // One card per tunnel, its describing line on the full body width.
         //
-        // Six columns - kind, listen port, host, remote port, the `-L
-        // 8080:localhost:80` restatement and a delete button - measured about
-        // 629 px inside a 492 px body. `Grid` does not wrap, so the window grew
-        // to fit and stayed there.
-        egui::Grid::new("tunnels")
-            .num_columns(4)
-            .spacing([8.0, 6.0])
-            .striped(true)
-            .show(ui, |ui| {
-                for label in ["Type", "Listen port", "Remote host", "Remote port"] {
-                    ui.strong(label);
-                }
-                ui.end_row();
-                for (index, tunnel) in s.tunnels.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        for kind in [TunnelKind::Local, TunnelKind::Remote, TunnelKind::Dynamic] {
-                            if ui
-                                .selectable_label(tunnel.kind == kind, tr(kind.label()))
-                                .clicked()
-                            {
-                                tunnel.kind = kind;
-                            }
+        // The grid this replaced laid the summary out as *a cell*, and `Grid`
+        // has no spanning: a cell in a non-last column is capped at that
+        // column's width, so the summary truncated inside the "Type" column and
+        // the delete button right-aligned mid-row - and when the label filled
+        // that narrow cell the button got no pixels at all and could not be
+        // clicked. Laid out directly, the row has the body's width to share.
+        for (index, tunnel) in s.tunnels.iter_mut().enumerate() {
+            theme::card_with(ui, 8).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for kind in [TunnelKind::Local, TunnelKind::Remote, TunnelKind::Dynamic] {
+                        if ui
+                            .selectable_label(tunnel.kind == kind, tr(kind.label()))
+                            .clicked()
+                        {
+                            tunnel.kind = kind;
                         }
-                    });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t!("Listen"));
                     ui.add(
                         egui::DragValue::new(&mut tunnel.listen_port)
                             .speed(1)
@@ -320,40 +316,42 @@ impl SessionEditor {
                     );
                     let host_enabled = tunnel.kind != TunnelKind::Dynamic;
                     ui.add_enabled_ui(host_enabled, |ui| {
+                        ui.label(t!("to"));
+                        let width = (ui.available_width() - 90.0).clamp(80.0, 220.0);
                         ui.add_sized(
-                            [120.0, theme::field_height(ui)],
+                            [width, theme::field_height(ui)],
                             theme::field(&mut tunnel.remote_host),
                         );
-                    });
-                    ui.add_enabled_ui(host_enabled, |ui| {
                         ui.add(
                             egui::DragValue::new(&mut tunnel.remote_port)
                                 .speed(1)
                                 .range(1..=u16::MAX),
                         );
                     });
-                    ui.end_row();
-                    // The summary and the delete button share a spanned row:
-                    // neither needs a column of its own, and the summary grows
-                    // with a longer hostname.
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(tunnel.describe())
-                                    .size(11.0)
-                                    .color(theme::muted(ui)),
+                });
+                // The summary and the delete button, on the card's own width:
+                // the button is placed first in a right-to-left row so it keeps
+                // its size and the label takes what is left.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(tl!("\u{1f5d}")).clicked() {
+                            remove = Some(index);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tunnel.describe())
+                                        .size(11.0)
+                                        .color(theme::muted(ui)),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(tl!("\u{1f5d}")).clicked() {
-                                remove = Some(index);
-                            }
+                            .on_hover_text(tunnel.describe());
                         });
                     });
-                    ui.end_row();
-                }
+                });
             });
+        }
         if let Some(index) = remove {
             s.tunnels.remove(index);
         }
@@ -535,16 +533,25 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
                     ui.label(RichText::new(tl!("Key type")).size(11.5).color(muted));
                     ui.monospace(&info.algorithm);
                     ui.end_row();
-                    ui.label(RichText::new(tl!("Fingerprint")).size(11.5).color(muted));
-                    // A SHA-256 fingerprint is 53 characters and 371 px at the
-                    // default monospace size - 426 px with its label, in a
-                    // 402 px body. This dialog exists to have the fingerprint
-                    // read by eye, so it truncates with the whole value on
-                    // hover rather than being clipped at the right.
-                    ui.add(egui::Label::new(RichText::new(&info.fingerprint).monospace()).truncate())
-                        .on_hover_text(&info.fingerprint);
-                    ui.end_row();
                 });
+                // The fingerprint gets the full width of the card, not the
+                // second grid column.
+                //
+                // A SHA-256 fingerprint is 53 characters, about 371 px at the
+                // default monospace size. The second column of a two-column
+                // grid is the body minus the label, so it came out around
+                // 330 px and the value was still cut - with an ellipsis and a
+                // tooltip, in the one dialog whose whole purpose is comparing
+                // the string by eye against what the server prints. Below the
+                // grid there is room for it on one line.
+                ui.label(RichText::new(tl!("Fingerprint")).size(11.5).color(muted));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&info.fingerprint).monospace().size(11.0),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text(&info.fingerprint);
             });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -1245,8 +1252,10 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if !job.is_finished()
-                                            && ui.small_button(t!("Cancel")).clicked()
+                                        // The button is placed first in a
+                                        // right-to-left row, so it keeps its
+                                        // width and the paths get what is left.
+                                        if !job.is_finished() && ui.small_button(t!("Cancel")).clicked()
                                         {
                                             job.cancel();
                                         }
@@ -1254,23 +1263,20 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                         // path or a long `~`-expanded pair runs
                                         // past the pinned width, and an
                                         // unbounded label there pushed the
-                                        // whole card wider. Truncated, with the
-                                        // full value on hover.
+                                        // whole card wider. Each takes half of
+                                        // what is left, in the arrow's own
+                                        // direction: source first, then target.
+                                        // A single `truncate()` label is greedy -
+                                        // it claims the whole remaining width,
+                                        // so drawing the two in sequence left
+                                        // the second one zero pixels wide and
+                                        // invisible.
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                let room = ui.available_width();
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&job.target)
-                                                            .size(12.0)
-                                                            .color(muted),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&job.target);
-                                                let _ = room;
-                                                ui.add(
+                                                let half = (ui.available_width() / 2.0).max(0.0);
+                                                ui.add_sized(
+                                                    [half, ui.spacing().interact_size.y],
                                                     egui::Label::new(
                                                         RichText::new(&job.source)
                                                             .size(12.0)
@@ -1279,6 +1285,16 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                                     .truncate(),
                                                 )
                                                 .on_hover_text(&job.source);
+                                                ui.add_sized(
+                                                    [half, ui.spacing().interact_size.y],
+                                                    egui::Label::new(
+                                                        RichText::new(&job.target)
+                                                            .size(12.0)
+                                                            .color(muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&job.target);
                                             },
                                         );
                                     },

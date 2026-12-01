@@ -281,6 +281,15 @@ pub struct Output {
     /// Zero for none. Kept as a request rather than applied here because the
     /// font size is the application's setting, shared by every view.
     pub zoom: i32,
+    /// The notice strip was clicked, so the grid should take the keyboard.
+    ///
+    /// Returned as a request because the strip is drawn after the grid and
+    /// does not hold its `Response`. Requesting focus on an id nothing
+    /// registered - which is what the strip used to do - left egui to drop it
+    /// at the next `end_pass`, so the "press Enter to reconnect" hint was true
+    /// for no keypress at all and the keyboard was taken *away* from the
+    /// terminal in the meantime.
+    pub refocus: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1076,7 @@ pub fn show(
     }
 
     if let Some(notice) = notice {
-        out.restart = notice_strip(ui, notice, style, well, strip, focused);
+        out.restart = notice_strip(ui, notice, style, well, strip, focused, &mut out.refocus);
     }
     // ---- scrollbar ------------------------------------------------------
     // A terminal with history needs a thumb that says how much of it there is
@@ -1314,6 +1323,14 @@ pub fn show(
         }
     }
 
+    // The strip's click becomes a focus request on the grid's own id, which is
+    // a widget egui knows about - `request_focus` on it survives the pass.
+    if out.refocus {
+        out.refocus = false;
+        st.want_focus = true;
+        response.request_focus();
+    }
+
     (out, response)
 }
 
@@ -1502,6 +1519,7 @@ fn notice_strip(
     well: Rect,
     strip: f32,
     focused: bool,
+    refocus: &mut bool,
 ) -> bool {
     let band = Rect::from_min_size(
         Pos2::new(well.min.x, well.max.y - strip),
@@ -1559,13 +1577,13 @@ fn notice_strip(
     // reconnect" hint is true for the next keypress. Without this the click
     // reconnected the session but left the keyboard where it was, and in a
     // split the hint pointed at a view that would not hear it.
-    if band_response.clicked() {
-        ui.memory_mut(|mem| mem.request_focus(ui.id().with(("notice-focus", band.min.y as i32))));
-    }
     let pressed_here = band_response
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked();
     let entered_here = focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if pressed_here {
+        *refocus = true;
+    }
     pressed_here || entered_here
 }
 

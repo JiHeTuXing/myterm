@@ -1442,13 +1442,28 @@ impl AuthContext {
 /// is checked as well, so only something that says it is a password is treated
 /// as one.
 pub fn is_plain_password_prompt(prompts: &[SecretPrompt]) -> bool {
-    prompts.len() == 1 && !prompts[0].echo && mentions_password(&prompts[0].text)
+    prompts.len() == 1 && !prompts[0].echo && asks_for_password(&prompts[0].text)
 }
 
-/// Whether a prompt's wording is asking for a password.
-fn mentions_password(text: &str) -> bool {
+/// Whether a prompt's wording is asking for the account password.
+///
+/// A prompt has to name a password *and* not name something else that is also
+/// asked for without echo. The negation matters because the common phrasing for
+/// the second factor is "One-time password:", which contains "password" and
+/// would otherwise be taken for the real one - storing it would replace a good
+/// saved password with a code that expires in thirty seconds.
+fn asks_for_password(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("password") || lower.contains("passphrase") || lower.contains("密码")
+    let names_password = lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("密码");
+    let names_something_else = [
+        "one-time", "one time", "onetime", "otp", "verification code", "verify code",
+        "security code", "token", "pin:", "passcode", "challenge",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    names_password && !names_something_else
 }
 
 /// OpenSSH marks encrypted keys with a header, so plain keys never prompt.
@@ -1520,13 +1535,34 @@ mod tests {
             );
         }
 
-        // A prompt that mentions a password among other words is still taken
-        // as one - the check is a filter against unrelated prompts, not a
-        // classifier. Recorded so the trade-off is visible.
-        assert!(is_plain_password_prompt(&[prompt(
+        // The second factor is often worded with "password" in it. Treating
+        // this as the account password stored an expiring code in place of the
+        // real secret, which is worse than storing nothing: the next connection
+        // replays the dead code and the working password is gone.
+        assert!(!is_plain_password_prompt(&[prompt(
             "One-time password:",
             false
         )]));
+        for text in [
+            "Password (one-time):",
+            "One time passcode:",
+            "OTP:",
+            "Password or verification code:",
+            "PIN for your RSA token:",
+        ] {
+            assert!(
+                !is_plain_password_prompt(&[prompt(text, false)]),
+                "{text:?} is a second factor, not the account password"
+            );
+        }
+
+        // The plain forms still are one.
+        for text in ["Password:", "password for root:", "密码：", "Passphrase:"] {
+            assert!(
+                is_plain_password_prompt(&[prompt(text, false)]),
+                "{text:?} is the account password"
+            );
+        }
 
         // A prompt that echoes is not a secret at all.
         assert!(!is_plain_password_prompt(&[prompt("Password:", true)]));

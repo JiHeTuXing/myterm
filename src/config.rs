@@ -249,12 +249,12 @@ fn yes() -> bool {
 }
 
 /// A fresh identity for a bookmark.
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
 /// A saved session. All fields have defaults so older files keep loading.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Session {
     /// A stable identity, carried in the file.
@@ -266,10 +266,14 @@ pub struct Session {
     /// editor saving into the wrong slot, and a live-dot that lit both entries.
     /// A uuid is generated when a session is created and never changes.
     ///
-    /// Files written before this field existed load with an empty id; the store
-    /// fills those in on read, so an upgrade keeps working and the ids start
-    /// being written from the next save.
-    #[serde(default = "new_session_id")]
+    /// Files written before this field existed load with an empty id, and
+    /// `Store::parse_sessions` fills those in on read. The default must be the
+    /// empty string, not a fresh uuid: `parse_sessions` keys the backfill on
+    /// emptiness, so a generated-at-deserialize id would leave that branch dead
+    /// and give the same bookmark two different ids - one in `sessions.toml`
+    /// and one in the `window.toml` copy - which made every restored tab ask
+    /// for a password it already had.
+    #[serde(default)]
     pub id: String,
 
     /// Runtime-only gateway mode; never persisted as a reusable connection.
@@ -373,6 +377,52 @@ impl WorkspaceConfig {
             local_path: self.root.clone(),
             remote_path: "/workspace".into(),
         }]
+    }
+}
+
+impl Default for Session {
+    /// The field defaults serde uses, spelled out once.
+    ///
+    /// `#[serde(default = "yes")]` on `save_password` and the derived `Default`
+    /// disagreed: a `Session::default()` said no, a `Session` deserialized from
+    /// a file without the key said yes. The two only met for a hand-edited
+    /// `[[tabs]]` entry with no `session` table, whose restored session would
+    /// then silently refuse to keep a password - but one struct should not have
+    /// two answers to "what is a blank session".
+    ///
+    /// Blank means blank: the id is empty, unlike `new`, which mints one. A
+    /// default value is not a bookmark and must not look like one to
+    /// `is_same_session`.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            jumpserver: false,
+            name: String::new(),
+            folder: String::new(),
+            protocol: Protocol::Ssh,
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            password: String::new(),
+            save_password: true,
+            private_key: String::new(),
+            use_agent: false,
+            startup_command: String::new(),
+            startup_script: String::new(),
+            term: "xterm-256color".into(),
+            local_shell: String::new(),
+            cols: 100,
+            rows: 30,
+            sftp_panel: true,
+            keepalive: 60,
+            keepalive_max: 0,
+            auto_tunnels: false,
+            tunnels: Vec::new(),
+            workspace: WorkspaceConfig::default(),
+            remote_path: String::new(),
+            local_path: String::new(),
+            scp_direction: ScpDirection::default(),
+        }
     }
 }
 
@@ -1025,6 +1075,41 @@ impl Store {
         !saved.jumpserver && !want.jumpserver && saved.id == want.id
     }
 
+    /// The saved bookmark a restored layout entry was made from.
+    ///
+    /// The layout carries a whole copy of the session so that a tab whose
+    /// bookmark was never saved still comes back. Its `id` is only a copy, and
+    /// 0.10.0 wrote it from a *different* deserialize-time uuid than the
+    /// sessions file used, so the two never matched and the password lookup ran
+    /// against an id no bookmark had. Resolving here - by id first, then by
+    /// endpoint - lets a restore adopt the store's identity, after which the
+    /// tab reads the password it already has and writes back to the right
+    /// record. Only the identity is taken here; whether a password may be
+    /// written still goes through `password_slot`.
+    pub fn resolve_restored(&self, layout: &Session) -> Option<&Session> {
+        if let Some(found) = self
+            .sessions
+            .iter()
+            .find(|saved| Self::is_same_session(saved, layout))
+        {
+            return Some(found);
+        }
+        // No id match: a layout written before ids existed (empty id) or by a
+        // build that minted its own. Endpoint equality is the only thing left
+        // to recognise the bookmark by, and it is used to repair a reference,
+        // never to decide that two different bookmarks are one.
+        self.sessions.iter().find(|saved| {
+            !saved.jumpserver
+                && !layout.jumpserver
+                && saved.protocol == layout.protocol
+                && saved.host == layout.host
+                && saved.port == layout.port
+                && saved.username == layout.username
+                && saved.private_key == layout.private_key
+                && saved.use_agent == layout.use_agent
+        })
+    }
+
     pub fn saved_password(&self, want: &Session) -> Option<String> {
         // The first matching session with a password, not "the first matching
         // session, whose password might be empty".
@@ -1224,8 +1309,13 @@ impl Store {
         // replace: the file's folders plus whatever was added while locked.
         let mut merged = folders;
         for folder in self.folders.drain(..) {
-            if !merged.contains(&folder) {
-                merged.push(folder);
+            // Normalized before comparing, because `ensure_folder` trims slashes
+            // and `session_text` only drops empty entries: a hand-edited `/Ops`
+            // and an in-memory `Ops` are the same folder and both used to
+            // survive, so the file carried the duplicate forever.
+            let normalized = folder.trim_matches('/').to_string();
+            if !normalized.is_empty() && !merged.iter().any(|m| m.trim_matches('/') == normalized) {
+                merged.push(normalized);
             }
         }
         self.folders = merged;
@@ -1576,6 +1666,159 @@ mod vault_tests {
         store.sessions.push(saved.clone());
         store.sessions[0].password.clear();
         assert_eq!(store.saved_password(&restored), None);
+    }
+
+    /// The `id` field deserializes absent as the empty string.
+    ///
+    /// Pinned directly because it is the contract `parse_sessions` relies on:
+    /// it backfills on emptiness. A serde default that minted a uuid here would
+    /// look fine in every other test - the endpoint fallback in
+    /// `resolve_restored` would paper over it at runtime - while leaving the
+    /// documented upgrade path dead and every record's id changing on read.
+    #[test]
+    fn an_absent_id_deserializes_as_empty() {
+        let mut value = toml::Value::try_from(Session::new(Protocol::Ssh)).unwrap();
+        let table = value.as_table_mut().unwrap();
+        table.remove("id");
+        let text = toml::to_string(&value).unwrap();
+        let session: Session = toml::from_str(&text).unwrap();
+        assert!(
+            session.id.is_empty(),
+            "an old file must arrive with an empty id so the store can fill it \
+             in; got {:?}",
+            session.id
+        );
+
+        // And the store really does fill it in, so the empty value never
+        // reaches the rest of the program.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sessions.toml"),
+            format!("[[session]]\n{text}"),
+        )
+        .unwrap();
+        let store = Store::load_from(dir.path(), false);
+        assert_eq!(store.sessions.len(), 1);
+        assert!(!store.sessions[0].id.is_empty());
+    }
+
+    /// A file written before bookmarks had ids upgrades in place.
+    ///
+    /// The bug this guards: the `id` field's serde default was a fresh uuid, so
+    /// every record in an old `sessions.toml` got one *at deserialize time* and
+    /// the empty-id backfill in `parse_sessions` never ran. The layout file then
+    /// had its own unrelated uuid for the same bookmark, `is_same_session`
+    /// compared two strings that could never be equal, and an upgraded user was
+    /// asked for a password on every launch for the rest of time - which is
+    /// exactly the symptom the id was introduced to fix.
+    #[test]
+    fn bookmarks_from_before_ids_upgrade_to_usable_records() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shape 0.9.x wrote: no `id` key anywhere.
+        let text = r#"
+[[session]]
+name = "kylin"
+folder = ""
+protocol = "ssh"
+host = "203.0.113.10"
+port = 22
+username = "root"
+password = "REDACTED-SECRET"
+save_password = true
+private_key = ""
+use_agent = false
+startup_command = ""
+startup_script = ""
+term = "xterm-256color"
+cols = 100
+rows = 30
+sftp_panel = true
+keepalive = 60
+keepalive_max = 0
+auto_tunnels = false
+remote_path = ""
+local_path = ""
+scp_direction = "download"
+"#;
+        std::fs::write(dir.path().join("sessions.toml"), text).unwrap();
+
+        let store = Store::load_from(dir.path(), false);
+        assert_eq!(store.sessions.len(), 1);
+        let saved = &store.sessions[0];
+        assert!(
+            !saved.id.is_empty(),
+            "the store fills the id in on read - an empty one would make every \
+             bookmark compare equal to every other in the layout"
+        );
+
+        // The layout's copy carries no id either, as a 0.9.x `window.toml`
+        // would not. Resolving it must find the bookmark by endpoint and hand
+        // back the store's identity, so the password lookup can succeed.
+        let mut layout = saved.clone();
+        layout.id.clear();
+        layout.password.clear();
+        let resolved = store
+            .resolve_restored(&layout)
+            .expect("the layout names the only bookmark");
+        assert_eq!(resolved.id, saved.id);
+        layout.id = resolved.id.clone();
+        assert_eq!(
+            store.saved_password(&layout).as_deref(),
+            Some("REDACTED-SECRET"),
+            "an upgraded launch must not ask for this password"
+        );
+    }
+
+    /// A layout written by 0.10.0 carries a *different* uuid than the store,
+    /// because that build minted one at deserialize time on each side.
+    /// Resolution by endpoint repairs it, so the fix reaches the users who
+    /// already ran the broken version.
+    #[test]
+    fn a_layout_with_a_foreign_id_still_finds_its_bookmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        let mut saved = Session::new(Protocol::Ssh);
+        saved.host = "10.0.0.7".into();
+        saved.username = "root".into();
+        saved.password = "secret".into();
+        store.sessions.push(saved.clone());
+
+        let mut layout = saved.clone();
+        layout.id = "the-uuid-0.10.0-wrote-into-window.toml".into();
+        layout.password.clear();
+
+        assert_eq!(store.saved_password(&layout), None, "ids do not match");
+        let resolved = store.resolve_restored(&layout).expect("found by endpoint");
+        assert_eq!(resolved.id, saved.id);
+        assert_eq!(resolved.password, "secret");
+    }
+
+    /// Resolution by endpoint must not hand one bookmark's identity to another
+    /// entry that merely shares an address.
+    #[test]
+    fn endpoint_resolution_demands_the_whole_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        let mut on_22 = Session::new(Protocol::Ssh);
+        on_22.host = "10.0.0.8".into();
+        on_22.port = 22;
+        on_22.username = "root".into();
+        let mut on_2222 = on_22.clone();
+        on_2222.id = "the-other-port".into();
+        on_2222.port = 2222;
+        store.sessions.push(on_22);
+        store.sessions.push(on_2222.clone());
+
+        let mut layout = on_2222.clone();
+        layout.id.clear();
+        let resolved = store.resolve_restored(&layout).unwrap();
+        assert_eq!(resolved.id, "the-other-port");
+
+        // A different user on the same host is a different way in.
+        let mut other_user = on_2222.clone();
+        other_user.id.clear();
+        other_user.username = "deploy".into();
+        assert!(store.resolve_restored(&other_user).is_none());
     }
 
     /// The settings path is shown the way a person writes it, but only when it

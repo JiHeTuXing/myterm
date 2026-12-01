@@ -174,9 +174,18 @@ struct SplitNode {
 /// split that created view `n` is `splits[n - 1]`. Reading the flag back from
 /// there is what lets a top-and-bottom split come back as one instead of
 /// turning into a side-by-side on every restart.
+/// Whether the split that put `pane` on screen is a stacked one.
+///
+/// Looked up by the split's own child reference, not by position. `insert_split`
+/// appends, so at first `splits[n-1]` is the split holding pane `n` - but
+/// `remove_pane` uses `swap_remove` and shifts every later leaf index down, so
+/// after the first close that correspondence is gone and the positional read
+/// reported the wrong direction for every view past the hole.
 fn split_is_stacked(splits: &[SplitNode], pane: usize) -> bool {
-    pane.checked_sub(1)
-        .and_then(|index| splits.get(index))
+    let leaf = Node::Pane(pane);
+    splits
+        .iter()
+        .find(|split| split.first == leaf || split.second == leaf)
         .is_some_and(|split| split.stacked)
 }
 
@@ -1229,16 +1238,7 @@ impl App {
         let tabs: Vec<crate::session_state::TabState> = self
             .tabs
             .iter()
-            // A JumpServer tab carries a gateway token in `password`, and the
-            // sessions file deliberately never saves those; the layout file
-            // must not become the way around that.
-            .filter(|tab| !tab.session.jumpserver)
-            // A remote tab with no host is not a session: it cannot be
-            // connected, so saving it only manufactures a ghost on the next
-            // launch. Local tabs have no host by design and pass.
-            .filter(|tab| {
-                !tab.session.protocol.is_remote() || !tab.session.host.trim().is_empty()
-            })
+            .filter(|tab| Self::is_saved_tab(tab))
             .map(|tab| {
                 let mut session = tab.session.clone();
                 // The layout is a convenience, not a credential store. The
@@ -1268,17 +1268,34 @@ impl App {
             .collect();
         // The position in what was just saved, not in `self.tabs`.
         //
-        // JumpServer tabs are filtered out of the list above, so an active tab
-        // sitting after one was restored one place too far - the keyboard went
-        // to a different session than the one on screen.
+        // The list above drops tabs that are not worth restoring, so an active
+        // tab sitting after one of those was restored one place too far - the
+        // keyboard went to a different session than the one on screen. Both
+        // sides go through `is_saved_tab`, because a filter that only one of
+        // them knew about reintroduced exactly that bug.
         let active = self
             .tabs
             .iter()
             .take(self.active)
-            .filter(|tab| !tab.session.jumpserver)
+            .filter(|tab| Self::is_saved_tab(tab))
             .count()
             .min(tabs.len().saturating_sub(1));
         crate::session_state::WindowState { tabs, active }
+    }
+
+    /// Whether a tab is part of the layout that is written to disk.
+    ///
+    /// One predicate for both the saved list and the saved active index: when
+    /// these drifted apart the keyboard landed on a neighbouring session.
+    fn is_saved_tab(tab: &Tab) -> bool {
+        // A JumpServer tab carries a gateway token in `password`, and the
+        // sessions file deliberately never saves those; the layout file must
+        // not become the way around that.
+        !tab.session.jumpserver
+            // A remote tab with no host is not a session: it cannot be
+            // connected, so saving it only manufactures a ghost on the next
+            // launch. Local tabs have no host by design and pass.
+            && (!tab.session.protocol.is_remote() || !tab.session.host.trim().is_empty())
     }
 
     /// Put back the tabs that were open when the program last closed.
@@ -1301,6 +1318,13 @@ impl App {
             // saved session with the same host, port and user supplies it, and
             // clicking Connect then just connects.
             let mut session = tab_state.session;
+            // The layout's id is only a copy, and older builds minted it
+            // separately from the sessions file. Resolve it against the store
+            // and adopt the store's identity, so the password lookup - and
+            // every later write-back - goes to the bookmark the user has.
+            if let Some(saved) = self.store.resolve_restored(&session) {
+                session.id = saved.id.clone();
+            }
             if session.password.is_empty() {
                 if let Some(password) = self.store.saved_password(&session) {
                     session.password = password;
@@ -2536,11 +2560,23 @@ impl eframe::App for App {
                         self.apply_sidebar_actions(actions);
                     });
                 });
-            // Only when the user actually moved it. A panel re-reads its own
-            // width every frame, and writing that back unconditionally would
-            // dirty the settings file on every repaint.
+            // The width the user dragged to is written back, but only when the
+            // drag ends.
+            //
+            // Two things go wrong with a per-frame write. The difference from
+            // the stored width exceeds 2 px on every frame of a drag, so
+            // `dirty` fired continuously and `dialogs()` then wrote
+            // config.toml and sessions.toml - each an `atomic_write` with
+            // `sync_all` - about sixty times a second. And egui clamps a panel
+            // to the space available, so shrinking the window wrote the
+            // *clamped* width back and the user's chosen one was gone for good
+            // instead of returning when the window widened again.
+            let dragging = ui.input(|i| i.pointer.any_down());
+            let released = ui.input(|i| i.pointer.any_released());
             let dragged = shown.response.rect.width();
-            if (dragged - self.store.config.sidebar_width).abs() > 2.0 {
+            let room = ui.available_width() + dragged;
+            let clamped = dragged + 1.0 >= room && dragged < self.store.config.sidebar_width;
+            if !dragging && (released || !clamped) && (dragged - self.store.config.sidebar_width).abs() > 2.0 {
                 self.store.config.sidebar_width = dragged;
                 self.dirty = true;
             }
@@ -3533,6 +3569,15 @@ impl App {
         if let Some(index) = actions.duplicate {
             if let Some(mut session) = self.store.sessions.get(index).cloned() {
                 session.name = t!("{0} (copy)", session.name);
+                session.id = crate::config::new_session_id();
+                // A copy is a different bookmark, so it needs its own
+                // identity. Sharing the id made the original and the copy the
+                // same record as far as `is_same_session`, `password_slot` and
+                // the editor were concerned - a password typed for the copy
+                // could be written into the original - and `parse_sessions`
+                // silently re-ided the second one on the next load, so the
+                // relation changed across a restart.
+
                 self.store.sessions.push(session);
                 self.dirty = true;
             }
@@ -6175,6 +6220,13 @@ impl App {
             tab.focused.hash(&mut hasher);
             tab.title_override.hash(&mut hasher);
             tab.wants_browser.hash(&mut hasher);
+            // Saved by `window_state`, so they belong in the change check:
+            // without them a sidebar toggle or a re-split sat unsaved until
+            // the next exit, and a crash lost it for the whole session.
+            tab.show_sidebar.hash(&mut hasher);
+            for pane in 0..tab.panes.len() {
+                split_is_stacked(&tab.splits, pane).hash(&mut hasher);
+            }
         }
         hasher.finish()
     }
@@ -6517,12 +6569,32 @@ impl App {
                             && tab.session.port == port
                             && tab.session.username == username
                     }) {
-                        self.pending_password =
-                            Some((tab.panes[0].uid, tab.session.clone(), secret));
+                        let uid = tab.panes[0].uid;
+                        let session = tab.session.clone();
+                        self.hold_password(uid, session, secret);
                     }
                 }
             }
             let _ = pending.request.reply.send(reply);
+        }
+    }
+
+    /// Hold a typed secret until its transport is up, first answer winning.
+    ///
+    /// A PAM exchange can ask twice as two separate single-prompt rounds -
+    /// "Password:" and then "One-time password:" - and the second used to
+    /// overwrite the first. On success the expired code went into
+    /// `sessions.toml` in place of the real password, which is worse than
+    /// remembering nothing: the next connection replays the code and the
+    /// working secret is gone. The first answer for a given view is the one
+    /// that gets written.
+    fn hold_password(&mut self, uid: u64, session: Session, secret: String) {
+        if self
+            .pending_password
+            .as_ref()
+            .is_none_or(|(held, _, _)| *held != uid)
+        {
+            self.pending_password = Some((uid, session, secret));
         }
     }
 
@@ -7517,6 +7589,63 @@ mod tests {
         assert_eq!(app.store.sessions[0].password, "typed");
     }
 
+    /// The second factor never replaces the password from the first round.
+    ///
+    /// PAM commonly asks "Password:" and "One-time password:" as two separate
+    /// keyboard-interactive rounds. Both are single no-echo prompts, so the
+    /// second used to satisfy every check and overwrite the secret held for the
+    /// connection. The result on success was the OTP written into
+    /// `sessions.toml` - the real password gone, and the next launch replaying
+    /// a code that had already expired.
+    #[test]
+    fn a_one_time_code_does_not_replace_the_held_password() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut saved = app.store.config.new_session(Protocol::Ssh);
+        saved.host = "10.0.0.7".into();
+        saved.username = "root".into();
+        app.store.sessions.push(saved);
+        let wanted = app.store.sessions[0].clone();
+        let index = app.new_tab(wanted.clone());
+        let uid = app.tabs[index].panes[0].uid;
+
+        // Round one: the account password.
+        app.hold_password(uid, wanted.clone(), "REDACTED-SECRET".into());
+        // Round two: a one-time code, for the same connection.
+        app.hold_password(uid, wanted.clone(), "918273".into());
+
+        let held = app.pending_password.as_ref().expect("a secret is held");
+        assert_eq!(held.0, uid);
+        assert_eq!(
+            held.2, "REDACTED-SECRET",
+            "the second factor overwrote the account password"
+        );
+    }
+
+    /// Holding for a different view does not disturb the first view's secret.
+    #[test]
+    fn a_password_held_for_one_view_is_not_replaced_by_another() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut one = app.store.config.new_session(Protocol::Ssh);
+        one.host = "10.0.0.1".into();
+        app.new_tab(one.clone());
+        let mut two = app.store.config.new_session(Protocol::Ssh);
+        two.host = "10.0.0.2".into();
+        app.new_tab(two.clone());
+        let first = app.tabs[0].panes[0].uid;
+        let second = app.tabs[1].panes[0].uid;
+        assert_ne!(first, second);
+
+        app.hold_password(first, one, "one-secret".into());
+        app.hold_password(second, two, "two-secret".into());
+        assert_eq!(
+            app.pending_password.as_ref().map(|h| (h.0, h.2.as_str())),
+            Some((second, "two-secret")),
+            "a secret for a different view is a different connection attempt"
+        );
+    }
+
     /// With saving switched off the password stays in memory only.
     #[test]
     fn a_password_is_not_kept_when_saving_is_off() {
@@ -8409,6 +8538,166 @@ mod tests {
         app.pump_send_queue();
         assert!(rx.try_recv().is_err(), "the delay was not respected");
         assert_eq!(app.send_queue.len(), 1, "the second command is still queued");
+    }
+
+    /// A split's direction is read from the tree, not from a position.
+    ///
+    /// `split_is_stacked` used to read `splits[pane - 1]`, which only holds
+    /// while `insert_split` is still appending in order. Nested splits put the
+    /// parent of a leaf anywhere in the vector, so the positional read reported
+    /// the wrong orientation as soon as a split was inserted *inside* an
+    /// existing one - and `remove_pane`'s `swap_remove` then moved a third
+    /// split under the index the read looked at, changing `window.toml` for
+    /// every view past the hole.
+    #[test]
+    fn a_split_reads_its_direction_from_the_tree_not_the_index() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.4".into();
+        app.new_tab(seeded);
+        let tab = &mut app.tabs[0];
+        for _ in 0..3 {
+            let uid = app.uid + 1;
+            app.uid = uid;
+            let session = tab.session.clone();
+            let scrollback = app.store.config.scrollback;
+            tab.panes.push(Pane::new(
+                uid,
+                &session,
+                scrollback,
+                &app.palette,
+                app.history.clone(),
+                app.store.config.history_suggest,
+            ));
+        }
+        // 0 beside 1, then 2 stacked under 1, then 3 beside 2:
+        //
+        //     Split(0)[ 0 , Split(1)[ 1 , Split(2)[ 2 , 3 ] ] ]
+        //                flat            stacked        flat
+        //
+        // View 1's parent is `splits[1]` and view 2's is `splits[2]`. The old
+        // positional read asked for `splits[0]` and `splits[1]`: it reported a
+        // stacked view as flat and a flat one as stacked.
+        tab.insert_split(0, 1, false, 100);
+        tab.insert_split(1, 2, true, 101);
+        tab.insert_split(2, 3, false, 102);
+        assert!(!split_is_stacked(&tab.splits, 0), "0 opened flat beside 1");
+        assert!(split_is_stacked(&tab.splits, 1), "1 heads a stacked split");
+        assert!(!split_is_stacked(&tab.splits, 2), "2 is beside 3");
+        assert!(!split_is_stacked(&tab.splits, 3), "3 sits beside 2");
+
+        // Closing the leftmost view re-parents the middle branch and
+        // `swap_remove` moves the last split into the hole. The surviving
+        // views keep their own orientations.
+        assert!(tab.remove_pane(0), "four views can lose one");
+        assert_eq!(tab.panes.len(), 3);
+        assert!(split_is_stacked(&tab.splits, 0), "the old view 1 is still stacked");
+        assert!(!split_is_stacked(&tab.splits, 1), "the old view 2 is still flat");
+        assert!(!split_is_stacked(&tab.splits, 2), "the old view 3 is still flat");
+    }
+
+    /// The saved active index counts the same tabs the saved list keeps.
+    ///
+    /// The list drops JumpServer tabs and remote tabs with no host; when the
+    /// active index was computed with a narrower filter, a tab sitting after
+    /// one of those came back one place too far and the keyboard landed on a
+    /// neighbouring session.
+    #[test]
+    fn the_saved_active_index_skips_only_what_the_save_skips() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        // [0] a hostless remote tab: not saved.
+        let mut hostless = app.store.config.new_session(Protocol::Ssh);
+        hostless.host.clear();
+        app.new_tab(hostless);
+        // [1] a real session: saved.
+        let mut first = app.store.config.new_session(Protocol::Ssh);
+        first.host = "10.0.0.1".into();
+        app.new_tab(first);
+        // [2] the active tab: saved, and the second one in the saved list.
+        let mut active = app.store.config.new_session(Protocol::Ssh);
+        active.host = "10.0.0.3".into();
+        app.new_tab(active);
+        // [3] a session after the active one, so the clamp cannot hide an
+        // over-count: with the active tab last, `tabs.len() - 1` happens to be
+        // the right answer for both the correct and the drifting filter.
+        let mut last = app.store.config.new_session(Protocol::Ssh);
+        last.host = "10.0.0.4".into();
+        app.new_tab(last);
+        app.active = 2;
+
+        let state = app.window_state();
+        assert_eq!(state.tabs.len(), 3, "the hostless tab is not saved");
+        assert_eq!(
+            state.active, 1,
+            "the active tab is the second saved one; counting the hostless tab \
+             as if it were saved points the keyboard at the wrong session"
+        );
+        assert_eq!(state.tabs[state.active].session.host, "10.0.0.3");
+    }
+
+    /// A JumpServer tab is dropped from both the list and the index that counts
+    /// into it, with the same arithmetic.
+    #[test]
+    fn a_gateway_tab_does_not_shift_the_saved_active_index() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut gateway = app.store.config.new_session(Protocol::Ssh);
+        gateway.host = "10.0.0.2".into();
+        gateway.jumpserver = true;
+        app.new_tab(gateway);
+        let mut first = app.store.config.new_session(Protocol::Ssh);
+        first.host = "10.0.0.1".into();
+        app.new_tab(first);
+        let mut active = app.store.config.new_session(Protocol::Ssh);
+        active.host = "10.0.0.3".into();
+        app.new_tab(active);
+        let mut last = app.store.config.new_session(Protocol::Ssh);
+        last.host = "10.0.0.4".into();
+        app.new_tab(last);
+        app.active = 2;
+
+        let state = app.window_state();
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active, 1);
+        assert_eq!(state.tabs[state.active].session.host, "10.0.0.3");
+    }
+
+    /// A duplicate is a new bookmark with an identity of its own.
+    ///
+    /// Cloning kept the id, so for the rest of the run the copy and the
+    /// original were the same record to `password_slot` and the editor - a
+    /// password typed for the copy could be written into the original - and the
+    /// next load silently re-ided one of them, changing the relation across a
+    /// restart.
+    #[test]
+    fn a_duplicated_bookmark_gets_a_new_identity() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let mut original = app.store.config.new_session(Protocol::Ssh);
+        original.host = "10.0.0.9".into();
+        original.name = "prod".into();
+        original.password = "original-secret".into();
+        app.store.sessions.push(original.clone());
+
+        app.apply_sidebar_actions(super::super::sidebar::Actions {
+            duplicate: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(app.store.sessions.len(), 2);
+        let copy = &app.store.sessions[1];
+        assert_ne!(
+            copy.id, original.id,
+            "a copy that shares an id is the same bookmark as far as the store \
+             is concerned"
+        );
+        assert_ne!(copy.name, original.name);
+
+        // The two slots are distinct, so a password written for the copy cannot
+        // land on the original.
+        assert_eq!(app.store.password_slot(copy), Some(1));
+        assert_eq!(app.store.password_slot(&original), Some(0));
     }
 
     #[test]
