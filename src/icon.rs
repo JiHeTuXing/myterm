@@ -8,9 +8,11 @@
 //! everything here has to be something a build script can do as well: read a
 //! file that is compiled in, and shrink it.
 //!
-//! The picture is a dark tile carrying a cyan `>` prompt and a white cursor
-//! bar. That is the whole argument for it - the prompt is the part you
-//! remember, and the program is the part the prompt stands for.
+//! The picture is a white tile carrying a red `>` prompt and a red cursor bar.
+//! That is the whole argument for it - the prompt is the part you remember, and
+//! the program is the part the prompt stands for. White rather than the old
+//! dark navy because the icon is read against a light taskbar far more often
+//! than a dark one, and a dark tile there is a hole.
 //!
 //! What the picture was drawn on is not part of it. The master is cropped to the
 //! tile and carries the tile's own rounded silhouette as its alpha, so the icon
@@ -243,17 +245,6 @@ mod tests {
         (icon[at], icon[at + 1], icon[at + 2], icon[at + 3])
     }
 
-    /// How dark a pixel is, out of its three channels.
-    fn darkness(pixel: &[u8]) -> u8 {
-        pixel[0].max(pixel[1]).max(pixel[2])
-    }
-
-    /// How white a pixel is, out of its three channels. The fur is a warm white
-    /// and scores low here; the prompt, which is a cold one, scores high.
-    fn whiteness(pixel: &[u8]) -> u8 {
-        pixel[0].min(pixel[1]).min(pixel[2])
-    }
-
     /// A picture with a hard-edged tile in one corner and air everywhere else,
     /// the air still wearing a red the tile has never been any part of.
     fn tile_over_ground(side: u32, tile: u32) -> image::RgbaImage {
@@ -413,53 +404,58 @@ mod tests {
             let i = ((y * 16 + x) * 4) as usize;
             (icon[i], icon[i + 1], icon[i + 2], icon[i + 3])
         };
-        let cyan = (0..16)
+        // The red mark: high red, and clearly the lowest channel is blue.
+        let red = (0..16)
             .flat_map(|y| (0..16).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let (r, _, b, a) = at(x, y);
-                a > 60 && i16::from(b) > i16::from(r) + 30
+                a > 60 && i16::from(r) > i16::from(b) + 60
             })
             .count();
+        // The paper: bright on every channel.
         let white = (0..16)
             .flat_map(|y| (0..16).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let (r, g, b, a) = at(x, y);
-                a > 60 && r > 180 && g > 180 && b > 180
+                a > 60 && r > 200 && g > 200 && b > 200
             })
             .count();
-        assert!(cyan > 16, "16px lost the chevron: {cyan} cyan pixels");
-        assert!(white > 4, "16px lost the cursor: {white} white pixels");
+        assert!(red > 10, "16px lost the chevron: {red} red pixels");
+        assert!(white > 12, "16px lost the white tile: {white} white pixels");
     }
 
     #[test]
     fn the_prompt_survives_at_the_smallest_size() {
-        // The cyan chevron is the picture: shrunk to a title bar it still owns a
-        // good part of the tile instead of washing out into the navy behind it.
-        let cyan = paint(16)
-            .chunks(4)
-            .filter(|pixel| i16::from(pixel[2]) > i16::from(pixel[0]) + 30 && pixel[2] > 120)
+        // The red chevron is the picture: shrunk to a title bar it still owns a
+        // good part of the tile instead of washing out into the white behind it.
+        let red = paint(16)
+            .chunks_exact(4)
+            .filter(|pixel| {
+                i16::from(pixel[0]) > i16::from(pixel[2]) + 60 && pixel[0] > 120
+            })
             .count();
-        assert!(cyan > 16 * 16 / 8, "16px lost the prompt: {cyan} cyan pixels");
+        assert!(red > 16 * 16 / 8, "16px lost the prompt: {red} red pixels");
     }
 
     #[test]
     fn the_tile_carries_the_prompt() {
-        // The prompt is cut into the tile in cyan and white. The white cursor
-        // bar must survive the shrink, and the body must stay dark glass.
+        // The tile is white paper and the prompt is cut into it in red. Most of
+        // the tile must be bright, and the red mark must still be there after
+        // the shrink.
         let icon = paint(64);
-        let glass = icon
+        let paper = icon
             .chunks_exact(4)
-            .filter(|pixel| darkness(pixel) < 90 && pixel[2] >= pixel[0])
+            .filter(|pixel| pixel[3] > 200 && pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200)
             .count();
         assert!(
-            glass > 64 * 64 / 3,
-            "the tile is not dark glass: {glass} of {}",
+            paper > 64 * 64 / 3,
+            "the tile is not white paper: {paper} of {}",
             64 * 64
         );
-        let whitest = icon.chunks_exact(4).map(|pixel| whiteness(pixel)).max();
-        assert!(
-            whitest.is_some_and(|white| white > 200),
-            "the prompt is gone from the tile: {whitest:?}"
-        );
+        let red = icon
+            .chunks_exact(4)
+            .filter(|pixel| pixel[0] > pixel[2].saturating_add(60) && pixel[0] > 120)
+            .count();
+        assert!(red > 64 * 64 / 20, "the prompt is gone from the tile: {red}");
     }
 }

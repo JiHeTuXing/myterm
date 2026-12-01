@@ -1,7 +1,7 @@
 //! The command history window: everything the terminal has recorded, with a
 //! search box and a way to throw it all away.
 
-use egui::{RichText, ScrollArea, Vec2};
+use egui::{RichText, ScrollArea};
 
 use crate::config::APP_NAME;
 use crate::{t, tl};
@@ -40,7 +40,7 @@ pub fn history_window(
         .min_width(WIDTH)
         .max_width(WIDTH)
         .default_height(420.0)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_pos(crate::ui::center_pos(ui.ctx()))
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             ui.set_width(WIDTH - 2.0 * 14.0);

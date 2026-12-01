@@ -1413,7 +1413,7 @@ impl Browser {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
@@ -1512,7 +1512,7 @@ impl Browser {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(300.0);

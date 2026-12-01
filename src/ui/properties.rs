@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Align2, RichText, Ui, Vec2};
+use egui::{RichText, Ui};
 use tokio::sync::mpsc;
 
 use crate::ssh::client::Connection;
@@ -362,7 +362,7 @@ impl Properties {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(400.0);

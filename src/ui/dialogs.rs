@@ -78,7 +78,7 @@ impl SessionEditor {
             .collapsible(false)
             .resizable(true)
             .default_size(Vec2::new(520.0, 420.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 // A segmented control for the session form.
@@ -505,7 +505,7 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
     .open(&mut open)
     .collapsible(false)
     .resizable(false)
-    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .default_pos(crate::ui::center_pos(ui.ctx()))
     .title_frame(theme::title_frame(ui))
     .show(ui.ctx(), |ui| {
         ui.set_width(430.0);
@@ -594,7 +594,7 @@ pub fn challenge_dialog(
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_pos(crate::ui::center_pos(ui.ctx()))
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             ui.set_width(380.0);
@@ -845,370 +845,392 @@ pub fn settings_dialog(
     *open = true;
     let mut changed = false;
     let (_, warn, _, muted) = theme::tones(ui);
+    // Which page is showing. Kept on the context so it survives the window
+    // closing and reopening within a session, and so the picker does not reset
+    // to the first page every frame.
+    let page_id = egui::Id::new("settings-page");
+    let mut page = ui.ctx().memory(|mem| mem.data.get_temp::<usize>(page_id)).unwrap_or(0);
     egui::Window::new(tl!("Settings"))
         .open(open)
         .collapsible(false)
         .resizable(true)
-        .default_size(Vec2::new(400.0, 470.0))
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(430.0, 500.0))
+        // No `anchor`. An anchored window is re-placed at that anchor every
+        // frame, so dragging the title bar moved it for one frame and then it
+        // snapped back - the window looked stuck. Placed by the user after the
+        // first frame, egui remembers where they put it.
+        .default_pos(ui.ctx().content_rect().center() - Vec2::new(215.0, 250.0))
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
+            // Three pages rather than one long scroll: the settings a person
+            // changes repeatedly (language, look) sat above thirty lines about
+            // keepalive timers and lock timeouts, and the file grew every time
+            // something new was configurable.
+            let pages = [t!("General"), t!("Configuration"), t!("Shortcuts")];
+            if let Some(picked) = theme::segmented(ui, &pages, page) {
+                page = picked;
+            }
+            ui.add_space(8.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    theme::section(ui, tl!("Language"));
-                    let chosen = Lang::parse(&config.language);
-                    let labels = [
-                        t!("System default (auto)"),
-                        Lang::En.native_name(),
-                        Lang::Zh.native_name(),
-                    ];
-                    let current = match chosen {
-                        None => 0,
-                        Some(Lang::En) => 1,
-                        Some(Lang::Zh) => 2,
-                    };
-                    if let Some(index) = theme::segmented(ui, &labels, current) {
-                        config.language = ["auto", "en", "zh"][index].into();
-                        changed = true;
+                .show(ui, |ui| match page {
+                    1 => {
+                        changed |= config_page(ui, config, encrypted, security, lock_prompt, muted, warn);
                     }
-
-                    theme::section(ui, tl!("Terminal"));
-                    egui::Grid::new("settings-terminal")
-                        .num_columns(2)
-                        .spacing([14.0, 7.0])
-                        .show(ui, |ui| {
-                            ui.label(t!("Font size"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut config.font_size)
-                                        .speed(0.2)
-                                        .range(8.0..=32.0)
-                                        .suffix(" px"),
-                                )
-                                .on_hover_text(t!("Terminal font size"))
-                                .changed();
-                            ui.end_row();
-
-                            ui.label(t!("Line spacing"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut config.line_spacing)
-                                        .speed(0.05)
-                                        .range(0.8..=2.5),
-                                )
-                                .changed();
-                            ui.end_row();
-
-                            ui.label(t!("Scrollback lines"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut config.scrollback)
-                                        .speed(50)
-                                        .range(0..=200_000),
-                                )
-                                .changed();
-                            ui.end_row();
-                        });
-                    ui.add_space(2.0);
-                    changed |= ui
-                        .checkbox(&mut config.cursor_blink, t!("Blinking cursor"))
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut config.copy_on_select, t!("Copy on select"))
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.right_click_paste,
-                            t!("Right-click pastes (Shift+right-click opens the menu)"),
-                        )
-                        .changed();
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(tl!("Look")).size(11.5).color(muted));
-                    // Four complete looks. Each carries its own terminal
-                    // palette, so there is nothing here to mis-match.
-                    const LOOKS: [crate::config::Theme; 4] = [
-                        crate::config::Theme::Modern,
-                        crate::config::Theme::Plain,
-                        crate::config::Theme::Retro,
-                        crate::config::Theme::Paper,
-                    ];
-                    let current = LOOKS
-                        .iter()
-                        .position(|look| *look == config.theme)
-                        .unwrap_or(0);
-                    let names: Vec<&str> = LOOKS.iter().map(|look| look.label()).collect();
-                    if let Some(index) = theme::segmented(ui, &names, current) {
-                        let picked = LOOKS[index];
-                        if picked != config.theme {
-                            // The palette follows the look. Leaving it behind
-                            // meant switching from Paper to Retro kept the
-                            // light scheme, which then silently fell back to
-                            // Retro's own - the stored config saying one thing
-                            // and the window showing another.
-                            config.theme = picked;
-                            config.palette = picked.default_palette().to_string();
-                            changed = true;
-                        }
+                    2 => {
+                        theme::section(ui, tl!("Keyboard shortcuts"));
+                        changed |= shortcuts_section(ui, config);
                     }
-                    ui.label(
-                        RichText::new(tl!("Modern is the default. Plain is neutral grey, Retro is amber on warm black."))
-                            .size(11.0)
-                            .color(muted),
-                    );
-
-                    // Below the theme, and labelled with the ground it belongs
-                    // on: a palette is only half a look, and picking one that
-                    // fights the theme is the mistake this pairing prevents.
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 9.0;
-                        for name in crate::config::Palette::names() {
-                            let preset = crate::config::Palette::preset(name);
-                            let chosen = config.palette == name;
-                            let fits = preset.suits(config.theme);
-                            let response = palette_swatch(ui, name, &preset, chosen);
-                            // A palette of the other brightness is still
-                            // selectable - it is what the user asked for - but
-                            // it is marked, because it will not be drawn until
-                            // a matching theme is picked.
-                            let response = if fits {
-                                response
-                            } else {
-                                response.on_hover_text(t!(
-                                    "This scheme is for the other kind of theme; it takes effect once a matching theme is chosen"
-                                ))
-                            };
-                            if response.clicked() {
-                                config.palette = name.to_string();
-                                changed = true;
-                            }
-                        }
-                    });
-                    if config.palette_was_overridden() {
-                        ui.label(
-                            RichText::new(tl!(
-                                "The chosen scheme does not match this theme; the theme's own is used."
-                            ))
-                            .size(11.0)
-                            .color(theme::muted(ui)),
-                        );
+                    _ => {
+                        changed |= general_page(ui, config, muted);
                     }
-
-                    theme::section(ui, tl!("Default session"));
-                    egui::Grid::new("settings-default")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            ui.label(t!("Username"));
-                            changed |= ui
-                                .add_sized(
-                                    [220.0, theme::field_height(ui)],
-                                    theme::field(&mut config.default_username),
-                                )
-                                .changed();
-                            ui.end_row();
-                            ui.label(t!("Port"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut config.default_port)
-                                        .speed(1)
-                                        .range(1..=u16::MAX),
-                                )
-                                .changed();
-                            ui.end_row();
-                            ui.label(t!("TERM"));
-                            changed |= ui
-                                .add_sized(
-                                    [220.0, theme::field_height(ui)],
-                                    theme::field(&mut config.default_term),
-                                )
-                                .changed();
-                            ui.end_row();
-                            ui.label(t!("Keepalive"));
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut config.default_keepalive)
-                                            .speed(5.0)
-                                            .range(0..=3600)
-                                            .suffix(" s"),
-                                    )
-                                    .on_hover_text(t!(
-                                        "Seconds between probes. 0 turns keepalive off entirely."
-                                    ))
-                                    .changed();
-                                ui.label(
-                                    RichText::new(tl!("0 disables"))
-                                        .size(10.5)
-                                        .color(muted),
-                                );
-                            });
-                            ui.end_row();
-                            ui.label(t!("Drop after"));
-                            ui.horizontal(|ui| {
-                                // The switch that answers "why does it still
-                                // disconnect": with this on, unanswered probes
-                                // never end the session, however long the far
-                                // end stays quiet.
-                                let mut forever = config.default_keepalive_max == 0;
-                                if ui.checkbox(&mut forever, t!("never")).changed() {
-                                    config.default_keepalive_max =
-                                        if forever { 0 } else { 20 };
-                                    changed = true;
-                                }
-                                if !forever {
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(
-                                                &mut config.default_keepalive_max,
-                                            )
-                                            .range(1..=1000),
-                                        )
-                                        .on_hover_text(t!(
-                                            "How many probes may go unanswered before the session is closed."
-                                        ))
-                                        .changed();
-                                }
-                            });
-                            ui.end_row();
-                        });
-                    changed |= ui
-                        .checkbox(
-                            &mut config.open_sftp_panel,
-                            t!("Open the SFTP browser with new sessions"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.sftp_follow_cwd,
-                            t!("Start the file browser in follow-the-terminal mode"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.show_server_monitor,
-                            t!("Show live server stats in the status bar"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.confirm_close,
-                            t!("Ask before closing a live tab"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.store_passwords,
-                            t!("Save passwords in sessions.toml"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut config.restore_tabs, t!("Reopen tabs on the next launch"))
-                        .on_hover_text(t!(
-                            "Restored tabs wait for you to connect; nothing is dialled on its own."
-                        ))
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut config.history_suggest,
-                            t!("Suggest commands from history as you type"),
-                        )
-                        .on_hover_text(t!(
-                            "Commands are recorded either way; this only turns the list off."
-                        ))
-                        .changed();
-                    theme::section(ui, tl!("Screen lock"));
-                    ui.horizontal(|ui| {
-                        ui.label(t!("Lock after"));
-                        let mut minutes = config.lock_after_minutes;
-                        let mut off = minutes == 0;
-                        if ui.checkbox(&mut off, t!("Off")).changed() {
-                            minutes = if off { 0 } else { 10 };
-                            changed = true;
-                        }
-                        if !off {
-                            // Chosen from a list rather than typed: these are
-                            // the intervals people actually mean, and a stray
-                            // zero here would mean "never" by accident.
-                            let options = [1u64, 5, 10, 15, 30, 60, 120];
-                            egui::ComboBox::from_id_salt("lock-after")
-                                .selected_text(t!("{0} min", minutes))
-                                .show_ui(ui, |ui| {
-                                    for option in options {
-                                        if ui
-                                            .selectable_label(minutes == option, t!("{0} min", option))
-                                            .clicked()
-                                        {
-                                            minutes = option;
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        }
-                        if minutes != config.lock_after_minutes {
-                            config.lock_after_minutes = minutes;
-                            changed = true;
-                        }
-                    });
-                    ui.label(
-                        RichText::new(tl!(
-                            "Locking hides the screen only: sessions, transfers and connections keep running."
-                        ))
-                        .size(10.5)
-                        .color(muted),
-                    );
-                    // Changing the password is a two-field job: a mistyped lock
-                    // password with no way to check it would seal the screen,
-                    // so setting one gets its own dialog with a confirmation.
-                    let set = !config.lock_password_hash.is_empty();
-                    ui.horizontal(|ui| {
-                        ui.label(t!("Lock password"));
-                        ui.label(
-                            RichText::new(if set {
-                                t!("set")
-                            } else {
-                                t!("not set")
-                            })
-                            .size(10.5)
-                            .color(if set { theme::tones(ui).0 } else { muted }),
-                        );
-                        let label = if set {
-                            t!("Change...")
-                        } else {
-                            t!("Set...")
-                        };
-                        if ui.button(label).clicked() {
-                            *lock_prompt = true;
-                            // The window's own body is tagged `Collapsible`, and
-                            // `ui.close()` finds that first: it would fold the
-                            // settings away and leave the title bar. Asking for
-                            // the window closes the whole thing.
-                            ui.close_kind(egui::UiKind::Window);
-                        }
-                    });
-                    theme::section(ui, tl!("Session file encryption"));
-                    ui.label(if encrypted {
-                        t!("Session file is encrypted")
-                    } else {
-                        t!("Session file is not encrypted")
-                    });
-                    if ui.button(tl!("Manage encryption and password")).clicked() {
-                        *security = true;
-                    }
-                    if config.store_passwords && !encrypted {
-                        ui.label(
-                            RichText::new(tl!(
-                                "Passwords are stored in clear text in sessions.toml."
-                            ))
-                            .size(11.5)
-                            .color(warn),
-                        );
-                    }
-                    theme::section(ui, tl!("Keyboard shortcuts"));
-                    changed |= shortcuts_section(ui, config);
                 });
         });
+    ui.ctx().memory_mut(|mem| mem.data.insert_temp(page_id, page));
+    changed
+}
+
+/// The first settings page: language and look.
+///
+/// The things a person changes on the day they install the program, and then
+/// rarely again. Everything with a number in it lives on the next page.
+fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool {
+    let mut changed = false;
+    theme::section(ui, tl!("Language"));
+    let chosen = Lang::parse(&config.language);
+    let labels = [
+        t!("System default (auto)"),
+        Lang::En.native_name(),
+        Lang::Zh.native_name(),
+    ];
+    let current = match chosen {
+        None => 0,
+        Some(Lang::En) => 1,
+        Some(Lang::Zh) => 2,
+    };
+    if let Some(index) = theme::segmented(ui, &labels, current) {
+        config.language = ["auto", "en", "zh"][index].into();
+        changed = true;
+    }
+
+    theme::section(ui, tl!("Look"));
+    // Four complete looks. Each carries its own terminal palette, so there is
+    // nothing here to mis-match.
+    const LOOKS: [crate::config::Theme; 4] = [
+        crate::config::Theme::Modern,
+        crate::config::Theme::Plain,
+        crate::config::Theme::Retro,
+        crate::config::Theme::Paper,
+    ];
+    let current = LOOKS
+        .iter()
+        .position(|look| *look == config.theme)
+        .unwrap_or(0);
+    let names: Vec<&str> = LOOKS.iter().map(|look| look.label()).collect();
+    if let Some(index) = theme::segmented(ui, &names, current) {
+        let picked = LOOKS[index];
+        if picked != config.theme {
+            // The palette follows the look. Leaving it behind meant switching
+            // from Paper to Retro kept the light scheme, which then silently
+            // fell back to Retro's own - the stored config saying one thing and
+            // the window showing another.
+            config.theme = picked;
+            config.palette = picked.default_palette().to_string();
+            changed = true;
+        }
+    }
+    ui.label(
+        RichText::new(tl!(
+            "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light."
+        ))
+        .size(11.0)
+        .color(muted),
+    );
+
+    // The palette list is *within* a look now. The old list offered dark and
+    // light schemes side by side and let a user pick one that could not be
+    // drawn - and then silently swapped it for the theme's own, so "Modern +
+    // myterm Light" looked like a control that did nothing. Only schemes that
+    // belong to the current look are listed.
+    ui.add_space(6.0);
+    ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        for name in crate::config::Palette::names() {
+            let preset = crate::config::Palette::preset(name);
+            // Listed only when it belongs to this look's brightness: a light
+            // scheme under a dark theme was the "nothing happens" bug.
+            if !preset.suits(config.theme) {
+                continue;
+            }
+            let chosen = config.palette == name;
+            let response = palette_swatch(ui, name, &preset, chosen);
+            if response.clicked() {
+                config.palette = name.to_string();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// The second settings page: the numbers.
+fn config_page(
+    ui: &mut Ui,
+    config: &mut Config,
+    encrypted: bool,
+    security: &mut bool,
+    lock_prompt: &mut bool,
+    muted: egui::Color32,
+    warn: egui::Color32,
+) -> bool {
+    let mut changed = false;
+    theme::section(ui, tl!("Terminal"));
+    egui::Grid::new("settings-terminal")
+        .num_columns(2)
+        .spacing([14.0, 7.0])
+        .show(ui, |ui| {
+            ui.label(t!("Font size"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut config.font_size)
+                        .speed(0.2)
+                        .range(8.0..=32.0)
+                        .suffix(" px"),
+                )
+                .on_hover_text(t!("Terminal font size"))
+                .changed();
+            ui.end_row();
+
+            ui.label(t!("Line spacing"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut config.line_spacing)
+                        .speed(0.05)
+                        .range(0.8..=2.5),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label(t!("Scrollback lines"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut config.scrollback)
+                        .speed(50)
+                        .range(0..=200_000),
+                )
+                .changed();
+            ui.end_row();
+        });
+    ui.add_space(2.0);
+    changed |= ui
+        .checkbox(&mut config.cursor_blink, t!("Blinking cursor"))
+        .changed();
+    changed |= ui
+        .checkbox(&mut config.copy_on_select, t!("Copy on select"))
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut config.right_click_paste,
+            t!("Right-click pastes (Shift+right-click opens the menu)"),
+        )
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut config.history_suggest,
+            t!("Suggest commands from history as you type"),
+        )
+        .on_hover_text(t!(
+            "Commands are recorded either way; this only turns the list off."
+        ))
+        .changed();
+
+    theme::section(ui, tl!("Default session"));
+    egui::Grid::new("settings-default")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label(t!("Username"));
+            changed |= ui
+                .add_sized(
+                    [220.0, theme::field_height(ui)],
+                    theme::field(&mut config.default_username),
+                )
+                .changed();
+            ui.end_row();
+            ui.label(t!("Port"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut config.default_port)
+                        .speed(1)
+                        .range(1..=u16::MAX),
+                )
+                .changed();
+            ui.end_row();
+            ui.label(t!("TERM"));
+            changed |= ui
+                .add_sized(
+                    [220.0, theme::field_height(ui)],
+                    theme::field(&mut config.default_term),
+                )
+                .changed();
+            ui.end_row();
+            ui.label(t!("Keepalive"));
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut config.default_keepalive)
+                            .speed(5.0)
+                            .range(0..=3600)
+                            .suffix(" s"),
+                    )
+                    .on_hover_text(t!(
+                        "Seconds between probes. 0 turns keepalive off entirely."
+                    ))
+                    .changed();
+                ui.label(RichText::new(tl!("0 disables")).size(10.5).color(muted));
+            });
+            ui.end_row();
+            ui.label(t!("Drop after"));
+            ui.horizontal(|ui| {
+                // The switch that answers "why does it still disconnect": with
+                // this on, unanswered probes never end the session, however
+                // long the far end stays quiet.
+                let mut forever = config.default_keepalive_max == 0;
+                if ui.checkbox(&mut forever, t!("never")).changed() {
+                    config.default_keepalive_max = if forever { 0 } else { 20 };
+                    changed = true;
+                }
+                if !forever {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut config.default_keepalive_max)
+                                .range(1..=1000),
+                        )
+                        .on_hover_text(t!(
+                            "How many probes may go unanswered before the session is closed."
+                        ))
+                        .changed();
+                }
+            });
+            ui.end_row();
+        });
+
+    theme::section(ui, tl!("Behaviour"));
+    changed |= ui
+        .checkbox(
+            &mut config.open_sftp_panel,
+            t!("Open the SFTP browser with new sessions"),
+        )
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut config.sftp_follow_cwd,
+            t!("Start the file browser in follow-the-terminal mode"),
+        )
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut config.show_server_monitor,
+            t!("Show live server stats in the status bar"),
+        )
+        .changed();
+    changed |= ui
+        .checkbox(&mut config.confirm_close, t!("Ask before closing a live tab"))
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut config.store_passwords,
+            t!("Save passwords in sessions.toml"),
+        )
+        .changed();
+    changed |= ui
+        .checkbox(&mut config.restore_tabs, t!("Reopen tabs on the next launch"))
+        .on_hover_text(t!(
+            "Restored tabs wait for you to connect; nothing is dialled on its own."
+        ))
+        .changed();
+
+    theme::section(ui, tl!("Screen lock"));
+    ui.horizontal(|ui| {
+        ui.label(t!("Lock after"));
+        let mut minutes = config.lock_after_minutes;
+        let mut off = minutes == 0;
+        if ui.checkbox(&mut off, t!("Off")).changed() {
+            minutes = if off { 0 } else { 10 };
+            changed = true;
+        }
+        if !off {
+            // Chosen from a list rather than typed: these are the intervals
+            // people actually mean, and a stray zero here would mean "never"
+            // by accident.
+            let options = [1u64, 5, 10, 15, 30, 60, 120];
+            egui::ComboBox::from_id_salt("lock-after")
+                .selected_text(t!("{0} min", minutes))
+                .show_ui(ui, |ui| {
+                    for option in options {
+                        if ui
+                            .selectable_label(minutes == option, t!("{0} min", option))
+                            .clicked()
+                        {
+                            minutes = option;
+                            changed = true;
+                        }
+                    }
+                });
+        }
+        if minutes != config.lock_after_minutes {
+            config.lock_after_minutes = minutes;
+            changed = true;
+        }
+    });
+    ui.label(
+        RichText::new(tl!(
+            "Locking hides the screen only: sessions, transfers and connections keep running."
+        ))
+        .size(10.5)
+        .color(muted),
+    );
+    // Changing the password is a two-field job: a mistyped lock password with no
+    // way to check it would seal the screen, so setting one gets its own dialog
+    // with a confirmation.
+    let set = !config.lock_password_hash.is_empty();
+    ui.horizontal(|ui| {
+        ui.label(t!("Lock password"));
+        ui.label(
+            RichText::new(if set { t!("set") } else { t!("not set") })
+                .size(10.5)
+                .color(if set { theme::tones(ui).0 } else { muted }),
+        );
+        let label = if set {
+            t!("Change...")
+        } else {
+            t!("Set...")
+        };
+        if ui.button(label).clicked() {
+            *lock_prompt = true;
+            // The window's own body is tagged `Collapsible`, and `ui.close()`
+            // finds that first: it would fold the settings away and leave the
+            // title bar. Asking for the window closes the whole thing.
+            ui.close_kind(egui::UiKind::Window);
+        }
+    });
+
+    theme::section(ui, tl!("Session file encryption"));
+    ui.label(if encrypted {
+        t!("Session file is encrypted")
+    } else {
+        t!("Session file is not encrypted")
+    });
+    if ui.button(tl!("Manage encryption and password")).clicked() {
+        *security = true;
+    }
+    if config.store_passwords && !encrypted {
+        ui.label(
+            RichText::new(tl!("Passwords are stored in clear text in sessions.toml."))
+                .size(11.5)
+                .color(warn),
+        );
+    }
     changed
 }
 
@@ -1429,7 +1451,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_pos(crate::ui::center_pos(ui.ctx()))
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             let (muted, text) = (theme::muted(ui), ui.visuals().text_color());

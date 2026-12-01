@@ -7,7 +7,7 @@
 //! complaint this window answers. It also gives a plain, sortable view for a
 //! long list where the tree's folders get in the way.
 
-use egui::{RichText, ScrollArea, Vec2};
+use egui::{RichText, ScrollArea};
 
 use crate::config::{Protocol, Session};
 use crate::i18n::tr;
@@ -58,7 +58,7 @@ pub fn window(
         .max_width(WIDTH)
         .min_width(WIDTH)
         .default_height(440.0)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_pos(crate::ui::center_pos(ui.ctx()))
         .title_frame(theme::title_frame(ui))
         .show(ui.ctx(), |ui| {
             // Width is pinned, not merely defaulted. Inside a fresh window

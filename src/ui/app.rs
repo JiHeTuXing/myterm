@@ -3682,12 +3682,28 @@ impl App {
                     |ui| caption::title(ui, maximized),
                 );
                 let logo = caption::drag_named(ui, title, "caption-title-drag");
-                // Where the menus stopped, so the blank after them can drag the
-                // window. The strip already has a reserved drag area at its
-                // right end; this covers the far larger empty space between the
-                // last menu and that area, which is where a pointer most often
-                // lands when someone reaches for the title bar.
-                let mut menus_end = menus.left();
+                // Every stretch of the menu row that no title claimed drags the
+                // window.
+                //
+                // The old code registered one strip from where the menus
+                // *stopped* to the reserved drag area, which left the gaps
+                // The menu row drags the window, and the titles still click.
+                //
+                // `hit_test_on_close` has exactly the case wanted here: a
+                // pure-drag rect that contains a pure-click rect, with the drag
+                // one registered *earlier*. That resolves to
+                // `click: Some(title), drag: Some(strip)` - the button gets the
+                // click, the bar gets the drag. Registered later, the same strip
+                // is "a drag-only widget on top", and egui deliberately drops
+                // the click underneath it (`click: None`), which is why the
+                // menus stopped opening.
+                //
+                // Covering the whole row avoids having to know where the titles
+                // end. `MenuBar::ui` stretches its child to `available_width`,
+                // so `min_rect()`, the cursor and a wrapper scope all report the
+                // full width - every measurement said "the menus reach the right
+                // edge" and left the handle zero pixels wide.
+                caption::drag_only(ui, menus, "caption-menus-drag");
                 crate::ui::fill_rect(
                     ui,
                     menus,
@@ -3696,20 +3712,14 @@ impl App {
                         egui::MenuBar::new().ui(ui, |ui| {
                             self.menu_entries(ui);
                         });
-                        menus_end = ui.min_rect().right().min(menus.right());
                     },
                 );
-                let menus_blank = Rect::from_min_max(
-                    Pos2::new(menus_end, menus.top()),
-                    Pos2::new(drag.left(), menus.bottom()),
-                );
-                let blank = caption::drag_named(ui, menus_blank, "caption-menus-drag");
                 let dragged = caption::drag_area(ui, drag);
                 let actions = caption::buttons(ui, buttons, maximized);
-                if logo.minimize || blank.minimize || dragged.minimize || actions.minimize {
+                if logo.minimize || dragged.minimize || actions.minimize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if logo.maximize || blank.maximize || dragged.maximize || actions.maximize {
+                if logo.maximize || dragged.maximize || actions.maximize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 if actions.close {
@@ -3974,6 +3984,12 @@ impl App {
         egui::Panel::bottom("statusbar")
             .frame(theme::bar(ui))
             .show(ui, |ui| {
+                // The whole strip, taken before `horizontal` narrows the
+                // cursor. Inside the row `max_rect` is only as wide as the
+                // widgets already placed, so a drag handle registered there
+                // covered the label and nothing else - which is why the bar
+                // still would not move the window.
+                let strip = ui.max_rect();
                 ui.horizontal(|ui| {
                     let Some(bar) = bar else {
                         ui.label(
@@ -3984,6 +4000,11 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             version_label(ui, muted);
                         });
+                        // The drag is registered on the panel's own Ui below,
+                        // after this row returns: registering it from inside
+                        // the child Ui put the hit rect through a second
+                        // coordinate transform, so the handle sat somewhere
+                        // other than where the bar is drawn.
                         return;
                     };
                     let live = bar.status.is_live();
@@ -4103,10 +4124,12 @@ impl App {
                         version_label(ui, muted);
                     });
                 });
-                // The bar itself drags the window. `drag_only` takes no clicks,
-                // so every button and toggle above still works; only a press
-                // that nothing else wanted starts a move.
-                caption::drag_only(ui, ui.min_rect(), "status-bar-drag");
+                // The bar itself drags the window, registered here on the
+                // panel's own Ui rather than inside the row: a handle created
+                // in the child Ui went through its coordinate transform again,
+                // so its rect landed somewhere other than the strip it was
+                // measured from, and presses on the bar did nothing.
+                caption::drag_only(ui, strip, "status-bar-drag");
             });
     }
 
@@ -6436,7 +6459,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(320.0);
@@ -6641,7 +6664,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
@@ -6691,7 +6714,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
@@ -6750,7 +6773,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(crate::ui::center_pos(ui.ctx()))
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(300.0);

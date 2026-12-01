@@ -26,6 +26,23 @@ mod windows_caption;
 
 pub use app::{App, Startup};
 
+/// Where a dialog should first appear: near the middle of the window.
+///
+/// Handed to `default_pos`, not `anchor`. `anchor` re-places a window every
+/// frame, so a dialog anchored that way could not be dragged - it moved for one
+/// frame and snapped back - and every window in the program was stuck in the
+/// middle for exactly that reason. `default_pos` is read on the first frame and
+/// then the user's own position wins.
+///
+/// The point is the window's top-left. A dialog's own size is not known until
+/// it has been laid out once, so this offsets by a fixed amount that puts a
+/// typical dialog's centre close enough to the window's; the exact position is
+/// not what anyone is checking, and it stops windows opening under the pointer.
+pub fn center_pos(ctx: &egui::Context) -> egui::Pos2 {
+    let rect = ctx.content_rect();
+    (rect.center() - egui::Vec2::new(220.0, 190.0)).max(rect.min)
+}
+
 /// Draw into the room this [`egui::Ui`] was handed, and report exactly that
 /// room back - never whatever the contents happened to ask for.
 ///

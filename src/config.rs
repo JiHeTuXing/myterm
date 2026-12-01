@@ -537,9 +537,7 @@ pub enum Theme {
     #[serde(alias = "dark")]
     Plain,
 
-    /// Deep navy with cyan - the colours of the application icon. This is the
-    /// look the project has shipped since its first release, and the default.
-    #[default]
+    /// Deep navy with cyan - the colours of the application icon.
     #[serde(
         alias = "midnight",
         alias = "imgo",
@@ -556,6 +554,11 @@ pub enum Theme {
     Retro,
 
     /// The light look: tinted paper rather than white.
+    ///
+    /// The default. A light window next to a light desktop is what most people
+    /// expect a desktop application to look like, and the dark look is a click
+    /// away for anyone who wants it.
+    #[default]
     #[serde(alias = "light", alias = "sepia")]
     Paper,
 }
@@ -1552,6 +1555,82 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod vault_tests {
     use super::*;
+
+    /// The default look is Paper, and its palette is a light one.
+    ///
+    /// The picker used to list dark and light schemes together and silently
+    /// swap a mismatched choice for the theme's own, so "Modern + myterm Light"
+    /// was a control that did nothing. Defaulting to Paper means the first
+    /// launch is a light window, and the palette that ships with it has to be
+    /// one that is actually drawn.
+    #[test]
+    fn the_default_look_is_paper_with_a_light_palette() {
+        let config = Config::default();
+        assert_eq!(config.theme, Theme::Paper);
+        assert!(!config.theme.dark(), "Paper is a light look");
+        assert_eq!(config.palette, "myterm Light");
+        assert!(
+            !config.palette_was_overridden(),
+            "the default pair must agree, or the shipped palette is never drawn"
+        );
+        let palette = config.palette();
+        assert!(!palette.is_dark(), "a light look drew a dark terminal");
+    }
+
+    /// Every look has at least one scheme that suits it, so the picker is never
+    /// empty.
+    #[test]
+    fn every_look_has_a_scheme_that_suits_it() {
+        for theme in [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper] {
+            let fits: Vec<&str> = Palette::names()
+                .into_iter()
+                .filter(|name| Palette::preset(name).suits(theme))
+                .collect();
+            assert!(
+                !fits.is_empty(),
+                "{:?} has no scheme the settings page could offer",
+                theme
+            );
+            // And the look's own default is among them.
+            assert!(
+                fits.contains(&theme.default_palette()),
+                "{:?}'s own palette is not one it can draw",
+                theme
+            );
+        }
+    }
+
+    /// A palette of the other brightness is not offered for a look.
+    ///
+    /// This is the "nothing happens" bug stated as a property: if a scheme is
+    /// listed, picking it must change what is drawn.
+    #[test]
+    fn a_listed_scheme_is_the_one_that_gets_drawn() {
+        for theme in [Theme::Plain, Theme::Modern, Theme::Retro, Theme::Paper] {
+            for name in Palette::names() {
+                let preset = Palette::preset(name);
+                if !preset.suits(theme) {
+                    continue;
+                }
+                let config = Config {
+                    theme,
+                    palette: name.to_string(),
+                    ..Config::default()
+                };
+                assert!(
+                    !config.palette_was_overridden(),
+                    "{:?} + {name} is listed but would be discarded",
+                    theme
+                );
+                assert_eq!(
+                    config.palette().background,
+                    preset.background,
+                    "{:?} + {name} drew a different palette than the one chosen",
+                    theme
+                );
+            }
+        }
+    }
 
     /// Zero in the file means "keep the session however quiet it gets", which
     /// is a number the SSH layer will never reach rather than an `Option` it
