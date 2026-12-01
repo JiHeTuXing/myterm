@@ -330,6 +330,36 @@ impl Sidebar {
         }
     }
 
+    /// Carry the expanded state across a folder rename.
+    ///
+    /// `expanded` holds paths, so after `Old` becomes `New` every entry under
+    /// the old prefix is stale and the renamed branch reads as collapsed.
+    pub fn rename_path(&mut self, old: &str, new: &str) {
+        let old = old.trim_matches('/');
+        let new = new.trim_matches('/');
+        if old.is_empty() || new.is_empty() || old == new {
+            return;
+        }
+        let moved: Vec<String> = self
+            .expanded
+            .iter()
+            .filter_map(|path| {
+                let path = path.trim_matches('/');
+                if path == old {
+                    Some(new.to_string())
+                } else {
+                    path.strip_prefix(&format!("{old}/"))
+                        .map(|rest| format!("{new}/{rest}"))
+                }
+            })
+            .collect();
+        self.expanded.retain(|path| {
+            let path = path.trim_matches('/');
+            !(path == old || path.starts_with(&format!("{old}/")))
+        });
+        self.expanded.extend(moved);
+    }
+
     /// The row currently showing a context menu, if any.
     pub fn menu_target(&self) -> Option<&Target> {
         self.menu.as_ref()

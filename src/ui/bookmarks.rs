@@ -31,8 +31,6 @@ pub struct Actions {
     pub new_session: Option<Protocol>,
     /// Create a folder, with the parent path as the value.
     pub new_folder: Option<String>,
-    /// A bookmark was dropped on a folder: `(session, destination)`.
-    pub move_to: Option<(usize, String)>,
     /// The window's close box, or `Esc`.
     pub close: bool,
 }

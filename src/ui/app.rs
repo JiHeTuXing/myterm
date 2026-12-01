@@ -1099,6 +1099,7 @@ impl App {
         }
         let shell = tab.session.local_shell.clone();
         let (cols, rows) = (tab.session.cols, tab.session.rows);
+        let script = crate::ui::app::non_empty(&tab.session.startup_script);
         let handles = PaneHandles {
             emu: view.emu.clone(),
             backend: view.backend.clone(),
@@ -1108,6 +1109,12 @@ impl App {
         let sink = Self::sink_for_handles(&handles, ctx.clone());
         match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
             Ok(handle) => {
+                // The script runs the same way it does over SSH: typed into the
+                // shell once it is up. It used to be ignored for local tabs
+                // while the editor still offered the field.
+                if let Some(script) = &script {
+                    handle.send(format!("{script}\r").into_bytes());
+                }
                 *handles.backend.lock().unwrap() = Some(Backend::Local(handle));
                 *handles.status.lock().unwrap() = Status::Running;
             }
@@ -5802,11 +5809,6 @@ impl App {
                             kind: NameKind::NewFolder,
                         });
                     }
-                    if let Some((index, folder)) = actions.move_to {
-                        if self.store.move_session(index, &folder) {
-                            self.dirty = true;
-                        }
-                    }
                 }
             });
         if close_transfers {
@@ -6178,7 +6180,7 @@ impl App {
                             .store
                             .sessions
                             .iter()
-                            .position(|s| Store::is_same_endpoint(s, &origin))
+                            .position(|s| Store::is_same_session(s, &origin))
                             .or(self.editor_index)
                             .filter(|i| *i < self.store.sessions.len());
                         match slot {
@@ -6271,6 +6273,10 @@ impl App {
             NameKind::RenameFolder(old) => {
                 if !value.is_empty() && value != old {
                     self.store.rename_folder(&old, &value);
+                    // The tree's expanded set is keyed by path, so a renamed
+                    // folder was left collapsed: the branch the user just
+                    // renamed closed itself.
+                    self.sidebar.rename_path(&old, &value);
                     self.dirty = true;
                 }
             }
@@ -6350,6 +6356,12 @@ impl App {
         let Some(saved) = self.store.sessions.get_mut(slot) else {
             return;
         };
+        // The bookmark said no. Unticking "Keep it in the session list" is a
+        // decision about this machine, and writing the password back anyway -
+        // because the server asked - is not the program's call.
+        if !saved.save_password {
+            return;
+        }
         if saved.password == secret {
             return;
         }
@@ -7224,14 +7236,13 @@ mod tests {
         assert_eq!(app.store.saved_password(&want).as_deref(), Some("REDACTED-SECRET"));
     }
 
-    /// A password saved for one port is not found for another.
+    /// A password saved for one bookmark is not found for another.
     ///
     /// The prompt used to carry only host and user, so the writer guessed the
     /// port by scanning open tabs and falling back to 22 - and the same host on
-    /// two ports could get each other's password. The port is part of the
-    /// challenge now, and of the match.
+    /// two ports could get each other's password. Identity is the id now.
     #[test]
-    fn a_password_belongs_to_one_port() {
+    fn a_password_belongs_to_one_bookmark() {
         let (mut app, _dir) = test_app();
         app.store.config.store_passwords = true;
 
@@ -7245,8 +7256,9 @@ mod tests {
         app.remember_password(&wanted, "for-2222");
         assert_eq!(app.store.sessions[0].password, "for-2222");
 
-        // The same host on 22 is a different session and finds nothing.
+        // The same host on 22 is a different bookmark and finds nothing.
         let mut other = wanted.clone();
+        other.id = "the-22-one".into();
         other.port = 22;
         assert_eq!(
             app.store.saved_password(&other),

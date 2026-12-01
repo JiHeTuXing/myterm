@@ -58,6 +58,12 @@ ring = "0.17"
 zeroize = "1"
 tempfile = "3"
 
+# Bookmarks need an identity that survives a rename, a port change and a
+# reordering of the list: matching on host/port/user was the source of several
+# bugs (a password written to a bookmark that would never read it back, an
+# editor saving into the wrong slot). A v4 uuid is the whole of what is needed.
+uuid = { version = "1", features = ["v4"] }
+
 # The application icon is a bitmap: `src/icon.rs` decodes it and shrinks it for
 # the window, the brand mark, and - through the build script - the .ico.
 image = { version = "0.25", default-features = false, features = ["png"] }

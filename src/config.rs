@@ -243,10 +243,35 @@ impl Tunnel {
     }
 }
 
+/// The default for a boolean that only an upgraded file leaves out.
+fn yes() -> bool {
+    true
+}
+
+/// A fresh identity for a bookmark.
+fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// A saved session. All fields have defaults so older files keep loading.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Session {
+    /// A stable identity, carried in the file.
+    ///
+    /// Bookmarks used to be identified by their endpoint - host, port, user,
+    /// key, protocol - which is not unique: two bookmarks for the same host
+    /// (renamed, or one key and one password) matched each other. That was the
+    /// root of a password written to a record that would never read it back, an
+    /// editor saving into the wrong slot, and a live-dot that lit both entries.
+    /// A uuid is generated when a session is created and never changes.
+    ///
+    /// Files written before this field existed load with an empty id; the store
+    /// fills those in on read, so an upgrade keeps working and the ids start
+    /// being written from the next save.
+    #[serde(default = "new_session_id")]
+    pub id: String,
+
     /// Runtime-only gateway mode; never persisted as a reusable connection.
     #[serde(skip)]
     pub jumpserver: bool,
@@ -259,6 +284,16 @@ pub struct Session {
     pub port: u16,
     pub username: String,
     pub password: String,
+    /// Whether this bookmark wants its password kept.
+    ///
+    /// Per-bookmark, because "keep my password" is a decision about one
+    /// machine: the editor's checkbox used to be a transient flag, saved only
+    /// as a side effect of clearing the password. A user who unticked it still
+    /// had the password written back the next time the server asked, which is
+    /// not what unticking it means.
+    #[serde(default = "yes")]
+    pub save_password: bool,
+
     /// Path to an OpenSSH private key.
     pub private_key: String,
     /// Ask the running ssh-agent / Pageant instead of loading a key file.
@@ -344,6 +379,12 @@ impl WorkspaceConfig {
 impl Session {
     pub fn new(protocol: Protocol) -> Self {
         Self {
+            id: new_session_id(),
+            // A new bookmark keeps its password unless the user says otherwise;
+            // `Default` is `false` because that is what serde needs for a file
+            // written before the field existed, and an upgraded bookmark should
+            // not start forgetting what it had.
+            save_password: true,
             name: format!("New {} session", protocol.label()),
             protocol,
             port: 22,
@@ -974,55 +1015,44 @@ impl Store {
     /// `sessions.toml`, which can be encrypted - this is the lookup that puts
     /// the two back together, matching host, port, user, key and protocol so a
     /// different machine never lends its password.
-    /// Whether `saved` is the bookmark `want` names.
+    /// Whether two sessions are the same bookmark: by id, and nothing else.
     ///
-    /// One definition, used for both reading a password and writing one back.
-    /// They used to disagree - the writer matched host/port/user while the
-    /// reader also required the key and the protocol - so a password typed at
-    /// the prompt could be stored on a bookmark that would never read it back
-    /// (and on one that was a different protocol besides).
-    ///
-    /// The key is part of the identity: two bookmarks for the same host and
-    /// user, one with a private key and one with a password, are two ways in
-    /// and must not share credentials.
-    pub fn is_same_endpoint(saved: &Session, want: &Session) -> bool {
-        !saved.jumpserver
-            && saved.host == want.host
-            && saved.port == want.port
-            && saved.username == want.username
-            && saved.private_key == want.private_key
-            && saved.protocol == want.protocol
+    /// Matching on the endpoint was the source of a family of bugs, because an
+    /// endpoint is not unique - two bookmarks for the same host differ only in
+    /// name, and a key bookmark and a password bookmark for one host are two
+    /// ways in. The id is the identity; the endpoint is only a description.
+    pub fn is_same_session(saved: &Session, want: &Session) -> bool {
+        !saved.jumpserver && !want.jumpserver && saved.id == want.id
     }
 
     pub fn saved_password(&self, want: &Session) -> Option<String> {
+        // The first matching session with a password, not "the first matching
+        // session, whose password might be empty".
+        //
+        // `find(endpoint).map(password).filter(non_empty)` returned `None` when
+        // the first of two identically-pointed bookmarks happened to be the one
+        // without a password, so the user was asked every launch while the
+        // password sat in the file.
         self.sessions
             .iter()
-            .find(|saved| Self::is_same_endpoint(saved, want))
-            .map(|saved| saved.password.clone())
-            .filter(|password| !password.is_empty())
+            .filter(|saved| Self::is_same_session(saved, want))
+            .map(|saved| saved.password.as_str())
+            .find(|password| !password.is_empty())
+            .map(str::to_string)
     }
 
     /// The index of the bookmark a password typed for `want` belongs to.
-    ///
-    /// Exact match first; if no bookmark has that key (the common case: the
-    /// user is connecting with a password to a bookmark that stores none), the
-    /// same host/port/user/protocol with an empty key is the one they mean.
     pub fn password_slot(&self, want: &Session) -> Option<usize> {
         if let Some(index) = self
             .sessions
             .iter()
-            .position(|saved| Self::is_same_endpoint(saved, want))
+            .position(|saved| Self::is_same_session(saved, want))
         {
             return Some(index);
         }
-        self.sessions.iter().position(|saved| {
-            !saved.jumpserver
-                && saved.host == want.host
-                && saved.port == want.port
-                && saved.username == want.username
-                && saved.protocol == want.protocol
-                && saved.private_key.is_empty()
-        })
+        // A session that is not from the list - one started from the command
+        // line - names no bookmark, so there is nowhere to write.
+        None
     }
 
     pub(crate) fn load_from(dir: &Path, _recall: bool) -> Self {
@@ -1108,7 +1138,21 @@ impl Store {
         let text = std::str::from_utf8(bytes).context("Invalid session encoding")?;
         // TOML diagnostics may quote secrets: never return the original parse error.
         toml::from_str::<SessionsFile>(text)
-            .map(|f| (f.session, f.folder))
+            .map(|f| {
+                let mut sessions = f.session;
+                // A file written before bookmarks had ids loads with empty
+                // ones. They are filled here, once, so the rest of the program
+                // can rely on every session having a unique id - and the next
+                // save writes them out.
+                let mut seen: std::collections::HashSet<String> = Default::default();
+                for session in &mut sessions {
+                    if session.id.is_empty() || !seen.insert(session.id.clone()) {
+                        session.id = new_session_id();
+                        seen.insert(session.id.clone());
+                    }
+                }
+                (sessions, f.folder)
+            })
             .map_err(|_| anyhow::anyhow!("Invalid session data"))
     }
 
@@ -1477,23 +1521,41 @@ mod vault_tests {
         saved.password = "hunter2".into();
         store.sessions.push(saved.clone());
 
-        // The layout's copy: same address, no password.
+        // The layout's copy: same bookmark (same id), password stripped
+        // because the layout file never carries one.
         let mut restored = saved.clone();
         restored.password.clear();
         assert_eq!(store.saved_password(&restored).as_deref(), Some("hunter2"));
 
-        // A different host, port or user is a different machine.
-        let mut elsewhere = restored.clone();
-        elsewhere.host = "10.0.0.10".into();
-        assert_eq!(store.saved_password(&elsewhere), None, "wrong host");
-        let mut other_port = restored.clone();
-        other_port.port = 2222;
-        assert_eq!(store.saved_password(&other_port), None, "wrong port");
-        let mut other_user = restored.clone();
-        other_user.username = "root".into();
-        assert_eq!(store.saved_password(&other_user), None, "wrong user");
+        // Identity is the id, not the address. A different bookmark for the
+        // same machine is a different record: this is what stopped a password
+        // for one entry being written to another.
+        let mut other_bookmark = restored.clone();
+        other_bookmark.id = "a-different-bookmark".into();
+        other_bookmark.host = "10.0.0.9".into();
+        other_bookmark.port = 22;
+        other_bookmark.username = "deploy".into();
+        assert_eq!(
+            store.saved_password(&other_bookmark),
+            None,
+            "an entry that merely points at the same host is not the same entry"
+        );
+
+        // Two bookmarks for one host, the first without a password: the
+        // password in the second is still found. Looking only at the first
+        // match is what made a user re-type a password the file already held.
+        let mut twin = saved.clone();
+        twin.id = "twin".into();
+        twin.name = "prod (copy)".into();
+        twin.password = "second".into();
+        store.sessions[0].password.clear();
+        store.sessions.push(twin.clone());
+        assert_eq!(store.saved_password(&twin).as_deref(), Some("second"));
+        assert_eq!(store.saved_password(&restored), None, "that entry has none");
 
         // A session with no saved password answers nothing rather than "".
+        store.sessions.clear();
+        store.sessions.push(saved.clone());
         store.sessions[0].password.clear();
         assert_eq!(store.saved_password(&restored), None);
     }

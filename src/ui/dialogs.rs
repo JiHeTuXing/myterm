@@ -49,7 +49,13 @@ impl SessionEditor {
 
     /// Seed the "Save password" box from `Config::store_passwords`.
     pub fn with_store_passwords(mut self, store: bool) -> Self {
-        self.store_password = store;
+        // The bookmark's own choice wins when it has one; the global setting
+        // only seeds a bookmark that has never been asked.
+        self.store_password = if self.session.save_password {
+            store
+        } else {
+            false
+        };
         self
     }
 
@@ -105,6 +111,7 @@ impl SessionEditor {
                 });
             });
         if save {
+            self.session.save_password = self.store_password;
             if !self.store_password {
                 self.session.password.clear();
             }

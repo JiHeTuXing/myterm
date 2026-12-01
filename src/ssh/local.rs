@@ -139,8 +139,49 @@ impl PtyHandle {
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
+        // The environment is built here, in the parent, for the same reason the
+        // arguments are: after `fork` only the calling thread exists, and
+        // allocating - which `CString::new` and `putenv` both do - can block on
+        // a heap lock another thread held at the moment of the fork. The child
+        // then hangs before `execve` with no way to see why.
+        //
+        // The GUI's own environment is inherited ($PATH, $HOME, $DISPLAY), with
+        // these two replaced or added.
+        let mut envp: Vec<std::ffi::CString> = Vec::new();
+        {
+            let mut replaced = (false, false);
+            for (key, value) in std::env::vars() {
+                match key.as_str() {
+                    "TERM" => {
+                        envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
+                        replaced.0 = true;
+                    }
+                    "COLORTERM" => {
+                        envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
+                        replaced.1 = true;
+                    }
+                    _ => {
+                        // A value with an interior NUL cannot be passed on; the
+                        // environment is user state, so skipping is better than
+                        // refusing to open a terminal.
+                        if let Ok(entry) = std::ffi::CString::new(format!("{key}={value}")) {
+                            envp.push(entry);
+                        }
+                    }
+                }
+            }
+            if !replaced.0 {
+                envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
+            }
+            if !replaced.1 {
+                envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
+            }
+        }
+        let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
         // SAFETY: fork returns once per process. The child branch below only
-        // calls async-signal-safe functions and `execvp`.
+        // calls async-signal-safe functions and `execve`.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let err = std::io::Error::last_os_error();
@@ -164,13 +205,9 @@ impl PtyHandle {
                 if slave > 2 {
                     libc::close(slave);
                 }
-                // Inheriting the GUI's environment is what makes the shell
-                // usable ($PATH, $HOME, $DISPLAY), so only these two are set.
-                let term = std::ffi::CString::new("TERM=xterm-256color").unwrap();
-                let color = std::ffi::CString::new("COLORTERM=truecolor").unwrap();
-                libc::putenv(term.into_raw());
-                libc::putenv(color.into_raw());
-                libc::execvp(c_program.as_ptr(), argv_ptrs.as_ptr());
+                // Nothing allocates here: the arguments and the whole
+                // environment were built before the fork.
+                libc::execve(c_program.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -184,9 +221,21 @@ impl PtyHandle {
         // SAFETY: `master` is an owned fd from openpty and the child holds its
         // own copy, so owning it here - and closing it on drop - is correct.
         let mut reader = unsafe { std::fs::File::from_raw_fd(master) };
-        let mut writer = reader
-            .try_clone()
-            .map_err(|e| anyhow::anyhow!("duplicating the terminal descriptor: {e}"))?;
+        let mut writer = match reader.try_clone() {
+            Ok(writer) => writer,
+            Err(err) => {
+                // The child has already been exec'd and is waiting on a pty
+                // nobody will ever read. Killing it here is the only chance:
+                // the reader thread that normally reaps it has not started.
+                // SAFETY: the pid came from the fork above.
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                anyhow::bail!("duplicating the terminal descriptor: {err}");
+            }
+        };
 
         let alive = Arc::new(AtomicBool::new(true));
         let pid_slot = Arc::new(AtomicI32::new(pid));
@@ -268,9 +317,18 @@ impl PtyHandle {
         let _ = self.tx.send(TermInput::Eof);
         let pid = self.pid.load(Ordering::SeqCst);
         if pid > 0 {
-            // SAFETY: the pid came from our own fork.
+            // SAFETY: the pid came from our own fork. The child called `setsid`,
+            // so it leads its own process group, and `-pid` is that group -
+            // which is what reaches a foreground `vim` or a `tail -f` the shell
+            // started. Signalling `pid` alone reached only the shell itself.
+            //
+            // SIGKILL follows: a shell that traps or ignores SIGHUP would
+            // otherwise keep the pty open, and the reader thread blocked on it
+            // would never return. Killing the group is what ends the session
+            // the user asked to close.
             unsafe {
-                libc::kill(pid, libc::SIGHUP);
+                libc::kill(-pid, libc::SIGHUP);
+                libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
