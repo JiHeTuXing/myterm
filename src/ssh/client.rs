@@ -70,6 +70,9 @@ pub enum Challenge {
     KeyboardInteractive {
         host: String,
         username: String,
+        /// Part of the identity, like `Password`'s: a password answered here is
+        /// for one bookmark, and the same host on two ports is two bookmarks.
+        port: u16,
         name: String,
         instructions: String,
         prompts: Vec<SecretPrompt>,
@@ -1409,6 +1412,7 @@ impl AuthContext {
                             .ask(Challenge::KeyboardInteractive {
                                 host: self.host.clone(),
                                 username: self.username.clone(),
+                                port: self.port,
                                 name,
                                 instructions,
                                 prompts,
@@ -1429,8 +1433,22 @@ impl AuthContext {
 }
 
 /// True when the server is only asking for the login password (no 2FA).
-fn is_plain_password_prompt(prompts: &[SecretPrompt]) -> bool {
-    !prompts.is_empty() && prompts.iter().all(|prompt| !prompt.echo)
+/// Whether these prompts are the server asking for the account password.
+///
+/// "No echo" alone is not enough: servers also ask that way for a one-time
+/// code, a PIN, or "type YES to confirm". Answering one of those with the saved
+/// password would be wrong, and *storing* one as the password is worse - it
+/// would be replayed at the next connection in place of the real one. The text
+/// is checked as well, so only something that says it is a password is treated
+/// as one.
+pub fn is_plain_password_prompt(prompts: &[SecretPrompt]) -> bool {
+    prompts.len() == 1 && !prompts[0].echo && mentions_password(&prompts[0].text)
+}
+
+/// Whether a prompt's wording is asking for a password.
+fn mentions_password(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("password") || lower.contains("passphrase") || lower.contains("密码")
 }
 
 /// OpenSSH marks encrypted keys with a header, so plain keys never prompt.
@@ -1460,5 +1478,66 @@ async fn connect_agent() -> Option<AgentClient<Box<dyn AgentStream + Send + Unpi
             .await
             .ok()
             .map(|client| client.dynamic())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(text: &str, echo: bool) -> SecretPrompt {
+        SecretPrompt {
+            text: text.into(),
+            echo,
+        }
+    }
+
+    /// Only a prompt that says it wants a password is answered with the saved
+    /// one.
+    ///
+    /// "No echo" alone was the old test, and it also matched a one-time code,
+    /// a PIN and a "type YES to confirm". Answering those from the bookmark was
+    /// wrong, and saving the answer as the password would replay it at the next
+    /// connection in place of the real one.
+    #[test]
+    fn only_a_password_prompt_counts_as_one() {
+        for text in [
+            "Password:",
+            "password for deploy:",
+            "Enter passphrase for key:",
+            "请输入密码：",
+        ] {
+            assert!(
+                is_plain_password_prompt(&[prompt(text, false)]),
+                "{text:?} asks for a password"
+            );
+        }
+
+        for text in ["Verification code:", "Type YES to destroy the volume:", "MFA token:"] {
+            assert!(
+                !is_plain_password_prompt(&[prompt(text, false)]),
+                "{text:?} must not be answered from the bookmark"
+            );
+        }
+
+        // A prompt that mentions a password among other words is still taken
+        // as one - the check is a filter against unrelated prompts, not a
+        // classifier. Recorded so the trade-off is visible.
+        assert!(is_plain_password_prompt(&[prompt(
+            "One-time password:",
+            false
+        )]));
+
+        // A prompt that echoes is not a secret at all.
+        assert!(!is_plain_password_prompt(&[prompt("Password:", true)]));
+
+        // Several prompts are a conversation, not one password.
+        assert!(!is_plain_password_prompt(&[
+            prompt("Password:", false),
+            prompt("Password again:", false),
+        ]));
+
+        // Nothing to answer.
+        assert!(!is_plain_password_prompt(&[]));
     }
 }

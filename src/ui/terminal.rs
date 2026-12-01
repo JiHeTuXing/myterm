@@ -1555,6 +1555,13 @@ fn notice_strip(
     // anywhere in the window re-dialled and cleared the screen of a session
     // the user was not looking at.
     let band_response = ui.interact(band, ui.id().with("notice band"), Sense::click());
+    // Clicking the strip also takes the keyboard, so the "press Enter to
+    // reconnect" hint is true for the next keypress. Without this the click
+    // reconnected the session but left the keyboard where it was, and in a
+    // split the hint pointed at a view that would not hear it.
+    if band_response.clicked() {
+        ui.memory_mut(|mem| mem.request_focus(ui.id().with(("notice-focus", band.min.y as i32))));
+    }
     let pressed_here = band_response
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked();

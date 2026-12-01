@@ -1161,6 +1161,11 @@ impl Store {
         // A folder some session names exists whether or not it was ever added
         // by hand, so the file only has to carry the ones nothing names. Kept
         // sorted so the file does not churn between saves.
+        //
+        // Empty and "/" are dropped on the way out: a hand-edited file can
+        // carry them, `folders()` skips them when it reads, and writing them
+        // back forever left the file and the tree describing different lists.
+        folders.retain(|folder| !folder.trim_matches('/').is_empty());
         folders.sort();
         folders.dedup();
         Ok(Zeroizing::new(toml::to_string_pretty(&SessionsFile {
@@ -1210,7 +1215,20 @@ impl Store {
         // Sessions made while locked are temporary and must not become persisted on unlock.
         self.sessions.clear();
         self.sessions.append(&mut saved);
-        self.folders = folders;
+        // Folders made while locked are kept, not replaced.
+        //
+        // They could not be written - `save` refuses while locked - so the
+        // file has no record of them; overwriting the in-memory list with the
+        // file's threw away work the user had done in that session, with
+        // nothing on screen saying the folder was temporary. Union rather than
+        // replace: the file's folders plus whatever was added while locked.
+        let mut merged = folders;
+        for folder in self.folders.drain(..) {
+            if !merged.contains(&folder) {
+                merged.push(folder);
+            }
+        }
+        self.folders = merged;
         self.access = SessionsAccess::Encrypted(key);
         Ok(())
     }

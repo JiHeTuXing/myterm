@@ -44,6 +44,13 @@ pub struct TabState {
     pub title: Option<String>,
     /// Whether the SFTP dock was showing.
     pub show_browser: bool,
+    /// Whether the session list was showing for this tab.
+    ///
+    /// A per-tab preference rather than a global one: hiding the list for one
+    /// session is not a decision about the next, which is what the tab's own
+    /// flag existed for in memory. It was not persisted, so every restart fell
+    /// back to the global setting.
+    pub show_sidebar: bool,
 }
 
 impl Default for TabState {
@@ -54,6 +61,7 @@ impl Default for TabState {
             focused: 0,
             title: None,
             show_browser: false,
+            show_sidebar: true,
         }
     }
 }
@@ -61,13 +69,18 @@ impl Default for TabState {
 /// One view of a split tab.
 ///
 /// Nothing about a view outlives the program: a fresh shell on the way back in
-/// gets a fresh screen. The tree's *shape* - which view is first, which second,
-/// and whether the tab was split at all - is kept by the tab itself; the share a
-/// dragged divider left behind is not, because a divider is easy to move again
-/// and a stale one is a source of confusion.
+/// gets a fresh screen. What is kept is the tree's shape - how many views, and
+/// which way each one was split - because a restored layout that re-arranges
+/// itself is worse than no restore at all. The share a dragged divider left
+/// behind is not kept: a divider is easy to move again, and a stale one is a
+/// source of confusion.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct PaneState {}
+pub struct PaneState {
+    /// Whether this view was added below the previous one rather than beside
+    /// it. Only meaningful for the second view onwards.
+    pub stacked: bool,
+}
 
 impl WindowState {
     /// Read the layout, or `None` when there is nothing usable on disk.
@@ -120,6 +133,40 @@ mod tests {
     use super::*;
     use crate::config::Protocol;
 
+    /// A split keeps the direction it was made in.
+    ///
+    /// `PaneState` used to be empty - only the count of views was stored - and
+    /// the restore always passed `stacked: false`, so a top-and-bottom split
+    /// came back side by side on every restart.
+    #[test]
+    fn a_stacked_split_stays_stacked_through_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = WindowState {
+            active: 0,
+            tabs: vec![TabState {
+                session: Session::new(Protocol::Ssh),
+                panes: vec![
+                    PaneState::default(),
+                    PaneState { stacked: false },
+                    PaneState { stacked: true },
+                ],
+                focused: 2,
+                title: None,
+                show_browser: false,
+                show_sidebar: false,
+            }],
+        };
+        state.save_to(dir.path()).unwrap();
+        let back = WindowState::load_from(dir.path()).unwrap();
+        let panes = &back.tabs[0].panes;
+        assert!(!panes[1].stacked, "the second view was split beside");
+        assert!(panes[2].stacked, "the third was split below");
+        assert!(
+            !back.tabs[0].show_sidebar,
+            "a tab's own sidebar preference survives"
+        );
+    }
+
     #[test]
     fn a_layout_survives_a_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -136,6 +183,7 @@ mod tests {
                     focused: 1,
                     title: Some("logs".into()),
                     show_browser: true,
+                    show_sidebar: true,
                 },
                 TabState::default(),
             ],

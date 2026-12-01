@@ -34,6 +34,13 @@ pub struct SessionEditor {
     show_password: bool,
     /// Mirrors "Save password"; the value is cleared on save when false.
     pub store_password: bool,
+    /// What the checkbox said when the editor opened.
+    ///
+    /// The global setting only seeds a bookmark that has never been asked; a
+    /// bookmark that already holds a password keeps it, and editing its name
+    /// must not clear it just because "save passwords" is switched off
+    /// globally. Only an explicit untick clears it.
+    store_password_initial: bool,
 }
 
 impl SessionEditor {
@@ -44,6 +51,7 @@ impl SessionEditor {
             tab: EditorTab::Session,
             show_password: false,
             store_password: true,
+            store_password_initial: true,
         }
     }
 
@@ -56,6 +64,7 @@ impl SessionEditor {
         } else {
             false
         };
+        self.store_password_initial = self.store_password;
         self
     }
 
@@ -112,7 +121,11 @@ impl SessionEditor {
             });
         if save {
             self.session.save_password = self.store_password;
-            if !self.store_password {
+            // Cleared only when the user unticked it here. Unticking is a
+            // decision; the checkbox merely being off because the global
+            // setting is off is not, and clearing on that wiped the password of
+            // a bookmark the user only renamed.
+            if self.store_password_initial && !self.store_password {
                 self.session.password.clear();
             }
             EditorOutcome::Save(self.session.clone())
@@ -274,12 +287,18 @@ impl SessionEditor {
         ui.separator();
 
         let mut remove: Option<usize> = None;
+        // Four columns, and the describing line underneath.
+        //
+        // Six columns - kind, listen port, host, remote port, the `-L
+        // 8080:localhost:80` restatement and a delete button - measured about
+        // 629 px inside a 492 px body. `Grid` does not wrap, so the window grew
+        // to fit and stayed there.
         egui::Grid::new("tunnels")
-            .num_columns(6)
+            .num_columns(4)
             .spacing([8.0, 6.0])
             .striped(true)
             .show(ui, |ui| {
-                for label in ["Type", "Listen port", "Remote host", "Remote port", "", ""] {
+                for label in ["Type", "Listen port", "Remote host", "Remote port"] {
                     ui.strong(label);
                 }
                 ui.end_row();
@@ -313,10 +332,25 @@ impl SessionEditor {
                                 .range(1..=u16::MAX),
                         );
                     });
-                    ui.label(tunnel.describe());
-                    if ui.button(tl!("\u{1f5d}")).clicked() {
-                        remove = Some(index);
-                    }
+                    ui.end_row();
+                    // The summary and the delete button share a spanned row:
+                    // neither needs a column of its own, and the summary grows
+                    // with a longer hostname.
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tunnel.describe())
+                                    .size(11.0)
+                                    .color(theme::muted(ui)),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(tl!("\u{1f5d}")).clicked() {
+                                remove = Some(index);
+                            }
+                        });
+                    });
                     ui.end_row();
                 }
             });
@@ -502,7 +536,13 @@ pub fn host_key_dialog(ui: &mut Ui, info: &HostKeyInfo) -> Option<Trust> {
                     ui.monospace(&info.algorithm);
                     ui.end_row();
                     ui.label(RichText::new(tl!("Fingerprint")).size(11.5).color(muted));
-                    ui.monospace(&info.fingerprint);
+                    // A SHA-256 fingerprint is 53 characters and 371 px at the
+                    // default monospace size - 426 px with its label, in a
+                    // 402 px body. This dialog exists to have the fingerprint
+                    // read by eye, so it truncates with the whole value on
+                    // hover rather than being clipped at the right.
+                    ui.add(egui::Label::new(RichText::new(&info.fingerprint).monospace()).truncate())
+                        .on_hover_text(&info.fingerprint);
                     ui.end_row();
                 });
             });
@@ -593,14 +633,16 @@ pub fn challenge_dialog(
                         buffer.responses.push(String::new());
                     }
                     for (index, prompt) in prompts.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(&prompt.text);
-                            let response = field(ui, &mut buffer.responses[index], prompt.echo);
-                            // The last field takes the Enter: a one-field
-                            // prompt is the common case and an Enter there has
-                            // to submit.
-                            field_id = Some(response.id);
-                        });
+                        // The prompt is server-supplied text, so its length is
+                        // not ours to assume: a normal PAM sentence beside a
+                        // 220 px field measured 605 px in a 380 px dialog. It
+                        // sits on its own line, which also reads better for a
+                        // two-factor question.
+                        ui.add(egui::Label::new(RichText::new(&prompt.text).size(12.0)).wrap());
+                        let response = field(ui, &mut buffer.responses[index], prompt.echo);
+                        // The last field takes the Enter: a one-field prompt is
+                        // the common case and an Enter there has to submit.
+                        field_id = Some(response.id);
                     }
                 }
                 Challenge::HostKey(_) => {}
@@ -1199,9 +1241,7 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                         .size(13.0)
                                         .color(accent),
                                 );
-                                ui.label(RichText::new(&job.source).size(12.0).strong());
                                 ui.label(RichText::new(tl!("\u{2192}")).size(12.0).color(muted));
-                                ui.label(RichText::new(&job.target).size(12.0).color(muted));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -1210,6 +1250,37 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                         {
                                             job.cancel();
                                         }
+                                        // The paths are free text - a deep log
+                                        // path or a long `~`-expanded pair runs
+                                        // past the pinned width, and an
+                                        // unbounded label there pushed the
+                                        // whole card wider. Truncated, with the
+                                        // full value on hover.
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let room = ui.available_width();
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&job.target)
+                                                            .size(12.0)
+                                                            .color(muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&job.target);
+                                                let _ = room;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&job.source)
+                                                            .size(12.0)
+                                                            .strong(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&job.source);
+                                            },
+                                        );
                                     },
                                 );
                             });

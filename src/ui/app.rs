@@ -168,6 +168,18 @@ struct SplitNode {
     stacked: bool,
 }
 
+/// Whether the split that put `pane` on screen is a stacked one.
+///
+/// `insert_split` appends one node per view above the first, in order, so the
+/// split that created view `n` is `splits[n - 1]`. Reading the flag back from
+/// there is what lets a top-and-bottom split come back as one instead of
+/// turning into a side-by-side on every restart.
+fn split_is_stacked(splits: &[SplitNode], pane: usize) -> bool {
+    pane.checked_sub(1)
+        .and_then(|index| splits.get(index))
+        .is_some_and(|split| split.stacked)
+}
+
 /// One entry of the tab strip.
 pub struct Tab {
     pub kind: TabKind,
@@ -1191,7 +1203,7 @@ impl App {
 
     /// What is on screen right now, in the shape [`session_state`] keeps.
     fn window_state(&self) -> crate::session_state::WindowState {
-        let tabs = self
+        let tabs: Vec<crate::session_state::TabState> = self
             .tabs
             .iter()
             // A JumpServer tab carries a gateway token in `password`, and the
@@ -1205,8 +1217,12 @@ impl App {
                 // this file is plain text on disk, and a saved tab comes back
                 // asking for the password like any other reconnect would.
                 session.password.clear();
+                // Each view's own orientation, taken from the split that
+                // created it. The first view is never a split, so it is flat.
                 let panes = (0..tab.panes.len())
-                    .map(|_| crate::session_state::PaneState::default())
+                    .map(|index| crate::session_state::PaneState {
+                        stacked: index > 0 && split_is_stacked(&tab.splits, index),
+                    })
                     .collect();
                 crate::session_state::TabState {
                     session,
@@ -1217,13 +1233,23 @@ impl App {
                     // the panel closed by design, and saving that would forget
                     // the layout the user actually set up.
                     show_browser: tab.wants_browser,
+                    show_sidebar: tab.show_sidebar,
                 }
             })
             .collect();
-        crate::session_state::WindowState {
-            tabs,
-            active: self.active,
-        }
+        // The position in what was just saved, not in `self.tabs`.
+        //
+        // JumpServer tabs are filtered out of the list above, so an active tab
+        // sitting after one was restored one place too far - the keyboard went
+        // to a different session than the one on screen.
+        let active = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|tab| !tab.session.jumpserver)
+            .count()
+            .min(tabs.len().saturating_sub(1));
+        crate::session_state::WindowState { tabs, active }
     }
 
     /// Put back the tabs that were open when the program last closed.
@@ -1254,6 +1280,7 @@ impl App {
             // connecting brings back the layout the user left.
             tab.show_browser = false;
             tab.wants_browser = tab_state.show_browser;
+            tab.show_sidebar = tab_state.show_sidebar;
             // One view on the way in, matching `panes`; a tab that had been
             // split gets its extra views back without any of their screens.
             //
@@ -1273,7 +1300,12 @@ impl App {
                 self.uid = uid;
                 tab.panes
                     .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
-                tab.insert_split(pane - 1, pane, false, uid);
+                // The direction it was split in, not always "beside".
+                let stacked = tab_state
+                    .panes
+                    .get(pane)
+                    .is_some_and(|pane| pane.stacked);
+                tab.insert_split(pane - 1, pane, stacked, uid);
             }
             // After the views exist: clamping to the old count would pin the
             // focus at 0 and lose which view the user was actually in.
@@ -2429,7 +2461,11 @@ impl eframe::App for App {
             // from `ui.visuals()`: that is the same stale-style trap the
             // central panel fell into.
             let surface = theme::tokens(self.store.config.theme).surface;
-            panel
+            // The width the user dragged to is written back. It was only ever
+            // read - `default_size` on every launch - so a resized panel reset
+            // itself at the next start, and `sidebar_width` was effectively a
+            // constant.
+            let shown = panel
                 .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
                     top: 0,
                     bottom: 0,
@@ -2464,6 +2500,14 @@ impl eframe::App for App {
                         self.apply_sidebar_actions(actions);
                     });
                 });
+            // Only when the user actually moved it. A panel re-reads its own
+            // width every frame, and writing that back unconditionally would
+            // dirty the settings file on every repaint.
+            let dragged = shown.response.rect.width();
+            if (dragged - self.store.config.sidebar_width).abs() > 2.0 {
+                self.store.config.sidebar_width = dragged;
+                self.dirty = true;
+            }
         }
 
         // The tokens, not `ui.visuals()`: the outer `Ui` can still be holding
@@ -2505,10 +2549,16 @@ impl eframe::App for App {
         // Skipped when the layout is empty, for the same reason the timer
         // skips it: a window holding only JumpServer tabs produces an empty
         // list, and writing that would erase the layout the user set up.
-        let state = self.window_state();
-        if !state.tabs.is_empty() {
-            if let Err(err) = state.save() {
-                log::warn!("saving the window layout: {err}");
+        // The same rule as the timer: a window that will not restore its tabs
+        // does not record them either. Otherwise turning the setting off and
+        // back on later brought back whatever was open at the last quit rather
+        // than what was there when the setting was turned off.
+        if self.store.config.restore_tabs {
+            let state = self.window_state();
+            if !state.tabs.is_empty() {
+                if let Err(err) = state.save() {
+                    log::warn!("saving the window layout: {err}");
+                }
             }
         }
         if let Err(err) = self.history.lock().unwrap().save() {
@@ -4903,17 +4953,39 @@ impl App {
         let status = self.tabs[index].status.lock().unwrap().clone();
         let mut follow_change: Option<bool> = None;
         let mut swap_side = false;
+        // Applied after the borrow of `self.tabs` ends, like `follow_change`.
+        let mut connect_now = false;
         if let Some(browser) = self.ensure_browser(index) {
             if conn.is_none() {
                 let (muted, accent) = (theme::muted(ui), theme::accent(ui));
+                // A spinner only while something is actually being dialled.
+                //
+                // `conn.is_none()` is also true for a tab that is waiting for
+                // the user to press Connect - a restored tab - and for one
+                // whose connection failed. Those drew a spinner forever, and a
+                // spinner asks for a repaint every frame, so an idle window
+                // never stopped redrawing.
+                let dialling = matches!(status, Status::Connecting);
                 theme::card_with(ui, 10).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        if dialling {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        }
                         ui.label(
                             egui::RichText::new(tl!("SFTP browser - {0}", status.label()))
                                 .size(12.0)
-                                .color(if status.is_live() { muted } else { accent }),
+                                .color(if dialling { muted } else { accent }),
                         );
+                        if !dialling {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::primary(ui, t!("Connect")).clicked() {
+                                        connect_now = true;
+                                    }
+                                },
+                            );
+                        }
                     });
                 });
                 ui.add_space(6.0);
@@ -4942,6 +5014,9 @@ impl App {
             // thing everywhere rather than only where it was pressed. Tabs
             // with no browser yet are seeded from the setting when one opens.
             self.set_follow_everywhere(following);
+        }
+        if connect_now {
+            self.restart_tab(index);
         }
     }
 
@@ -5133,12 +5208,22 @@ impl App {
             });
         }
         if conn.is_none() {
+            // The state says which it is. A hard-coded "connecting..." claimed
+            // a transfer was dialling when the tab was only waiting for the
+            // user to press Connect, and when it had already failed.
+            let dialling = matches!(status, Status::Connecting);
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(13.0));
+                if dialling {
+                    ui.add(egui::Spinner::new().size(13.0));
+                }
                 ui.label(
-                    egui::RichText::new(tl!("connecting..."))
-                        .size(12.0)
-                        .color(theme::muted(ui)),
+                    egui::RichText::new(if dialling {
+                        tl!("connecting...").to_string()
+                    } else {
+                        status.label().to_string()
+                    })
+                    .size(12.0)
+                    .color(theme::muted(ui)),
                 );
             });
         }
@@ -6311,26 +6396,47 @@ impl App {
             // because SSH re-prompts on failure and each attempt wrote again:
             // the last attempt won, even when it was the wrong one. It is held
             // and stored only once the connection is actually up.
-            if let Reply::Secret(secret) = &reply {
+            // Which secret, if any, is worth remembering from this answer.
+            let secret = match (&reply, &pending.request.challenge) {
+                (Reply::Secret(secret), Challenge::Password { host, port, username, .. }) => {
+                    Some((host.clone(), *port, username.clone(), secret.clone()))
+                }
+                // A server that offers only keyboard-interactive - the PAM
+                // default on Ubuntu and Kylin - asks for the password as a
+                // single no-echo prompt. It never produces a `Password`
+                // challenge, so the write-back below never ran and those
+                // servers were asked every launch while password-only servers
+                // were not. Recognised by the same shape the auto-answer path
+                // uses.
+                (
+                    Reply::Responses(answers),
+                    Challenge::KeyboardInteractive { host, port, username, prompts, .. },
+                ) if answers.len() == 1
+                    && !answers[0].is_empty()
+                    // The same check the auto-answer path uses, so the two
+                    // cannot disagree about what counts as a password. "No
+                    // echo" alone would also catch a one-time code or a
+                    // "type YES to confirm", and storing one of those as the
+                    // password would replay it at the next connection.
+                    && crate::ssh::client::is_plain_password_prompt(prompts) =>
+                {
+                    Some((host.clone(), *port, username.clone(), answers[0].clone()))
+                }
+                _ => None,
+            };
+            if let Some((host, port, username, secret)) = secret {
                 if !secret.is_empty() {
-                    if let Challenge::Password { host, port, username, .. } =
-                        &pending.request.challenge
-                    {
-                        // The identity comes from the tab that asked, so the
-                        // protocol and key are part of the match - the same
-                        // host on two ports, or a key and a password on one, are
-                        // different ways in and must not share a secret.
-                        if let Some(tab) = self.tabs.iter().find(|tab| {
-                            &tab.session.host == host
-                                && tab.session.port == *port
-                                && &tab.session.username == username
-                        }) {
-                            self.pending_password = Some((
-                                tab.panes[0].uid,
-                                tab.session.clone(),
-                                secret.clone(),
-                            ));
-                        }
+                    // The identity comes from the tab that asked, so a
+                    // password is bound to that bookmark - the same host on two
+                    // ports, or a key and a password on one, are different ways
+                    // in and must not share a secret.
+                    if let Some(tab) = self.tabs.iter().find(|tab| {
+                        tab.session.host == host
+                            && tab.session.port == port
+                            && tab.session.username == username
+                    }) {
+                        self.pending_password =
+                            Some((tab.panes[0].uid, tab.session.clone(), secret));
                     }
                 }
             }
@@ -7965,6 +8071,7 @@ mod tests {
                     focused: 1,
                     title: Some("logs".into()),
                     show_browser: true,
+                    show_sidebar: true,
                 },
                 TabState::default(),
             ],
@@ -8124,6 +8231,7 @@ mod tests {
                     focused: count - 1,
                     title: None,
                     show_browser: false,
+                    show_sidebar: true,
                 }],
             });
             let tab = &app.tabs[0];
@@ -8170,6 +8278,7 @@ mod tests {
                 focused: 199,
                 title: None,
                 show_browser: false,
+                show_sidebar: true,
             }],
         });
         let tab = &app.tabs[0];
