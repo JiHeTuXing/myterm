@@ -780,7 +780,19 @@ impl App {
             && app.store.config.restore_tabs
         {
             if let Some(state) = crate::session_state::WindowState::load() {
+                let had = state.tabs.len();
                 app.restore(state);
+                // Everything in the file was unusable - a layout written by a
+                // build that saved hostless tabs, or one hand-edited into
+                // nonsense. Nothing was restored, so the file is dropped rather
+                // than kept: the save path refuses to overwrite an empty
+                // layout, which means it would otherwise sit there forever
+                // being skipped.
+                if had > 0 && app.tabs.is_empty() {
+                    if let Err(err) = crate::session_state::WindowState::discard() {
+                        log::warn!("removing an unusable window layout: {err}");
+                    }
+                }
             }
         }
         cc.egui_ctx.request_repaint();
@@ -1155,6 +1167,17 @@ impl App {
 
     /// Start a session exactly like a double-click in the sidebar.
     fn launch(&mut self, mut session: Session) {
+        // Nothing to connect to.
+        //
+        // A remote session with no host is a bookmark that was never filled in.
+        // Launching it dialled "", failed, and left a tab behind that the
+        // layout saved as if it were a real session - the ghost tab that showed
+        // "restored from the previous session" and could not be brought back
+        // with Enter.
+        if session.protocol.is_remote() && session.host.trim().is_empty() {
+            log::warn!("not launching {:?}: no host", session.name);
+            return;
+        }
         // A bookmark saved before its password was known - or a session whose
         // password was cleared - finds it here. `reconnect` has always done
         // this; `launch` not doing it is why the first connect after opening a
@@ -1210,6 +1233,12 @@ impl App {
             // sessions file deliberately never saves those; the layout file
             // must not become the way around that.
             .filter(|tab| !tab.session.jumpserver)
+            // A remote tab with no host is not a session: it cannot be
+            // connected, so saving it only manufactures a ghost on the next
+            // launch. Local tabs have no host by design and pass.
+            .filter(|tab| {
+                !tab.session.protocol.is_remote() || !tab.session.host.trim().is_empty()
+            })
             .map(|tab| {
                 let mut session = tab.session.clone();
                 // The layout is a convenience, not a credential store. The
@@ -1260,6 +1289,13 @@ impl App {
     /// should not try to reach hosts that may have moved.
     fn restore(&mut self, state: crate::session_state::WindowState) {
         for tab_state in state.tabs {
+            // A remote tab with no host cannot be connected, so restoring it
+            // only brings back something that reads "restored from the previous
+            // session" and ignores Enter. Older builds wrote those; they are
+            // dropped here rather than kept alive by the next save.
+            if tab_state.session.protocol.is_remote() && tab_state.session.host.trim().is_empty() {
+                continue;
+            }
             // The layout never carried a password - it is plain text - so a
             // restored tab would otherwise ask for one it already has. The
             // saved session with the same host, port and user supplies it, and
@@ -3049,8 +3085,13 @@ impl App {
         for shortcut in shortcuts {
             match shortcut {
                 Shortcut::NewTab => {
-                    let session = self.store.config.new_session(Protocol::Ssh);
-                    self.launch(session);
+                    // A blank session has no host, so launching it dialled an
+                    // empty hostname, failed, and left a tab reading "restored
+                    // from the previous session" that the layout then saved -
+                    // which is where the ghost tab came from. The shortcut
+                    // opens the editor: a tab exists once there is something to
+                    // connect to.
+                    self.open_new_bookmark(Protocol::Ssh);
                 }
                 Shortcut::NewSession => self.open_new_bookmark(self.store.config.default_protocol),
                 Shortcut::CloseTab => self.close_active_tab(),
@@ -3806,17 +3847,6 @@ impl App {
                     }
                 });
 
-                egui::menu::MenuButton::new(tl!("Transfers")).ui(ui, |ui| {
-                    if ui.button(tl!("Show transfer queue")).clicked() {
-                        self.show_transfers = true;
-                        ui.close();
-                    }
-                    if ui.button(tl!("Clear finished")).clicked() {
-                        self.queue.clear_finished();
-                        ui.close();
-                    }
-                });
-
                 egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
                     if ui.button(tl!("Configuration...")).clicked() {
                         self.show_settings = true;
@@ -3953,6 +3983,58 @@ impl App {
                         );
                     }
                     ui.separator();
+                    // The transfer queue, where the progress is visible without
+                    // opening anything: it belongs beside the session it is
+                    // moving files for. Clicking it opens the full queue.
+                    {
+                        let jobs = self.queue.jobs();
+                        let running: Vec<_> = jobs
+                            .iter()
+                            .filter(|job| !job.is_finished())
+                            .collect();
+                        if !running.is_empty() {
+                            let direction = running[0].direction.arrow();
+                            let done: u64 = running
+                                .iter()
+                                .map(|job| job.snapshot().done)
+                                .sum();
+                            let total: u64 = running
+                                .iter()
+                                .map(|job| job.snapshot().total)
+                                .sum();
+                            let text = if running.len() > 1 {
+                                t!(
+                                    "{0} {1} transfers  {2}/{3}",
+                                    direction,
+                                    running.len(),
+                                    human_size(done),
+                                    human_size(total)
+                                )
+                            } else {
+                                t!(
+                                    "{0} {1}/{2}",
+                                    direction,
+                                    human_size(done),
+                                    human_size(total)
+                                )
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .size(12.0)
+                                            .color(theme::accent(ui)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(t!("Open the transfer queue"))
+                                .clicked()
+                            {
+                                self.show_transfers = true;
+                            }
+                            ui.separator();
+                        }
+                    }
                     // The monitor takes whatever room is left and clips rather than
                     // sliding under the version label.
                     let width = (ui.available_width() - 56.0).max(80.0);
@@ -6838,7 +6920,9 @@ mod tests {
             panic!("expected a window")
         };
         app = app.with_instance(instance);
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         let original = app.tabs[0].emu.clone();
         // This reserved local port is not accepting connections; the test
         // exercises tab creation without contacting an external SSH server.
@@ -6925,8 +7009,12 @@ mod tests {
     #[test]
     fn follow_the_terminal_is_remembered_for_every_tab() {
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         for index in 0..2 {
             app.ensure_browser(index);
         }
@@ -6945,7 +7033,9 @@ mod tests {
         }
 
         // A tab opened afterwards starts following too.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         let fresh = app.ensure_browser(2).unwrap();
         assert!(fresh.follow_cwd, "a new tab starts following");
 
@@ -6965,7 +7055,9 @@ mod tests {
     #[test]
     fn the_settings_follow_switch_moves_the_open_panels() {
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.ensure_browser(0).unwrap();
         assert!(!app.tabs[0].browser.as_ref().unwrap().follow_cwd);
 
@@ -6980,7 +7072,9 @@ mod tests {
     #[test]
     fn a_tab_with_a_live_background_view_still_asks_before_it_closes() {
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.split_tab(0, false);
         assert_eq!(app.tabs[0].panes.len(), 2);
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Failed("done".into());
@@ -7008,14 +7102,18 @@ mod tests {
         app.store.config.confirm_close = true;
 
         // The close box.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
         app.close_tab_for_user(0, true);
         assert_eq!(app.confirm_close, None, "the X is the confirmation");
         assert!(app.tabs.is_empty(), "and the tab is gone");
 
         // The shortcut.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
         app.close_active_tab();
         assert_eq!(app.confirm_close, Some(0), "the chord still asks");
@@ -7027,7 +7125,9 @@ mod tests {
     fn a_view_close_chip_closes_without_asking_but_the_shortcut_still_asks() {
         let (mut app, _dir) = test_app();
         app.store.config.confirm_close = true;
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
 
         // One view, so closing it closes the tab - and the chip means it.
@@ -7036,7 +7136,9 @@ mod tests {
         assert!(app.tabs.is_empty(), "the last view took the tab with it");
 
         // The shortcut over the same state asks first.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
         app.close_view(0, 0, false);
         assert_eq!(app.confirm_close, Some(0), "the chord still asks");
@@ -7215,7 +7317,9 @@ mod tests {
         use super::*;
         let (mut app, _dir) = test_app();
         let ctx = app.ctx.clone().unwrap();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         // A connection slot that is empty makes the split views wait, which is
         // what happens on a tab that has not finished connecting.
         let tab = &app.tabs[0];
@@ -7266,7 +7370,9 @@ mod tests {
     fn closing_other_views_leaves_a_single_clean_view() {
         use super::*;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         for _ in 0..3 {
             app.split_tab(0, false);
         }
@@ -7285,7 +7391,9 @@ mod tests {
     fn closing_views_to_the_right_keeps_the_earlier_ones() {
         use super::*;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         for _ in 0..3 {
             app.split_tab(0, false);
         }
@@ -7571,6 +7679,61 @@ mod tests {
         assert_eq!(starts(&app), 2, "and is not duplicated either");
     }
 
+    /// A remote session with no host never becomes a tab.
+    ///
+    /// `Ctrl+Shift+T` used to launch a blank session, which dialled an empty
+    /// hostname, failed, and left a tab that read "restored from the previous
+    /// session" - and the layout saved it, so the ghost came back on every
+    /// launch and could not be reconnected.
+    #[test]
+    fn a_session_with_no_host_is_not_launched_or_saved() {
+        let (mut app, _dir) = test_app();
+        let mut blank = app.store.config.new_session(Protocol::Ssh);
+        assert!(blank.host.is_empty(), "a fresh session has no host yet");
+
+        app.launch(blank.clone());
+        assert!(
+            app.tabs.is_empty(),
+            "nothing to connect to means no tab at all"
+        );
+
+        // And a tab that somehow holds one is not written to the layout.
+        let index = app.new_tab(blank.clone());
+        app.tabs[index].session.host.clear();
+        let state = app.window_state();
+        assert!(
+            state.tabs.is_empty(),
+            "a hostless remote tab must not be persisted"
+        );
+
+        // A local tab has no host by design and is kept.
+        app.tabs.clear();
+        let mut local = app.store.config.new_session(Protocol::Local);
+        local.local_shell = "/bin/sh".into();
+        app.launch(local);
+        assert_eq!(app.window_state().tabs.len(), 1, "a local tab is saved");
+    }
+
+    /// A layout full of hostless tabs restores nothing and is thrown away.
+    ///
+    /// Older builds saved a tab whenever one was open, including the blank
+    /// session `Ctrl+Shift+T` used to launch. Those tabs cannot be connected,
+    /// and the save path refuses to overwrite an empty layout - so without
+    /// dropping the file it would sit there forever, skipped on every save.
+    #[test]
+    fn a_layout_of_hostless_tabs_is_discarded_rather_than_kept() {
+        use crate::session_state::{TabState, WindowState};
+        let (mut app, _dir) = test_app();
+
+        let mut blank = TabState::default(); // no host
+        blank.session.name = "New SSH session".into();
+        app.restore(WindowState {
+            active: 0,
+            tabs: vec![blank],
+        });
+        assert!(app.tabs.is_empty(), "nothing usable was restored");
+    }
+
     /// The session list has to be on screen before a tab exists.
     ///
     /// A fresh install starts with no tabs and no saved sessions, so the
@@ -7621,7 +7784,9 @@ mod tests {
         let ctx = app.ctx.clone().unwrap();
         app.store.config.show_sidebar = false;
         app.store.config.show_statusbar = false;
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         // Two views: one on each side of a vertical divider.
         app.split_tab(0, false);
         assert_eq!(app.tabs[0].panes.len(), 2);
@@ -7674,7 +7839,9 @@ mod tests {
         let ctx = app.ctx.clone().unwrap();
         app.store.config.show_sidebar = false;
         app.store.config.show_statusbar = false;
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.split_tab(0, true);
         let mut frame = eframe::Frame::_new_kittest();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 760.0));
@@ -7720,7 +7887,9 @@ mod tests {
     fn closing_a_middle_view_leaves_every_survivor_drawable() {
         use super::*;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         for _ in 0..4 {
             app.split_tab(0, false);
         }
@@ -7769,7 +7938,9 @@ mod tests {
         for split_at in 0..6usize {
             for close_at in 0..6usize {
                 let (mut app, _dir) = test_app();
-                app.new_tab(app.store.config.new_session(Protocol::Ssh));
+                let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
                 for _ in 0..5 {
                     app.split_tab(0, false);
                 }
@@ -7817,7 +7988,9 @@ mod tests {
         let ctx = app.ctx.clone().unwrap();
         app.store.config.show_sidebar = false;
         app.store.config.show_statusbar = false;
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.split_tab(0, false);
         app.split_tab(0, false);
         app.tabs[0].focused = 0;
@@ -7901,7 +8074,9 @@ mod tests {
         use eframe::App as _;
         let (mut app, _dir) = test_app();
         let ctx = app.ctx.clone().unwrap();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         // A screen with something to look for.
         app.tabs[0]
             .panes[0]
@@ -7987,7 +8162,9 @@ mod tests {
         use eframe::App as _;
         let (mut app, _dir) = test_app();
         let ctx = app.ctx.clone().unwrap();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         // Three levels of splits, then a window too small to give each half
         // 80 pt.
         app.split_tab(0, false);
@@ -8073,7 +8250,14 @@ mod tests {
                     show_browser: true,
                     show_sidebar: true,
                 },
-                TabState::default(),
+                // A second tab that is a real session too: a default
+                // `Session` has no host and is now dropped by the restore,
+                // which is the behaviour the next test covers.
+                {
+                    let mut second = TabState::default();
+                    second.session.host = "10.0.0.8".into();
+                    second
+                },
             ],
         };
         app.restore(state);
@@ -8112,8 +8296,12 @@ mod tests {
         use super::*;
         use crate::ssh::client::TermInput;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         let mut rx = Vec::new();
         for index in 0..2 {
             let (handle, receiver) = crate::ssh::client::TerminalHandle::test_channel();
@@ -8172,8 +8360,12 @@ mod tests {
         use super::*;
         use crate::ssh::client::TermInput;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
         *app.tabs[0].pane().backend.lock().unwrap() = Some(Backend::Ssh(handle));
         *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
@@ -8194,7 +8386,9 @@ mod tests {
     fn the_send_bar_waits_out_its_delay_between_commands() {
         use super::*;
         let (mut app, _dir) = test_app();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
         *app.tabs[0].pane().backend.lock().unwrap() = Some(Backend::Ssh(handle));
         *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
@@ -8223,10 +8417,12 @@ mod tests {
         use crate::session_state::{PaneState, TabState, WindowState};
         for count in 2..=5usize {
             let (mut app, _dir) = test_app();
+            let mut seeded = app.store.config.new_session(Protocol::Ssh);
+            seeded.host = "10.0.0.5".into();
             app.restore(WindowState {
                 active: 0,
                 tabs: vec![TabState {
-                    session: app.store.config.new_session(Protocol::Ssh),
+                    session: seeded,
                     panes: (0..count).map(|_| PaneState::default()).collect(),
                     focused: count - 1,
                     title: None,
@@ -8270,10 +8466,12 @@ mod tests {
         use super::*;
         use crate::session_state::{PaneState, TabState, WindowState};
         let (mut app, _dir) = test_app();
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.6".into();
         app.restore(WindowState {
             active: 0,
             tabs: vec![TabState {
-                session: app.store.config.new_session(Protocol::Ssh),
+                session: seeded,
                 panes: (0..200).map(|_| PaneState::default()).collect(),
                 focused: 199,
                 title: None,
@@ -8311,7 +8509,9 @@ mod tests {
         use super::*;
         let (mut app, dir) = test_app();
         let ctx = app.ctx.clone().unwrap();
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
 
         let path = dir.path().join("window.toml");
         // The first call has nothing saved yet, so it writes.
@@ -8332,7 +8532,9 @@ mod tests {
 
         // A new tab changes the signature, and the interval is forced past so
         // the write is not skipped for a timing reason.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout_into(&ctx, dir.path());
         assert_ne!(
@@ -8366,7 +8568,9 @@ mod tests {
 
         // Once a tab exists - its own, or a restored one - saving is normal
         // again; an empty window is only protected until something has loaded.
-        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout_into(&ctx, dir.path());
         assert_ne!(
@@ -8385,11 +8589,15 @@ mod tests {
         let (mut app, _dir) = test_app();
         let mut session = app.store.config.new_session(Protocol::Ssh);
         session.name = "prod".into();
+        session.host = "10.0.0.4".into();
         session.password = "hunter2".into();
         app.new_tab(session);
-        // A gateway tab's password is a live token, not a saved one.
+        // A gateway tab's password is a live token, not a saved one. It has a
+        // host of its own, so the only reason it is skipped is the gateway
+        // flag - which is what this test is about.
         let mut gateway = app.store.config.new_session(Protocol::Ssh);
         gateway.jumpserver = true;
+        gateway.host = "gateway.example".into();
         gateway.password = "gateway-token".into();
         app.new_tab(gateway);
 

@@ -107,6 +107,19 @@ impl WindowState {
         self.save_to(&store_dir())
     }
 
+    /// Remove the layout file.
+    ///
+    /// For a file that turned out to hold nothing usable: its contents cannot
+    /// be restored, and the save path deliberately refuses to overwrite an
+    /// empty layout, so leaving it would keep it on disk forever.
+    pub fn discard() -> std::io::Result<()> {
+        match std::fs::remove_file(store_dir().join(FILE)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(FILE);
