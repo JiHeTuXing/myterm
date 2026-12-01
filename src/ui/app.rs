@@ -3698,28 +3698,37 @@ impl App {
                 // the click underneath it (`click: None`), which is why the
                 // menus stopped opening.
                 //
-                // Covering the whole row avoids having to know where the titles
-                // end. `MenuBar::ui` stretches its child to `available_width`,
-                // so `min_rect()`, the cursor and a wrapper scope all report the
-                // full width - every measurement said "the menus reach the right
-                // edge" and left the handle zero pixels wide.
-                caption::drag_only(ui, menus, "caption-menus-drag");
-                crate::ui::fill_rect(
+                // Draw the menus, then start the drag handle where they end.
+                //
+                // Covering the whole row was tried and is wrong: egui hands the
+                // press to whichever widget the hit test prefers, and a strip
+                // over the titles either swallowed their clicks or, registered
+                // the other way round, swallowed the drag. Neither the cursor
+                // nor `min_rect()` could say where the titles stop because
+                // `MenuBar::ui` stretches its child to `available_width`, so
+                // `menu_entries` reports the buttons' own rects itself and
+                // returns the right-most edge.
+                let menus_right = crate::ui::fill_rect(
                     ui,
                     menus,
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        egui::MenuBar::new().ui(ui, |ui| {
-                            self.menu_entries(ui);
-                        });
+                        egui::MenuBar::new()
+                            .ui(ui, |ui| self.menu_entries(ui))
+                            .inner
                     },
                 );
+                let menus_blank = Rect::from_min_max(
+                    Pos2::new(menus_right.max(menus.left()), menus.top()),
+                    Pos2::new(drag.left(), menus.bottom()),
+                );
+                let blank = caption::drag_named(ui, menus_blank, "caption-menus-drag");
                 let dragged = caption::drag_area(ui, drag);
                 let actions = caption::buttons(ui, buttons, maximized);
-                if logo.minimize || dragged.minimize || actions.minimize {
+                if logo.minimize || blank.minimize || dragged.minimize || actions.minimize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if logo.maximize || dragged.maximize || actions.maximize {
+                if logo.maximize || blank.maximize || dragged.maximize || actions.maximize {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 if actions.close {
@@ -3732,9 +3741,12 @@ impl App {
 
     /// The menus themselves, so the caption strip and any future home for them
     /// share one definition.
-    fn menu_entries(&mut self, ui: &mut Ui) {
+    /// Draw the menus and report where the last one ends, so the blank after
+    /// them can be a drag handle without covering the titles.
+    fn menu_entries(&mut self, ui: &mut Ui) -> f32 {
         let ctx = ui.ctx().clone();
-        egui::menu::MenuButton::new(tl!("Session")).ui(ui, |ui| {
+        let mut right = ui.cursor().left();
+        let (button, _) = egui::menu::MenuButton::new(tl!("Session")).ui(ui, |ui| {
                     // The list first, and always reachable: it is where a saved
                     // session is opened from, and on a window with no tabs it
                     // was the one thing the menu did not offer.
@@ -3787,8 +3799,9 @@ impl App {
                         ui.close();
                     }
                 });
+        right = right.max(button.rect.right());
 
-                egui::menu::MenuButton::new(tl!("Terminal")).ui(ui, |ui| {
+                let (button, _) = egui::menu::MenuButton::new(tl!("Terminal")).ui(ui, |ui| {
                     if ui.button(tl!("Copy\tCtrl+Shift+C")).clicked() {
                         self.copy_selection(&ctx);
                         ui.close();
@@ -3901,8 +3914,9 @@ impl App {
                         ui.close();
                     }
                 });
+                right = right.max(button.rect.right());
 
-                egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
+                let (button, _) = egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
                     if ui.button(tl!("Configuration...")).clicked() {
                         self.show_settings = true;
                         ui.close();
@@ -3920,8 +3934,9 @@ impl App {
                         }
                     }
                 });
+                right = right.max(button.rect.right());
 
-                egui::menu::MenuButton::new(tl!("Help")).ui(ui, |ui| {
+                let (button, _) = egui::menu::MenuButton::new(tl!("Help")).ui(ui, |ui| {
                     if ui.button(tl!("About myterm")).clicked() {
                         // One dialog at a time: they are both centred, and two
                         // stacked windows over the same spot is a mess.
@@ -3952,8 +3967,9 @@ impl App {
                         ui.close();
                     }
                 });
+                right = right.max(button.rect.right());
+        right
     }
-
 
     fn status_bar(&mut self, ui: &mut Ui) {
         let index = self.active;

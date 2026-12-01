@@ -1840,8 +1840,16 @@ fn keyboard(
     out: &mut Output,
     broadcast: bool,
 ) {
+    // The modifier state of this frame, for the `Event::Text` filter below.
+    //
+    // egui-winit decides whether to emit a `Text` event by checking
+    // `ctrl || command` and *not* alt, so `Alt+[` arrives as two events: a
+    // `Key` with `alt` set, and a `Text("[")`. The application shortcut eats
+    // the key and the text went to the shell - which is why every `Alt+[` /
+    // `Alt+]` tab switch also typed a bracket into the terminal.
+    let held = ui.input(|i| i.modifiers);
     let mut events = ui.input(|i| i.events.clone());
-    let bytes = keyboard_events(&mut events, emu, st, state, out);
+    let bytes = keyboard_events(&mut events, emu, st, state, out, held);
     ui.input_mut(|i| i.events = events);
     if !bytes.is_empty() {
         type_into(emu, backend, bytes.clone());
@@ -1857,6 +1865,7 @@ fn keyboard_events(
     st: &mut State,
     state: TermState,
     out: &mut Output,
+    held: egui::Modifiers,
 ) -> Vec<u8> {
     let encoder = InputEncoder(state);
     // IME and key events can arrive in either order within a frame. Reserve
@@ -1935,6 +1944,18 @@ fn keyboard_events(
                 }
             }
             egui::Event::Text(ref text) => {
+                // A `Text` event produced while Ctrl or Alt is held is the
+                // *side effect* of a chord, not typing. egui-winit filters the
+                // ctrl/command case itself; alt is not filtered, and neither is
+                // a ctrl chord that slipped through (Ctrl+Alt, or a key the
+                // platform maps to a character anyway). Sending it would put a
+                // stray character into the shell on every application shortcut.
+                //
+                // Shift is deliberately allowed: it is how capitals and `:` are
+                // typed, and the platform's text already reflects it.
+                if held.ctrl || held.alt {
+                    continue;
+                }
                 let first = text.chars().next();
                 if text.chars().count() == 1 && first.is_some_and(|c| !c.is_control()) {
                     bytes.extend(
@@ -2343,6 +2364,16 @@ mod tests {
         }
     }
 
+    fn key_with(key: egui::Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     fn preedit(text: &str) -> egui::Event {
         egui::Event::Ime(egui::ImeEvent::Preedit {
             text: text.into(),
@@ -2362,6 +2393,29 @@ mod tests {
                 ..Default::default()
             },
             &mut Output::default(),
+            Modifiers::default(),
+        )
+    }
+
+    /// The same, with modifiers held - what a real frame looks like while a
+    /// chord is being pressed.
+    fn input_bytes_with(
+        st: &mut State,
+        events: Vec<egui::Event>,
+        held: Modifiers,
+    ) -> Vec<u8> {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let mut events = events;
+        keyboard_events(
+            &mut events,
+            &emu,
+            st,
+            TermState {
+                bracketed_paste: true,
+                ..Default::default()
+            },
+            &mut Output::default(),
+            held,
         )
     }
 
@@ -3333,6 +3387,161 @@ mod tests {
     // the words above it, which is what a squeezed row does to a dashboard. So
     // the glyphs that fill a cell stay inside their own row, measured against the
     // cell rather than against the line they sit on.
+    /// A chord's `Text` side effect must not reach the shell.
+    ///
+    /// egui-winit emits `Event::Text` for a printable key unless
+    /// `ctrl || command` is held - it does not test alt. So `Alt+[` produced a
+    /// `Key` the application shortcut consumed *and* a `Text("[")` that the
+    /// terminal typed, and every tab switch left a bracket on the command line.
+    #[test]
+    fn a_modifier_chord_does_not_type_its_character() {
+        let mut st = State::default();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        // What egui-winit sends for Alt+[ : the key and its text.
+        let bytes = input_bytes_with(
+            &mut st,
+            vec![
+                key_with(egui::Key::OpenBracket, alt),
+                egui::Event::Text("[".into()),
+            ],
+            alt,
+        );
+        assert!(
+            bytes.is_empty(),
+            "Alt+[ typed {} into the shell",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let bytes = input_bytes_with(
+            &mut st,
+            vec![
+                key_with(egui::Key::CloseBracket, alt),
+                egui::Event::Text("]".into()),
+            ],
+            alt,
+        );
+        assert!(bytes.is_empty(), "Alt+] typed into the shell");
+
+        // Ctrl+Alt+letter is the same shape and must be silent too.
+        let both = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let bytes = input_bytes_with(
+            &mut st,
+            vec![key_with(egui::Key::D, both), egui::Event::Text("d".into())],
+            both,
+        );
+        assert!(
+            bytes.is_empty(),
+            "Ctrl+Alt+D typed into the shell: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        // Ctrl alone already arrives without a Text event, but if a platform
+        // does send one it must be dropped as well.
+        let bytes = input_bytes_with(
+            &mut st,
+            vec![
+                key_with(egui::Key::C, ctrl),
+                egui::Event::Text("c".into()),
+            ],
+            ctrl,
+        );
+        assert!(!bytes.contains(&b'c'), "Ctrl+C typed a letter: {bytes:?}");
+
+        // Plain typing still works, and so do capitals: shift is not a chord.
+        let bytes = input_bytes_with(
+            &mut st,
+            vec![egui::Event::Text("a".into())],
+            Modifiers::default(),
+        );
+        assert_eq!(bytes, b"a");
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let bytes = input_bytes_with(&mut st, vec![egui::Event::Text("A".into())], shift);
+        assert_eq!(bytes, b"A", "shift must not suppress typing");
+    }
+
+    /// Every default binding that carries a printable character is silent.
+    ///
+    /// The first version of this fix only covered `Alt+[`/`Alt+]`. Sweeping the
+    /// whole binding table found the same shape elsewhere: `Alt+1`..`Alt+0`
+    /// and `Ctrl+=`/`Ctrl+-`/`Ctrl+0` all name a printable key, so a frame that
+    /// carries both the `Key` and its `Text` would type the character as well
+    /// as running the command.
+    #[test]
+    fn no_default_chord_types_its_own_character() {
+        use crate::shortcuts::{Bindings, Command};
+        let bindings = Bindings::resolve(&Default::default());
+        let mut offenders = Vec::new();
+        for command in Command::ALL {
+            let Some(chord) = bindings.chord(command) else {
+                continue;
+            };
+            let Some((modifiers, key)) = chord.parse() else {
+                continue;
+            };
+            let Some(ch) = printable_of(key) else {
+                continue;
+            };
+            let mut st = State::default();
+            let bytes = input_bytes_with(
+                &mut st,
+                vec![
+                    key_with(key, modifiers),
+                    egui::Event::Text(ch.to_string()),
+                ],
+                modifiers,
+            );
+            // The key event itself may legitimately encode (that is how the
+            // shell hears `Ctrl+C`); what must not happen is the *text* being
+            // appended as a literal character after it.
+            if bytes.iter().any(|b| *b == ch as u8) {
+                offenders.push((chord.0.clone(), ch, bytes));
+            }
+        }
+        // The positional tab jumps are not commands, so `Command::ALL` does not
+        // list them; and `Ctrl+=` / `Ctrl+-` / `Ctrl+0` are zoom, which the
+        // table does carry but whose characters are added here as well so a
+        // future rebinding of zoom cannot quietly reintroduce the bug.
+        for (name, key, modifiers) in [
+            ("Alt+1", egui::Key::Num1, Modifiers { alt: true, ..Default::default() }),
+            ("Alt+0", egui::Key::Num0, Modifiers { alt: true, ..Default::default() }),
+            ("Ctrl+=", egui::Key::Equals, Modifiers { ctrl: true, ..Default::default() }),
+            ("Ctrl+-", egui::Key::Minus, Modifiers { ctrl: true, ..Default::default() }),
+            ("Ctrl+0", egui::Key::Num0, Modifiers { ctrl: true, ..Default::default() }),
+        ] {
+            let Some(ch) = printable_of(key) else {
+                continue;
+            };
+            let mut st = State::default();
+            let bytes = input_bytes_with(
+                &mut st,
+                vec![key_with(key, modifiers), egui::Event::Text(ch.to_string())],
+                modifiers,
+            );
+            assert!(
+                !bytes.iter().any(|b| *b == ch as u8),
+                "{name} typed its own character: {bytes:?}"
+            );
+        }
+        assert!(
+            offenders.is_empty(),
+            "these chords typed their own character: {offenders:?}"
+        );
+    }
+
     #[test]
     fn a_bar_is_painted_inside_the_row_it_is_on() {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
