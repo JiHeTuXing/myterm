@@ -3743,6 +3743,16 @@ impl App {
     /// share one definition.
     /// Draw the menus and report where the last one ends, so the blank after
     /// them can be a drag handle without covering the titles.
+    /// Open the settings window on one of its pages.
+    ///
+    /// The page index lives on the context (see `dialogs::settings_dialog`), so
+    /// writing it here is enough: the window reads it on its next frame.
+    fn open_settings_at(&mut self, ui: &Ui, page: usize) {
+        self.show_settings = true;
+        ui.ctx()
+            .memory_mut(|mem| mem.data.insert_temp(egui::Id::new("settings-page"), page));
+    }
+
     fn menu_entries(&mut self, ui: &mut Ui) -> f32 {
         let ctx = ui.ctx().clone();
         let mut right = ui.cursor().left();
@@ -3917,21 +3927,24 @@ impl App {
                 right = right.max(button.rect.right());
 
                 let (button, _) = egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
-                    if ui.button(tl!("Configuration...")).clicked() {
-                        self.show_settings = true;
+                    // Three entries, one per page of the settings window.
+                    //
+                    // The palette list that used to hang under here has gone:
+                    // a look owns its colours, so listing six schemes beside
+                    // "Configuration" offered choices that either did nothing
+                    // or did not belong in a menu. The pages are where they
+                    // live now.
+                    if ui.button(tl!("Language...")).clicked() {
+                        self.open_settings_at(ui, 0);
                         ui.close();
                     }
-                    for name in Palette::names() {
-                        if ui
-                            .selectable_label(
-                                self.store.config.palette == name,
-                                t!("Palette: {0}", name),
-                            )
-                            .clicked()
-                        {
-                            self.store.config.palette = name.to_string();
-                            ui.close();
-                        }
+                    if ui.button(tl!("Configuration...")).clicked() {
+                        self.open_settings_at(ui, 1);
+                        ui.close();
+                    }
+                    if ui.button(tl!("Shortcuts...")).clicked() {
+                        self.open_settings_at(ui, 2);
+                        ui.close();
                     }
                 });
                 right = right.max(button.rect.right());
