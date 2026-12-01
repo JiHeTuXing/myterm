@@ -139,10 +139,14 @@ jobs:
           # flaky runner is legitimate, and blocking it would be worse than a
           # warning. What matters is that somebody is told.
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          # The `|| true` is load-bearing: under `set -euo pipefail` a `grep`
+          # that matches nothing returns 1, which fails the pipeline and exits
+          # the whole step - so the check that was meant to warn about a stale
+          # version instead blocked every first release of a new one.
           seen="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "${api}/releases?per_page=100" \
-            | grep -o "\"tag_name\":\"v${version}-build\\.[0-9]*\"" | wc -l)"
+            | grep -o "\"tag_name\":\"v${version}-build\\.[0-9]*\"" | wc -l || true)"
           if [ "$seen" -gt 0 ]; then
             echo "::warning title=Version not iterated::${version} has ${seen} earlier release(s). Bump version in Cargo.toml and Cargo.lock before shipping."
           fi
