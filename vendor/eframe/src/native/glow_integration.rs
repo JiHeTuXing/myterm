@@ -159,11 +159,16 @@ struct Viewport {
 
 /// How long a cached maximized/minimized state may be reused.
 ///
-/// Short enough that a window manager which never sends a property change is
-/// still noticed quickly, long enough that the blocking X round trips are a
-/// rounding error rather than the frame budget. With the state also re-read on
-/// every resize, focus change and window command, this is a safety net.
-const VIEWPORT_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// A ceiling, not a polling interval. Every window event that can change the
+/// state clears `info_read_at`, so the normal path is: read once at startup,
+/// then once per maximize/restore/minimize. The TTL only covers a window
+/// manager that changes the state without reporting it.
+///
+/// Deliberately long. Each read is a blocking X round trip with no timeout, so
+/// every unnecessary one is another chance to hang the UI thread forever. Five
+/// minutes is far longer than any real WM's silence and far shorter than a
+/// session, so a stale state would still correct itself.
+const VIEWPORT_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Refresh `viewport.info` from the window, but only pay for the blocking part
 /// when it is worth it.
