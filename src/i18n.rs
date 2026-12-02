@@ -268,6 +268,27 @@ fn zh(key: &'static str) -> &'static str {
         "Settings" => "设置",
         "Help" => "帮助",
         "Configuration..." => "配置...",
+        // The settings window's three pages and the menu entries that open
+        // them. These were never in the table, so a Chinese interface showed
+        // "Language...", "General", "Look" and "Behaviour" in English beside
+        // translated labels on the same page - the mixed-language window the
+        // user reported.
+        "Language..." => "语言...",
+        "Shortcuts..." => "快捷键...",
+        "General" => "常规",
+        "Configuration" => "配置",
+        "Shortcuts" => "快捷键",
+        "Look" => "外观",
+        "Behaviour" => "行为",
+        "Listen" => "监听",
+        "to" => "到",
+        "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light." =>
+            "默认是 Modern。Plain 为中性灰，Retro 是暖黑底琥珀字，Paper 为浅色。",
+        "Hide the file browser" => "隐藏文件浏览器",
+        "Refresh both panes" => "刷新两侧",
+        "Uploading {0} file(s) to {1}" => "正在上传 {0} 个文件到 {1}",
+        "Fullscreen\tF11" => "全屏\tF11",
+        "Focus mode\tCtrl+Shift+F" => "专注模式\tCtrl+Shift+F",
         "New local terminal" => "新建本地终端",
         "New local terminal (Ctrl+Shift+T)" => "新建本地终端 (Ctrl+Shift+T)",
         "New SSH session" => "新建 SSH 书签",

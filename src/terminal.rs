@@ -471,6 +471,13 @@ pub struct Emulator {
     charsets: CharsetFilter,
     /// Bumped on every visible change so the UI can skip idle repaints.
     pub version: u64,
+    /// Bumped only when server output is fed, never by a resize or a scroll.
+    ///
+    /// The tab strip compares this with the value it last showed to tell a
+    /// background tab that has produced new output from one that is merely
+    /// redrawn. `version` cannot answer that: it also moves when the view
+    /// scrolls, resizes or resets, so every idle frame would look like news.
+    pub output_tick: u64,
     /// Incremented on `^G`; the UI flashes the tab when it changes.
     pub bell: u64,
     pub title: String,
@@ -485,6 +492,14 @@ pub struct Emulator {
     /// Bumped whenever `cwd` changes, so the UI can tell "no report yet" from
     /// "the directory has not changed" without holding a copy of the string.
     pub cwd_tick: u64,
+    /// Whether this shell has sent a directory report at all.
+    ///
+    /// Separate from `cwd_tick`, which `reset_screen` also advances: a reconnected
+    /// shell starts blank, and the old screen's report must not make the UI
+    /// believe the new shell reports its directory. Reading `cwd_tick > 0` for
+    /// this was what turned the `/proc` fallback off for good after a reconnect,
+    /// so follow-the-terminal appeared to stop working.
+    pub cwd_reported: bool,
     base: PaletteRgb,
     colors: ServerColors,
     /// When each row of the buffer was written, oldest first.
@@ -508,6 +523,7 @@ impl Emulator {
             scanner: QueryScanner::default(),
             charsets: CharsetFilter::default(),
             version: 0,
+            output_tick: 0,
             bell: 0,
             title: String::new(),
             scroll_offset: 0,
@@ -515,6 +531,7 @@ impl Emulator {
             clipboard_request: None,
             cwd: None,
             cwd_tick: 0,
+            cwd_reported: false,
             base: PaletteRgb {
                 foreground: [0xd5, 0xd8, 0xdc],
                 background: [0x14, 0x17, 0x1a],
@@ -545,6 +562,10 @@ impl Emulator {
         self.parser.process(&bytes);
         self.stamp_rows(&bytes);
         self.take_callbacks();
+        // Server output arrived, so a tab sitting in the background has
+        // something new to look at. Only this path bumps the count: a resize,
+        // a scroll or a reset is not news from the shell.
+        self.output_tick = self.output_tick.wrapping_add(1);
         if queries.is_empty() {
             self.version += 1;
             return Vec::new();
@@ -626,6 +647,7 @@ impl Emulator {
             if self.cwd.as_deref() != Some(path.as_str()) {
                 self.cwd = Some(path);
                 self.cwd_tick += 1;
+                self.cwd_reported = true;
             }
         }
         let colors = std::mem::take(&mut cb.colors);
@@ -651,6 +673,9 @@ impl Emulator {
         self.clipboard_request = None;
         self.cwd = None;
         self.cwd_tick += 1;
+        // The new shell has not said anything yet: the `/proc` fallback has to
+        // run again, or follow-the-terminal stays dead after a reconnect.
+        self.cwd_reported = false;
         self.title.clear();
         self.bell = 0;
         self.colors = ServerColors::default();
@@ -945,6 +970,87 @@ impl Emulator {
         out
     }
 
+    /// The whole row `row` spans, for a triple click.
+    ///
+    /// The end is the last column that still has text on it, so copying a line
+    /// does not drag a screenful of trailing blanks into the clipboard. A row
+    /// that is entirely blank still selects the column that was clicked, which
+    /// is what the pointer said it wanted.
+    pub fn line_bounds(&self, row: u16, col: u16) -> ((u16, u16), (u16, u16)) {
+        let cols = self.parser.screen().size().1;
+        let mut end = col.min(cols.saturating_sub(1));
+        for column in 0..cols {
+            if self
+                .parser
+                .screen()
+                .cell(row, column)
+                .is_some_and(|cell| !cell.contents().trim().is_empty())
+            {
+                end = end.max(column);
+            }
+        }
+        ((row, 0), (row, end))
+    }
+
+    /// The word the given cell sits in, for a double click.
+    ///
+    /// A "word" is what a shell would treat as one: everything that is not a
+    /// blank or one of the characters that separates arguments. That keeps
+    /// `cd /var/log` selectable as `/var/log` in one gesture, which is the
+    /// common case in a terminal.
+    pub fn word_bounds(&self, row: u16, col: u16) -> ((u16, u16), (u16, u16)) {
+        let cols = self.parser.screen().size().1;
+        let at = |column: u16| -> Option<char> {
+            self.parser
+                .screen()
+                .cell(row, column)
+                .and_then(|cell| cell.contents().chars().next())
+        };
+        let col = col.min(cols.saturating_sub(1));
+        // A click on a blank selects the run of blanks, the way every editor
+        // does, instead of jumping to a neighbour the user did not aim at.
+        let class = at(col).map_or(1, word_class);
+        let mut start = col;
+        while start > 0 && at(start - 1).is_some_and(|ch| word_class(ch) == class) {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < cols && at(end + 1).is_some_and(|ch| word_class(ch) == class) {
+            end += 1;
+        }
+        ((row, start), (row, end))
+    }
+
+    /// The text the shell has echoed between `origin` and the caret.
+    ///
+    /// This is how the typed-line model is corrected when Enter is pressed: a
+    /// Tab completion rewrites the line on the far side of the wire, so the
+    /// widget's own buffer still says `kvi` while the shell has `kvirsh` on
+    /// screen. `origin` is the cursor position captured when the line was
+    /// empty, which is the end of the prompt.
+    ///
+    /// Returns `None` when the answer cannot be trusted: the origin is below
+    /// the caret (the screen scrolled or was redrawn), or the rows it spans are
+    /// not the same logical line.
+    pub fn typed_since(&self, origin: (u16, u16)) -> Option<String> {
+        let (row, col) = self.cursor();
+        let (_, cols) = self.parser.screen().size();
+        if origin.0 > row || origin.0 >= self.parser.screen().size().0 {
+            return None;
+        }
+        let mut out = String::new();
+        for current in origin.0..=row {
+            let from = if current == origin.0 { origin.1.min(cols) } else { 0 };
+            let to = if current == row { col.min(cols) } else { cols };
+            for column in from..to {
+                if let Some(cell) = self.parser.screen().cell(current, column) {
+                    out.push_str(cell.contents());
+                }
+            }
+        }
+        Some(out.trim_end().to_string())
+    }
+
     pub fn cursor(&self) -> (u16, u16) {
         self.parser.screen().cursor_position()
     }
@@ -1000,6 +1106,25 @@ fn stamped_line(line: &str, at: Option<std::time::SystemTime>) -> String {
         }
         // A blank row keeps its blank: a stamp on an empty line is noise.
         _ => line.to_string(),
+    }
+}
+
+/// What kind of thing a character is, for double-click selection.
+///
+/// Whitespace and the characters a shell splits arguments on each form a run
+/// of their own; everything else - slashes, dots, dashes, quotes - is one
+/// "word", so `/var/log/syslog` and `--dry-run` select whole. A double click
+/// selects the run of whichever class it landed on.
+fn word_class(ch: char) -> u8 {
+    if ch.is_whitespace() {
+        1
+    } else if matches!(
+        ch,
+        '|' | '&' | ';' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'
+    ) {
+        2
+    } else {
+        0
     }
 }
 
@@ -1612,6 +1737,44 @@ mod colors {
         feed_osc(&mut emu, b"1337;RemoteHost=user@host");
         feed_osc(&mut emu, b"10;nosuchcolour");
         assert_eq!(emu.effective_palette(&base), base);
+    }
+
+    /// A double click takes the whole word, and a triple click the whole row.
+    ///
+    /// Before this a click could only ever select the one cell under the
+    /// pointer, so copying `/var/log/syslog` out of a shell meant dragging
+    /// across it exactly.
+    #[test]
+    fn a_word_and_a_row_select_their_own_bounds() {
+        let mut emu = Emulator::new(4, 40, 0);
+        emu.feed(b"[root@host ~]# cd /var/log/syslog\r\n");
+        // "cd" starts at column 15 of the first row.
+        let (start, end) = emu.word_bounds(0, 16);
+        assert_eq!(start, (0, 15), "the word starts at the 'c'");
+        assert_eq!(end, (0, 16), "and ends at the 'd'");
+        assert_eq!(emu.text_between(start, end), "cd");
+
+        // The path is one word: the separators inside it do not split it.
+        let (start, end) = emu.word_bounds(0, 20);
+        assert_eq!(emu.text_between(start, end), "/var/log/syslog");
+
+        // A click on a blank selects the run of blanks, not the word beside it.
+        let (start, end) = emu.word_bounds(0, 17);
+        assert_eq!(start, (0, 17));
+        assert_eq!(end, (0, 17), "one blank, one cell");
+
+        // The whole row ends at its last character, not at the screen edge.
+        let (start, end) = emu.line_bounds(0, 5);
+        assert_eq!(start, (0, 0));
+        assert_eq!(end, (0, 32), "the last column with text on it");
+        assert_eq!(
+            emu.text_between(start, end),
+            "[root@host ~]# cd /var/log/syslog"
+        );
+
+        // The second row is blank: the row is the cell that was clicked.
+        let (start, end) = emu.line_bounds(1, 7);
+        assert_eq!((start, end), ((1, 0), (1, 7)));
     }
 
     #[test]

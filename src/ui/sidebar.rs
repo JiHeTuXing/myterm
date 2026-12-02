@@ -15,6 +15,8 @@ use crate::util::fuzzy_match;
 pub struct Actions {
     /// Move the session sidebar to the opposite side of the window.
     pub swap_side: bool,
+    /// Hide the sidebar from its own header button.
+    pub hide: bool,
     pub connect: Vec<usize>,
     pub edit: Option<usize>,
     pub delete: Option<usize>,
@@ -137,6 +139,15 @@ impl Sidebar {
                     .color(ui.visuals().text_color()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The panel's own switch, next to the panel it hides. It used
+                // to live in the tab strip, which put it on the far side of the
+                // window whenever the list was docked on the right.
+                if theme::ghost(ui, "\u{2630}")
+                    .on_hover_text(t!("Hide the session list"))
+                    .clicked()
+                {
+                    actions.hide = true;
+                }
                 if theme::ghost(ui, "\u{21c4}")
                     .on_hover_text(t!("Move this panel to the other side"))
                     .clicked()

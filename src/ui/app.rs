@@ -229,6 +229,14 @@ pub struct Tab {
     /// session, say - still wants the list. Remembered with the tab, so
     /// switching back restores what that tab looked like.
     pub show_sidebar: bool,
+    /// The highest server-output counter this tab has already shown.
+    ///
+    /// A tab in the background keeps reading its shell, and the user has no way
+    /// to know that the long build they started has printed something. The tab
+    /// strip compares the view's counter with this one and marks the tab until
+    /// it is looked at, which is what makes "switch away, come back when it is
+    /// done" workable.
+    seen_output: u64,
 }
 
 /// What the find bar is looking for, and which match it is standing on.
@@ -336,6 +344,29 @@ impl Tab {
         self.browser
             .as_ref()
             .is_some_and(|browser| browser.follow_cwd)
+    }
+
+    /// The highest server-output counter across this tab's views.
+    ///
+    /// A split tab has one shell per view, and a background view printing a
+    /// build log is as much news as the focused one.
+    fn output_mark(&self) -> u64 {
+        self.panes
+            .iter()
+            .map(|pane| pane.emu.lock().unwrap().output_tick)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether this tab has printed something since the user last looked at it.
+    fn has_news(&self) -> bool {
+        self.output_mark() > self.seen_output
+    }
+
+    /// Take note of everything the tab has printed so far.
+    fn mark_seen(&mut self) {
+        let mark = self.output_mark();
+        self.seen_output = mark;
     }
 
     /// Replace one leaf of the split tree, wherever it sits.
@@ -907,6 +938,9 @@ impl App {
             // the tab keeps its own, so hiding the list for one session does
             // not hide it for the next.
             show_sidebar: show_sidebar_default,
+            // A fresh tab has shown nothing yet, so whatever its shell prints
+            // from now on counts as news once the tab is in the background.
+            seen_output: 0,
             session,
         };
         self.tabs.push(tab);
@@ -2443,6 +2477,17 @@ impl eframe::App for App {
         if self.queue.active() > 0 && !self.show_transfers {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // The same for a docked browser's own transfers: the frame that notices
+        // a finished upload is the one that re-reads the folder, so without a
+        // repaint while one is in flight the new file did not appear until the
+        // user clicked something.
+        if self.tabs.iter().any(|tab| {
+            tab.browser
+                .as_ref()
+                .is_some_and(Browser::has_active_jobs)
+        }) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         // A session that is supposed to be running is worth another look even
         // while nobody types: a peer that dies outright can leave the shell
         // waiting for a message that will never arrive, and nothing else would
@@ -2476,6 +2521,14 @@ impl eframe::App for App {
         self.sync_config(&ctx);
         self.record_window_size(&ctx);
         self.tick_blink(&ctx);
+
+        // The active tab is the one being looked at, whichever way the user got
+        // there - a click, a shortcut, a close. Marking it here means the tab
+        // strip never shows a "new output" mark on the tab on screen, and the
+        // mark survives only for tabs genuinely in the background.
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.mark_seen();
+        }
 
         // Only a modal that is really blocking takes the keyboard. An error
         // notice is a message, not a lockout: gating shortcuts on it meant one
@@ -3074,6 +3127,16 @@ impl App {
         }
         let bindings = self.bindings();
         let mut found = Vec::new();
+        // The chord that was taken, so the `Text` event it also produced can be
+        // dropped with it.
+        //
+        // egui-winit emits `Text` for alt chords too, and by the time the
+        // terminal reads the event list the shortcut has already been removed -
+        // leaving a bare `Text("[")` whose modifier state is no longer in
+        // `i.modifiers`. The terminal's own alt filter therefore never saw it,
+        // and every tab switch still typed a bracket into the shell (and into
+        // the command history). The two events are one press; both go.
+        let mut taken_text: Vec<char> = Vec::new();
         ctx.input_mut(|i| {
             let mut index = 0;
             while index < i.events.len() {
@@ -3090,11 +3153,30 @@ impl App {
                     _ => None,
                 };
                 if let Some(shortcut) = hit {
+                    if let egui::Event::Key {
+                        key, modifiers, ..
+                    } = &i.events[index]
+                    {
+                        if modifiers.alt || modifiers.ctrl || modifiers.command {
+                            if let Some(ch) = crate::ui::terminal::printable_of(*key) {
+                                taken_text.push(ch);
+                            }
+                        }
+                    }
                     found.push(shortcut);
                     i.events.remove(index);
                 } else {
                     index += 1;
                 }
+            }
+            if !taken_text.is_empty() {
+                i.events.retain(|event| match event {
+                    egui::Event::Text(text) => {
+                        !(text.chars().count() == 1
+                            && taken_text.contains(&text.chars().next().unwrap_or('\0')))
+                    }
+                    _ => true,
+                });
             }
         });
         found
@@ -3543,6 +3625,8 @@ impl App {
         if index < self.tabs.len() {
             self.active = index;
             self.tabs[index].pane_mut().view.want_focus = true;
+            // Looking at a tab is what clears its "something new" mark.
+            self.tabs[index].mark_seen();
         }
     }
 
@@ -3550,6 +3634,9 @@ impl App {
         if actions.swap_side {
             self.store.config.sidebar_on_right = !self.store.config.sidebar_on_right;
             self.dirty = true;
+        }
+        if actions.hide {
+            self.toggle_sidebar();
         }
         for index in actions.connect {
             if let Some(session) = self.store.sessions.get(index).cloned() {
@@ -4364,18 +4451,14 @@ impl App {
                             // shape every desktop uses for a sidebar. It acts
                             // on the tab in front, so a wide session and a
                             // narrow one can sit side by side.
-                            let glyph = if self.sidebar_visible() {
-                                "\u{2630}"
-                            } else {
-                                "\u{2261}"
-                            };
-                            let hint = if self.sidebar_visible() {
-                                t!("Hide the session list")
-                            } else {
-                                t!("Show the session list")
-                            };
-                            if theme::ghost(ui, glyph)
-                                .on_hover_text(hint)
+                            //
+                            // Only while the list is hidden. When it is open it
+                            // carries the same switch in its own header, where
+                            // the panel it hides is, and a second one in the tab
+                            // strip sat on the wrong side of the window for a
+                            // list docked on the right - the user's complaint.
+                            if !self.sidebar_visible() && theme::ghost(ui, "\u{2261}")
+                                .on_hover_text(t!("Show the session list"))
                                 .clicked()
                             {
                                 sidebar_toggle = true;
@@ -4393,8 +4476,20 @@ impl App {
                                     Status::Closed(_) => idle,
                                 };
                                 let views = tab.panes.len();
-                                let (response, close_button) =
-                                    tab_button(ui, &label, dot, index == self.active, index, views);
+                                // A tab nobody is looking at that has printed
+                                // something is marked, so a long build can be
+                                // left running in the background without the
+                                // user having to check it.
+                                let news = index != self.active && tab.has_news();
+                                let (response, close_button) = tab_button(
+                                    ui,
+                                    &label,
+                                    dot,
+                                    index == self.active,
+                                    index,
+                                    views,
+                                    news,
+                                );
                                 if close_button.clicked() {
                                     menu_action = Some((index, TabMenuAction::CloseTabHere));
                                 } else if response.clicked() {
@@ -5134,6 +5229,8 @@ impl App {
         let mut swap_side = false;
         // Applied after the borrow of `self.tabs` ends, like `follow_change`.
         let mut connect_now = false;
+        // The dock's own collapse button, handled once the borrow has ended.
+        let mut hide_browser = false;
         if let Some(browser) = self.ensure_browser(index) {
             if conn.is_none() {
                 let (muted, accent) = (theme::muted(ui), theme::accent(ui));
@@ -5176,6 +5273,10 @@ impl App {
                 browser.swap_side = false;
                 swap_side = true;
             }
+            if browser.hide_requested {
+                browser.hide_requested = false;
+                hide_browser = true;
+            }
             // Turning follow mode on means "always follow", so it is recorded
             // rather than kept in this pane: the next tab and the next run both
             // start following.
@@ -5187,6 +5288,11 @@ impl App {
         if swap_side {
             self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
             self.dirty = true;
+        }
+        if hide_browser {
+            // `toggle_browser_for` also records the preference, so the panel
+            // does not spring back open on the next frame.
+            self.toggle_browser_for(index);
         }
         if let Some(following) = follow_change {
             // Tabs already open follow along, so the switch means the same
@@ -5242,9 +5348,9 @@ impl App {
     /// says which shell the file pane should track.
     fn follow_cwd_tick(&mut self, index: usize) {
         let pane = self.tabs[index].focused;
-        let (osc7_cwd, osc7_tick) = {
+        let (osc7_cwd, osc7_reported) = {
             let emu = self.tabs[index].panes[pane].emu.lock().unwrap();
-            (emu.cwd.clone(), emu.cwd_tick)
+            (emu.cwd.clone(), emu.cwd_reported)
         };
         let running = self.tabs[index].panes[pane]
             .status
@@ -5253,7 +5359,13 @@ impl App {
             .is_live();
         // Shells that never send OSC 7 are still followed: poll /proc over the
         // same connection every two seconds while follow mode is on.
-        let wants_probe = osc7_tick == 0
+        //
+        // The question is "has this shell reported a directory", not "has the
+        // tick moved". A reconnect resets the screen and advances the tick, so
+        // the old test switched the fallback off for good at exactly the moment
+        // it was needed again - follow-the-terminal stayed dead after the user
+        // reconnected.
+        let wants_probe = !osc7_reported
             && running
             && self.tabs[index].show_browser
             && self.tabs[index].follow_cwd_enabled();
@@ -5261,7 +5373,7 @@ impl App {
             self.poll_probed_cwd(index, pane);
         }
         let cwd = osc7_cwd.or_else(|| self.tabs[index].panes[pane].probed_cwd.clone());
-        let reported = osc7_tick > 0 || self.tabs[index].panes[pane].probed_cwd.is_some();
+        let reported = osc7_reported || self.tabs[index].panes[pane].probed_cwd.is_some();
 
         // Whether the directory is new is the browser's business: it remembers
         // the last one it walked to, so a still shell does not re-list its
@@ -5635,6 +5747,7 @@ fn tab_button(
     selected: bool,
     index: usize,
     views: usize,
+    news: bool,
 ) -> (Response, Response) {
     let v = ui.visuals();
     let (raised, hover, accent, muted, text) = (
@@ -5703,6 +5816,19 @@ fn tab_button(
             badge,
             FontId::proportional(9.5),
             muted,
+        );
+    }
+    // Output arrived while the user was looking somewhere else: the tab is
+    // tinted and carries a dot, so a build left running is visible without
+    // opening it. The tint is the accent at low alpha, which reads on both the
+    // light and the dark looks.
+    if news {
+        let tint = accent.gamma_multiply(0.16);
+        ui.painter().rect_filled(rect.shrink(1.0), top, tint);
+        ui.painter().circle_filled(
+            Pos2::new(rect.right() - 30.0, rect.top() + 6.0),
+            3.0,
+            accent,
         );
     }
     if lit || selected {
@@ -7128,6 +7254,101 @@ mod tests {
     }
 
 
+    /// A background tab that printed something is marked; looking at it clears
+    /// the mark, and a tab that has printed nothing is never marked.
+    ///
+    /// The reported complaint was that a long-running command in one tab
+    /// produced output while the user was in another, with nothing on screen to
+    /// say so.
+    #[test]
+    fn a_background_tab_with_new_output_is_marked_until_it_is_looked_at() {
+        let (mut app, _dir) = test_app();
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.2".into();
+        app.new_tab(seeded);
+        app.active = 1;
+        app.tabs[1].mark_seen();
+
+        // Nothing has been printed anywhere: no mark.
+        assert!(!app.tabs[0].has_news(), "a quiet tab is not news");
+        assert!(!app.tabs[1].has_news(), "the tab on screen is not news");
+
+        // The background tab's shell prints something.
+        app.tabs[0].emu.lock().unwrap().feed(b"build finished\r\n");
+        assert!(app.tabs[0].has_news(), "output in the background is news");
+        assert!(!app.tabs[1].has_news(), "the other tab stayed quiet");
+
+        // Looking at it clears the mark.
+        app.tabs[0].mark_seen();
+        assert!(!app.tabs[0].has_news(), "the mark clears when it is read");
+
+        // A resize or a scroll is not output: the counter only follows the
+        // shell, so an idle tab does not stay marked forever.
+        app.tabs[0].emu.lock().unwrap().resize(30, 100);
+        assert!(!app.tabs[0].has_news(), "a resize is not news");
+    }
+
+    /// Follow-the-terminal recovers after a reconnect.
+    ///
+    /// `reset_screen` advances `cwd_tick`, and the follow logic used to read
+    /// that tick as "the shell reports its directory" - so the `/proc` fallback
+    /// switched itself off for good the moment the user reconnected, which is
+    /// exactly what the user reported after restarting the server.
+    ///
+    /// The probe is observed through `probed_at`, which `poll_probed_cwd` sets
+    /// before it needs a connection: with no transport the probe cannot run, but
+    /// the decision to ask has still been made.
+    #[test]
+    fn follow_the_terminal_survives_a_reconnect() {
+        let (mut app, _dir) = test_app();
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        // A fresh shell has reported nothing, so the fallback is due.
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_some(),
+            "a shell that has not reported a directory must be probed"
+        );
+
+        // The first shell reports its directory; the fallback stands down.
+        {
+            let mut emu = app.tabs[0].panes[0].emu.lock().unwrap();
+            emu.feed(b"\x1b]7;file://host/home/user\x07");
+            assert!(emu.cwd_reported);
+        }
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_none(),
+            "a reporting shell is not probed over /proc"
+        );
+
+        // Reconnecting resets the screen. The new shell has said nothing yet,
+        // so the fallback has to be due again - this is what the tick-based
+        // test got wrong, because the reset also advances the tick.
+        {
+            let mut emu = app.tabs[0].panes[0].emu.lock().unwrap();
+            emu.reset_screen(24, 80, 1000);
+            assert_eq!(emu.cwd_tick, 2, "the reset still advances the tick");
+            assert!(!emu.cwd_reported, "the new shell has reported nothing");
+        }
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_some(),
+            "after a reconnect the fallback must run again"
+        );
+    }
+
     /// Follow-the-terminal is a setting, not a per-pane flag: turning it on in
     /// one tab records it, so the next tab and the next run start following.
     #[test]
@@ -7408,11 +7629,63 @@ mod tests {
         (app, dir)
     }
 
+    /// Taking a chord also takes the character it produced.
+    ///
+    /// egui-winit emits `Text` for alt chords, and the shortcut reader removes
+    /// the `Key` before the terminal sees the list. What was left was a bare
+    /// `Text("[")` with no modifier state attached - so `Alt+[` switched tabs
+    /// *and* typed a bracket into the shell, and the bracket ended up in the
+    /// command history. Both events belong to one press; both must go.
+    #[test]
+    fn a_taken_shortcut_drops_the_text_it_produced() {
+        use egui::Event;
+        let (app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let key = |key: egui::Key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        ctx.begin_pass(egui::RawInput {
+            events: vec![
+                key(egui::Key::OpenBracket, alt),
+                Event::Text("[".into()),
+                // A plain bracket typed by the user must survive.
+                Event::Text("x".into()),
+            ],
+            ..Default::default()
+        });
+        let taken = app.take_shortcuts(&ctx);
+        assert!(!taken.is_empty(), "the chord itself was taken");
+        let left = ctx.input(|i| i.events.clone());
+        assert!(
+            !left
+                .iter()
+                .any(|event| matches!(event, Event::Text(text) if text == "[")),
+            "the bracket the chord produced must be dropped too"
+        );
+        assert!(
+            left.iter()
+                .any(|event| matches!(event, Event::Text(text) if text == "x")),
+            "typing that is not a chord still reaches the terminal"
+        );
+        // egui hands back a texture delta with every pass; a test that drops it
+        // on the floor trips an assertion inside epaint.
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+    }
+
     /// The `ssh` line a tab copies must reach the same host as the session
     /// without carrying the password or the key's contents along.
     #[test]
-    fn copying_a_connection_describes_the_session_and_nothing_private() {
-        use super::*;
+    fn copying_a_connection_describes_the_session_and_nothing_private() {        use super::*;
         let mut session = Session::new(Protocol::Ssh);
         session.username = "deploy".into();
         session.host = "10.0.0.4".into();

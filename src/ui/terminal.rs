@@ -92,6 +92,20 @@ pub struct State {
     /// would mean knowing where the prompt ended. Keeping our own copy is what
     /// makes a suggestion drop-down possible at all.
     pub line: String,
+    /// Where the caret sat while this line was still empty.
+    ///
+    /// `(row, column, cols)` - the column and the grid width are both needed,
+    /// because a line longer than the screen wraps and the rows above the caret
+    /// are part of it. This is what makes a Tab completion visible: the shell
+    /// rewrites the line on the far side of the wire, so `line` still says
+    /// `kvi` while the screen shows `kvirsh`. At Enter the screen is read from
+    /// here and the buffer is corrected, so the history gets the command that
+    /// actually ran.
+    line_origin: Option<(u16, u16, u16)>,
+    /// The current line holds pasted text, which nobody typed and which is not
+    /// filed as a command. A paste is how a certificate or a here-document body
+    /// arrives, and those used to fill the history.
+    pasted: bool,
     /// The history the drop-down reads, shared by every session.
     pub history: Option<std::sync::Arc<Mutex<crate::history::History>>>,
     /// Whether the drop-down may open at all; the history is recorded either
@@ -136,6 +150,8 @@ impl Default for State {
             ime: Composition::default(),
             guesses: Guesses::default(),
             line: String::new(),
+            line_origin: None,
+            pasted: false,
             history: None,
             // Suggesting is the default; the setting turns it off.
             suggest: true,
@@ -391,9 +407,21 @@ fn mods_of(m: &Modifiers) -> Mods {
 /// disagree with what is on screen; the caller checks that before showing
 /// anything, so a disagreement costs a suggestion rather than sending the wrong
 /// command.
-fn track_line(st: &mut State, event: &egui::Event) {
+///
+/// The buffer is only ever an estimate. When Enter is pressed the screen is the
+/// authority: see [`commit_line`].
+fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mutex<Emulator>>) {
     match event {
+        // A `Text` produced while Ctrl or Alt is held is the side effect of a
+        // chord, not typing. `Alt+[` switches tabs and also emits `Text("[")`;
+        // recording that bracket is what put `[` and `]` into the history.
+        egui::Event::Text(text) if held.ctrl || held.alt => {
+            let _ = text;
+        }
         egui::Event::Text(text) => {
+            if st.line_origin.is_none() && !text.is_empty() {
+                st.line_origin = caret_origin(emu);
+            }
             for ch in text.chars() {
                 if !ch.is_control() {
                     st.line.push(ch);
@@ -408,44 +436,110 @@ fn track_line(st: &mut State, event: &egui::Event) {
         } => {
             let ctrl = modifiers.ctrl || modifiers.command;
             match key {
-                egui::Key::Enter => {
-                    // The shell has the line now; the next one starts empty.
-                    // When it ran is recorded by the emulator, one time per
-                    // row, so nothing extra is kept here.
-                    if let Some(history) = &st.history {
-                        let line = st.line.clone();
-                        if !line.trim().is_empty() {
-                            history.lock().unwrap().push(&line);
-                        }
-                    }
-                    st.line.clear();
-                    st.suggesting = false;
-                    st.pick = 0;
-                    st.pick_moved = false;
-                }
+                egui::Key::Enter => commit_line(st, emu),
                 egui::Key::Backspace => {
                     st.line.pop();
+                    if st.line.is_empty() {
+                        st.line_origin = None;
+                        st.pasted = false;
+                    }
                 }
                 // Ctrl+C and Ctrl+U both throw the line away in every shell
                 // worth the name.
                 _ if ctrl && matches!(key, egui::Key::C | egui::Key::U) => {
                     st.line.clear();
+                    st.line_origin = None;
+                    st.pasted = false;
                     st.suggesting = false;
                     st.pick = 0;
                     st.pick_moved = false;
+                }
+                // The shell's line editor moves the caret, and this buffer does
+                // not follow it. Dropping the origin makes the next Enter read
+                // the whole visible row instead of trusting a stale start, and
+                // costs only a suggestion until the line is retyped.
+                egui::Key::ArrowLeft
+                | egui::Key::ArrowRight
+                | egui::Key::Home
+                | egui::Key::End => {
+                    st.line_origin = None;
                 }
                 _ => {}
             }
         }
         egui::Event::Paste(text) => {
-            // A pasted multi-line block ends in a command as surely as Enter
-            // does, but splitting it here would need the shell's own quoting
-            // rules; only a single line is followed.
+            // A paste is not typing: a certificate, a here-document body or a
+            // block copied from a web page arrives this way, and none of them
+            // is a command the user will type again. The line is still
+            // followed so a later Enter clears it, but it is marked and never
+            // filed in the history.
+            st.pasted = true;
             if !text.contains('\n') {
+                if st.line_origin.is_none() && !text.is_empty() {
+                    st.line_origin = caret_origin(emu);
+                }
                 st.line.push_str(text);
             }
         }
         _ => {}
+    }
+}
+
+/// Where the caret is now, with the grid width, for [`Emulator::typed_since`].
+fn caret_origin(emu: &Arc<Mutex<Emulator>>) -> Option<(u16, u16, u16)> {
+    let term = emu.lock().unwrap();
+    let (row, col) = term.cursor();
+    let (_, cols) = term.size();
+    Some((row, col, cols))
+}
+
+/// File the finished line and clear the buffer.
+///
+/// The buffer is only an estimate of what the shell's line editor holds - a Tab
+/// completion rewrites the line without telling us - so at Enter the screen is
+/// read back from where the line started. That is what turns `kvi` followed by
+/// `<Tab>` into `kvirsh` in the history instead of the fragment that was typed.
+fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
+    let typed = std::mem::take(&mut st.line);
+    let pasted = std::mem::replace(&mut st.pasted, false);
+    let origin = st.line_origin.take();
+    st.suggesting = false;
+    st.pick = 0;
+    st.pick_moved = false;
+    if pasted {
+        return;
+    }
+    let term = emu.lock().unwrap();
+    // The screen answers with everything from the origin to the caret, prompt
+    // included; the origin was taken at the prompt's end, so what comes back is
+    // the command as the shell has it - Tab completion included. The buffer's
+    // own text is the prefix of it (the shell may have rewritten the tail), so
+    // a screen that does not start with it is a screen this cannot explain and
+    // the buffer is the safer answer.
+    let seen = origin
+        .and_then(|(row, col, cols)| {
+            // A resize between the two moments makes the columns meaningless.
+            let (_, now_cols) = term.size();
+            (now_cols == cols).then_some((row, col))
+        })
+        .and_then(|origin| term.typed_since(origin))
+        .unwrap_or_default();
+    // The screen only wins when it carries everything the buffer holds and
+    // more: that is a completion having appended to the line. An empty or
+    // shorter answer means the echo has not arrived yet, or the shell redrew -
+    // the buffer is then the only account of what was typed, and dropping the
+    // command would be worse than recording a stale fragment.
+    let line = if seen.starts_with(typed.as_str()) {
+        seen
+    } else {
+        typed
+    };
+    drop(term);
+    let Some(history) = &st.history else {
+        return;
+    };
+    if !line.trim().is_empty() {
+        history.lock().unwrap().push(&line);
     }
 }
 
@@ -1203,6 +1297,7 @@ pub fn show(
                 let _ = button;
             }
         } else if let Some(sel) = st.selection.take() {
+            let sel = widen(emu, sel, &pointer);
             if sel.is_empty() {
                 // A plain click: clear the old selection.
             } else {
@@ -1222,36 +1317,37 @@ pub fn show(
     // ---- wheel ----------------------------------------------------------
     let hovered = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
     if hovered {
-        let scroll = ui.input(|i| i.smooth_scroll_delta).y;
-        if scroll.abs() > 1.0 {
-            // Ctrl turns the wheel into a font size control, the gesture every
-            // browser and editor uses. Without the modifier the wheel is
-            // scrollback. Ctrl rather than Alt because Alt+wheel belongs to the
-            // program in the terminal - vim, tmux and less all bind it - while
-            // Ctrl+wheel is already the zoom key everywhere else on the desktop.
-            if ui.input(|i| i.modifiers.ctrl) {
-                // One point per notch, read from the wheel events themselves.
-                // `smooth_scroll_delta` carries inertia, so a single flick fed
-                // this branch for several frames and took the font from 14 to
-                // 35 points in one gesture.
-                let notches: i32 = ui.input(|i| {
-                    i.events
-                        .iter()
-                        .filter_map(|event| match event {
-                            egui::Event::MouseWheel { delta, .. } => {
-                                Some(delta.y.signum() as i32)
-                            }
-                            _ => None,
-                        })
-                        .sum()
-                });
-                out.zoom += notches;
-            } else {
-                let lines = (scroll / style.grid.cell.y).trunc() as isize;
-                if lines != 0 {
-                    emu.lock().unwrap().scroll(lines);
-                    ui.ctx().request_repaint();
+        // The wheel is read from the raw events, not from `smooth_scroll_delta`.
+        //
+        // egui treats ctrl+wheel as a zoom gesture and moves it out of
+        // `smooth_scroll_delta` into `zoom_factor_delta` - so with Ctrl held the
+        // scroll delta is exactly zero, and a terminal asking for it saw nothing
+        // at all. Ctrl+wheel was reported dead for that reason. The raw events
+        // are still in `i.events`, so the notches are counted there.
+        let (notches, ctrl) = ui.input(|i| {
+            let mut notches = 0i32;
+            for event in &i.events {
+                if let egui::Event::MouseWheel { delta, .. } = event {
+                    notches += delta.y.signum() as i32;
                 }
+            }
+            (notches, i.modifiers.ctrl)
+        });
+        let scroll = ui.input(|i| i.smooth_scroll_delta).y;
+        // Ctrl turns the wheel into a font size control, the gesture every
+        // browser and editor uses. Without the modifier the wheel is
+        // scrollback. Ctrl rather than Alt because Alt+wheel belongs to the
+        // program in the terminal - vim, tmux and less all bind it - while
+        // Ctrl+wheel is already the zoom key everywhere else on the desktop.
+        if ctrl {
+            // One point per notch. Inertia would otherwise feed this branch for
+            // several frames and take the font from 14 to 35 points in a flick.
+            out.zoom += notches;
+        } else if scroll.abs() > 1.0 {
+            let lines = (scroll / style.grid.cell.y).trunc() as isize;
+            if lines != 0 {
+                emu.lock().unwrap().scroll(lines);
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1597,6 +1693,26 @@ pub fn fit(available: Vec2, cell: Vec2) -> (u16, u16) {
     (cols, rows)
 }
 
+/// Widen a fresh selection for a double or triple click.
+///
+/// egui reports both on the *release*, by which time the press has already put
+/// a single cell in `sel`. A double click takes the word under it and a triple
+/// click the whole row; anything else keeps the drag's own bounds.
+///
+/// Kept as a free function so the gesture can be tested without synthesising
+/// pointer timing: egui decides double/triple from its own click history, which
+/// a test cannot set up from raw events.
+fn widen(emu: &Arc<Mutex<Emulator>>, sel: Selection, pointer: &egui::PointerState) -> Selection {
+    let (start, end) = if pointer.button_triple_clicked(egui::PointerButton::Primary) {
+        emu.lock().unwrap().line_bounds(sel.end.0, sel.end.1)
+    } else if pointer.button_double_clicked(egui::PointerButton::Primary) {
+        emu.lock().unwrap().word_bounds(sel.end.0, sel.end.1)
+    } else {
+        (sel.start, sel.end)
+    };
+    Selection { start, end }
+}
+
 /// Grid coordinates of a pixel position.
 fn cell_at(rect: Rect, cell: Vec2, pos: Pos2) -> Option<(u16, u16)> {
     if !rect.contains(pos) || cell.x <= 0.0 || cell.y <= 0.0 {
@@ -1892,7 +2008,18 @@ fn keyboard_events(
         if st.suggesting && take_suggestion_key(st, &event) {
             continue;
         }
-        track_line(st, &event);
+        // A program on the alternate screen (vim, less, top) owns the grid and
+        // its own input; whatever is typed there is not a command line, so the
+        // buffer is neither followed nor filed. Without this, quitting vim with
+        // `:wq` put `:wq` in the shell history.
+        if state.alternate_screen {
+            st.line.clear();
+            st.line_origin = None;
+            st.pasted = false;
+            st.suggesting = false;
+        } else {
+            track_line(st, &event, held, emu);
+        }
         match event {
             egui::Event::Ime(event) => match event {
                 egui::ImeEvent::Preedit {
@@ -2042,7 +2169,7 @@ fn map_key(key: egui::Key, mods: Mods, text_seen: bool, encoder: &InputEncoder) 
 }
 
 /// The unshifted character a key produces, used for Ctrl/Alt chords only.
-fn printable_of(key: egui::Key) -> Option<char> {
+pub fn printable_of(key: egui::Key) -> Option<char> {
     use egui::Key as K;
     let letter = match key {
         K::A => 'a',
@@ -2112,11 +2239,12 @@ mod tests {
     #[test]
     fn the_typed_line_is_followed_until_enter() {
         let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
         let mut st = State::default();
         st.history = Some(history.clone());
 
         for ch in "ls -l".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
         assert_eq!(st.line, "ls -l");
 
@@ -2130,11 +2258,18 @@ mod tests {
                 repeat: false,
                 modifiers: Modifiers::default(),
             },
+            Modifiers::default(),
+            &emu,
         );
         assert_eq!(st.line, "ls -");
 
         // Enter files it and clears the buffer.
-        track_line(&mut st, &key_event(egui::Key::Enter, Modifiers::default()));
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
         assert!(st.line.is_empty(), "the next line starts empty");
         assert_eq!(
             history.lock().unwrap().recent().next().map(String::as_str),
@@ -2143,29 +2278,170 @@ mod tests {
         );
     }
 
+    /// A chord's stray `Text` event is not typing.
+    ///
+    /// `Alt+[` switches tabs and, because egui-winit does not filter alt, also
+    /// emits `Text("[")`. The bracket reached the shell before this filter and
+    /// was recorded as the command line, so every tab switch put `[` in the
+    /// history.
+    #[test]
+    fn a_chord_does_not_enter_the_command_line() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let mut st = State::default();
+        st.history = Some(history.clone());
+
+        let alt = Modifiers { alt: true, ..Default::default() };
+        track_line(&mut st, &egui::Event::Text("[".into()), alt, &emu);
+        track_line(&mut st, &egui::Event::Text("]".into()), alt, &emu);
+        assert!(st.line.is_empty(), "the bracket never became a command line");
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(history.lock().unwrap().len(), 0, "nothing was recorded");
+
+        // Typing with shift held is still typing.
+        let shift = Modifiers { shift: true, ..Default::default() };
+        track_line(&mut st, &egui::Event::Text("A".into()), shift, &emu);
+        assert_eq!(st.line, "A");
+    }
+
+    /// A pasted line is followed but never filed: a certificate or a
+    /// here-document body is not a command the user will type again.
+    #[test]
+    fn a_pasted_line_is_not_recorded() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let mut st = State::default();
+        st.history = Some(history.clone());
+
+        track_line(
+            &mut st,
+            &egui::Event::Paste("-----BEGIN CERTIFICATE-----".into()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(st.line, "-----BEGIN CERTIFICATE-----");
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(history.lock().unwrap().len(), 0, "a paste is not a command");
+        assert!(st.line.is_empty(), "the next line still starts empty");
+
+        // Typing after the paste is a fresh line and is recorded normally.
+        for ch in "ls".chars() {
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+        }
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(history.lock().unwrap().len(), 1);
+    }
+
     /// Ctrl+C throws the line away without recording it, and a line holding
     /// only blanks is not worth keeping.
     #[test]
     fn a_cancelled_or_blank_line_is_not_recorded() {
         let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
         let mut st = State::default();
         st.history = Some(history.clone());
 
         for ch in "rm -rf /".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
         track_line(
             &mut st,
             &key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() }),
+            Modifiers::default(),
+            &emu,
         );
         assert!(st.line.is_empty(), "Ctrl+C clears the line");
         assert_eq!(history.lock().unwrap().len(), 0, "nothing was recorded");
 
         for ch in "   ".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()));
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
-        track_line(&mut st, &key_event(egui::Key::Enter, Modifiers::default()));
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
         assert_eq!(history.lock().unwrap().len(), 0, "blanks are not commands");
+    }
+
+    /// The line the history keeps is the one the shell ended up with.
+    ///
+    /// `kvi<Tab>` is completed by the shell to `kvirsh`, and the completion is
+    /// written on the far side of the wire: the widget's buffer still says
+    /// `kvi`. At Enter the screen is read from where the line started, so the
+    /// command that actually ran is what gets filed.
+    #[test]
+    fn a_completed_line_is_filed_as_the_shell_has_it() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(6, 40, 0)));
+        // The prompt is already on screen when the user starts typing, and the
+        // shell echoes what is typed, as a real one does.
+        emu.lock().unwrap().feed(b"[root@host ~]# ");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        let origin = caret_origin(&emu);
+        st.line_origin = origin;
+
+        for ch in "kvi".chars() {
+            emu.lock().unwrap().feed(ch.to_string().as_bytes());
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+        }
+        assert_eq!(st.line, "kvi");
+        // The shell completes and echoes the rest; the buffer knows nothing.
+        emu.lock().unwrap().feed(b"rsh");
+        assert_eq!(st.line, "kvi", "the model does not see the completion");
+
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(
+            history.lock().unwrap().recent().next().map(String::as_str),
+            Some("kvirsh"),
+            "the completed command, not the fragment that was typed"
+        );
+    }
+
+    /// With no echo at all - a shell that draws nothing, a screen that has
+    /// scrolled - the typed buffer is still what gets filed. Losing the command
+    /// because the screen could not confirm it would be worse.
+    #[test]
+    fn an_unconfirmed_line_falls_back_to_the_buffer() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(6, 40, 0)));
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        for ch in "uname -a".chars() {
+            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+        }
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Enter, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
+        assert_eq!(
+            history.lock().unwrap().recent().next().map(String::as_str),
+            Some("uname -a")
+        );
     }
 
     /// The arrow keys belong to the list only while it is open: with it shut,
@@ -3220,6 +3496,42 @@ mod tests {
             action: Some("Reconnect".to_string()),
             tone: Color32::YELLOW,
         }
+    }
+
+    /// A double click selects the word under it, and a triple click the row.
+    ///
+    /// egui reports both on the release and decides which one it is from its
+    /// own click history, which raw events cannot set up in a test. So the
+    /// widening is checked directly against [`widen`] - the one place a click
+    /// becomes a selection - plus the emulator bounds it asks for.
+    #[test]
+    fn a_double_click_takes_a_word_and_a_triple_click_a_row() {
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock()
+            .unwrap()
+            .feed(b"[root@host ~]# cd /var/log/syslog\r\n");
+        // The press put the click cell in place; the release widens it.
+        let click = Selection {
+            start: (0, 20),
+            end: (0, 20),
+        };
+        // No click history: the bounds the drag produced survive untouched.
+        assert_eq!(
+            widen(&emu, click, &egui::PointerState::default()),
+            click,
+            "a plain click keeps the cell it started on"
+        );
+
+        // What a double click selects: the word under the pointer, which is the
+        // whole path - not the single cell a plain click used to leave behind.
+        let (start, end) = emu.lock().unwrap().word_bounds(0, 20);
+        let word = emu.lock().unwrap().text_between(start, end);
+        assert_eq!(word, "/var/log/syslog");
+
+        // A triple click takes the row.
+        let (start, end) = emu.lock().unwrap().line_bounds(0, 20);
+        let row = emu.lock().unwrap().text_between(start, end);
+        assert_eq!(row, "[root@host ~]# cd /var/log/syslog");
     }
 
     /// A grid that has merely stopped moving looks exactly like a grid that is

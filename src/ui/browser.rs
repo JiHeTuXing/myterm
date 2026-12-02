@@ -147,6 +147,8 @@ pub struct Browser {
     /// Set when the user asked for the dock on the other side; the app
     /// reads and clears it each frame.
     pub swap_side: bool,
+    /// Set by the toolbar's own switch; the app reads and clears it.
+    pub hide_requested: bool,
     rx: mpsc::UnboundedReceiver<Loaded>,
     tx: mpsc::UnboundedSender<Loaded>,
 }
@@ -192,6 +194,7 @@ impl Browser {
             follow_changed: false,
             followed: None,
             swap_side: false,
+            hide_requested: false,
             rx,
             tx,
         }
@@ -416,6 +419,18 @@ impl Browser {
             job,
             finished: None,
         });
+    }
+
+    /// Whether a transfer started here is still running.
+    ///
+    /// The application asks this every frame: a finished upload only re-reads
+    /// the folder when `poll_jobs` runs, and that runs when the browser is
+    /// drawn. Without a repaint requested while a transfer is in flight, the
+    /// last frame could come before the job finished, and the new file stayed
+    /// invisible until the user clicked something - the reported "I uploaded
+    /// and saw no change".
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs.iter().any(|tracked| !tracked.job.is_finished())
     }
 
     /// Upload one dropped path into the directory the remote pane shows.
@@ -690,13 +705,30 @@ impl Browser {
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
                     ui.add_space(24.0);
-                    if theme::ghost(ui, t!("\u{2192}"))
+                    // The remote pane is on the left and the local one on the
+                    // right, so an upload travels left and a download travels
+                    // right. The arrows were the other way round, and a user
+                    // who selected a local file and pressed the arrow pointing
+                    // at the remote pane asked for a download of whatever was
+                    // selected on the far side - usually nothing - so the
+                    // button looked dead.
+                    let can_upload = self.local_selected.is_some();
+                    let can_download = self.selected.is_some();
+                    if ui
+                        .add_enabled(
+                            can_upload,
+                            egui::Button::new(t!("\u{2190}")).small(),
+                        )
                         .on_hover_text(t!("Upload the selected local item"))
                         .clicked()
                     {
                         local.upload = true;
                     }
-                    if theme::ghost(ui, t!("\u{2190}"))
+                    if ui
+                        .add_enabled(
+                            can_download,
+                            egui::Button::new(t!("\u{2192}")).small(),
+                        )
                         .on_hover_text(t!("Download the selected remote item"))
                         .clicked()
                     {
@@ -752,6 +784,9 @@ impl Browser {
             } else {
                 local.rename = true;
             }
+        }
+        if bar.refresh {
+            self.refresh(conn);
         }
 
         // Act on what the panes asked for.
@@ -924,6 +959,14 @@ impl Browser {
                 {
                     bar.rename = true;
                 }
+                if theme::ghost(ui, t!("\u{21bb}"))
+                    .on_hover_text(t!("Refresh both panes"))
+                    .clicked()
+                {
+                    bar.refresh = true;
+                }
+                // The arrow is the direction the file travels: down into the
+                // local pane, up into the remote one.
                 if theme::ghost(ui, t!("\u{2193}"))
                     .on_hover_text(t!("Download the selected remote item"))
                     .clicked()
@@ -936,16 +979,10 @@ impl Browser {
                 {
                     bar.upload = true;
                 }
-                if ui
-                    .selectable_label(self.follow_cwd, t!("\u{1f4cd}"))
-                    .on_hover_text(t!(
-                        "Make the file browser follow the terminal's working directory"
-                    ))
-                    .clicked()
-                {
-                    self.follow_cwd = !self.follow_cwd;
-                    self.follow_changed = true;
-                }
+                // The follow switch lives in the toolbar above, where there is
+                // room for it. A second copy here overflowed the row into the
+                // Remote/Local switch whenever the dock was narrow, and the pin
+                // was painted on top of the 本地 label.
             });
         });
         ui.add_space(3.0);
@@ -954,6 +991,15 @@ impl Browser {
     /// Navigation buttons and an editable path box for each visible pane.
     fn toolbar(&mut self, ui: &mut Ui, conn: Option<&Connection>, wide: bool) {
         ui.horizontal_wrapped(|ui| {
+            // The dock's own switch, beside the dock it hides: the terminal's
+            // tab strip is at the top of the window and the panel may be
+            // anywhere, so the control belongs with the panel.
+            if theme::ghost(ui, "\u{2630}")
+                .on_hover_text(t!("Hide the file browser"))
+                .clicked()
+            {
+                self.hide_requested = true;
+            }
             if theme::ghost(ui, t!("\u{21bb}"))
                 .on_hover_text(t!("Refresh"))
                 .clicked()
@@ -1734,6 +1780,7 @@ struct PaneBar {
     upload: bool,
     remove: bool,
     rename: bool,
+    refresh: bool,
 }
 
 /// What one navigation row asked its pane to do.
