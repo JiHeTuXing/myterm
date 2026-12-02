@@ -126,6 +126,23 @@ struct Viewport {
     info: ViewportInfo,
     actions_requested: Vec<egui_winit::ActionRequested>,
 
+    /// When `info.maximized` / `info.minimized` were last read from the window
+    /// manager.
+    ///
+    /// Those two fields are the only part of `update_viewport_info` that costs
+    /// a *blocking* X11 round trip on Linux: `is_maximized()` and
+    /// `is_minimized()` each do a synchronous `GetProperty` on
+    /// `_NET_WM_STATE` and wait for the reply with no timeout. Asking on every
+    /// frame put two unbounded round trips on the hot path - about 120 a second
+    /// at 60 fps, millions over a working day - and if the X server ever failed
+    /// to answer one of them the UI thread slept in `poll(-1)` for good: the
+    /// window stayed on screen (the compositor keeps repainting the last frame)
+    /// with every SSH session still connected and no way to reach any of them.
+    ///
+    /// The state only changes when the user maximizes, restores or minimizes,
+    /// which happens at human speed, so asking a few times a second is enough.
+    info_read_at: Option<Instant>,
+
     /// Any not yet applied deltas for this viewport.
     pending_delta: TexturesDelta,
 
@@ -138,6 +155,97 @@ struct Viewport {
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<egui_winit::State>,
+}
+
+/// How long a cached maximized/minimized state may be reused.
+///
+/// Short enough that a window manager which never sends a property change is
+/// still noticed quickly, long enough that the blocking X round trips are a
+/// rounding error rather than the frame budget. With the state also re-read on
+/// every resize, focus change and window command, this is a safety net.
+const VIEWPORT_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Refresh `viewport.info` from the window, but only pay for the blocking part
+/// when it is worth it.
+///
+/// `egui_winit::update_viewport_info` reads the title, the size and the
+/// position on every call - all cheap, and the position is already cached by
+/// winit's own `ConfigureNotify` handling - but it also asks the window manager
+/// whether the window is maximized and minimized, and on X11 both of those are
+/// synchronous `GetProperty` round trips that wait for a reply with no timeout.
+/// Called once per frame they put an unbounded blocking wait on the hot path;
+/// a single unanswered reply then freezes the UI thread forever.
+///
+/// The cheap fields are refreshed every frame as before. The two window-manager
+/// ones are re-read at most once per [`VIEWPORT_INFO_TTL`], and immediately
+/// whenever `force` is set (a resize, a focus change, a window command, or the
+/// first frame after the window is created).
+fn refresh_viewport_info(
+    viewport: &mut Viewport,
+    egui_ctx: &egui::Context,
+    window: &Window,
+    is_init: bool,
+    force: bool,
+) {
+    let now = Instant::now();
+    let fresh = viewport
+        .info_read_at
+        .is_some_and(|at| now.duration_since(at) < VIEWPORT_INFO_TTL);
+    if is_init || force || !fresh {
+        // Timed because this call contains the blocking X round trips. A
+        // warning here is the smoking gun for the freeze this throttle exists
+        // to prevent: it means a round trip waited on the server for longer
+        // than a frame, and a longer one never comes back at all.
+        let started = Instant::now();
+        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, is_init);
+        let took = started.elapsed();
+        if took > std::time::Duration::from_millis(500) {
+            log::warn!(
+                "reading window state took {took:?}; the X server is not answering promptly"
+            );
+        }
+        viewport.info_read_at = Some(now);
+    } else {
+        // Same information, minus the two round trips: this is exactly what
+        // `update_viewport_info` computes from calls that do not block.
+        update_viewport_info_cheap(&mut viewport.info, egui_ctx, window);
+    }
+}
+
+/// The non-blocking half of `egui_winit::update_viewport_info`.
+///
+/// Kept in step with the upstream function field by field, minus the calls that
+/// wait for the X server:
+///
+/// * `is_maximized` / `is_minimized` - a `GetProperty` round trip each. The
+///   cached values stand in.
+/// * `inner_rect_in_points` / `outer_rect_in_points` - these look cheap but
+///   both go through `window.inner_position()`, which on X11 is a
+///   `TranslateCoordinates` round trip (`inner_position_physical`), and
+///   `outer_position` can additionally fetch `_NET_FRAME_EXTENTS`. The last
+///   known rects stand in.
+///
+/// What is left - title, scale factor, monitor size, fullscreen, focus - is
+/// answered from winit's own cached state.
+fn update_viewport_info_cheap(
+    viewport_info: &mut ViewportInfo,
+    egui_ctx: &egui::Context,
+    window: &Window,
+) {
+    let pixels_per_point = egui_winit::pixels_per_point(egui_ctx, window);
+
+    let monitor_size = window.current_monitor().map(|monitor| {
+        let size = monitor.size().to_logical::<f32>(pixels_per_point.into());
+        egui::vec2(size.width, size.height)
+    });
+    viewport_info.monitor_size = monitor_size;
+    viewport_info.title = Some(window.title());
+    viewport_info.native_pixels_per_point = Some(window.scale_factor() as f32);
+    viewport_info.fullscreen = Some(window.fullscreen().is_some());
+    viewport_info.focused = Some(window.has_focus());
+    // `inner_rect` / `outer_rect` / `maximized` / `minimized` keep the values
+    // the last full read left. Every event that can move or resize the window
+    // clears `info_read_at`, so the next frame does the full read.
 }
 
 impl Viewport {
@@ -607,17 +715,19 @@ impl GlowWinitRunning<'_> {
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
                 return Ok(EventResult::Wait);
             };
-            let Some(window) = viewport.window.as_ref() else {
+            let Some(window) = viewport.window.clone() else {
                 return Ok(EventResult::Wait);
             };
-            egui_winit::update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
+            // Throttled: the maximized/minimized read blocks on an X round
+            // trip with no timeout, so it must not happen on every frame.
+            refresh_viewport_info(viewport, &egui_ctx, &window, false, false);
 
             let is_visible = viewport.info.visible().unwrap_or(true);
 
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let mut raw_input = egui_winit.take_egui_input(&window);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
             let show_ui =
@@ -900,6 +1010,20 @@ impl GlowWinitRunning<'_> {
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
 
+        // The window manager state is only polled on a throttle, so an event
+        // that can change it has to ask for a fresh read. Resize, focus,
+        // occlusion and movement are the ones winit reports for maximize /
+        // restore / minimize on X11, and they are also what makes the cached
+        // inner/outer rect wrong if left stale.
+        let invalidate_info = matches!(
+            event,
+            winit::event::WindowEvent::Resized(_)
+                | winit::event::WindowEvent::Moved(_)
+                | winit::event::WindowEvent::Focused(_)
+                | winit::event::WindowEvent::Occluded(_)
+                | winit::event::WindowEvent::ScaleFactorChanged { .. }
+        );
+
         match event {
             winit::event::WindowEvent::Focused(focused) => {
                 let focused = if cfg!(target_os = "macos")
@@ -977,6 +1101,11 @@ impl GlowWinitRunning<'_> {
         };
         if let Some(viewport_id) = viewport_id {
             if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
+                // The event may have changed what the window manager says about
+                // this window, so the next frame must not reuse the cache.
+                if invalidate_info {
+                    viewport.info_read_at = None;
+                }
                 if let (Some(window), Some(egui_winit)) =
                     (&viewport.window, &mut viewport.egui_winit)
                 {
@@ -1206,6 +1335,9 @@ impl GlutinWindowContext {
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
+                // Read once at creation (the `is_init` call above already did),
+                // then on the throttle like every other frame.
+                info_read_at: Some(Instant::now()),
                 pending_delta: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
@@ -1547,6 +1679,9 @@ fn initialize_or_update_viewport(
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Default::default(),
+                // Read once at creation (the `is_init` call above already did),
+                // then on the throttle like every other frame.
+                info_read_at: Some(Instant::now()),
                 pending_delta: Default::default(),
                 viewport_ui_cb,
                 window: None,
@@ -1653,12 +1788,16 @@ fn render_immediate_viewport(
         let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
             return;
         };
-        let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
+        let Some(window) = viewport.window.clone() else {
             return;
         };
-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        // Same throttle as the root path: the maximized/minimized read blocks.
+        refresh_viewport_info(viewport, egui_ctx, &window, false, false);
+        let Some(egui_winit) = viewport.egui_winit.as_mut() else {
+            return;
+        };
 
-        let mut raw_input = egui_winit.take_egui_input(window);
+        let mut raw_input = egui_winit.take_egui_input(&window);
         raw_input.viewports = glutin
             .viewports
             .iter()

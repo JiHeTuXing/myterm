@@ -659,6 +659,10 @@ pub struct App {
     /// The last stable id handed out to a view, split or tab.
     uid: u64,
 
+    /// Bumped once per frame, so the watchdog can tell a busy window from a
+    /// frozen one and write a report before the user has to kill the process.
+    heartbeat: Arc<crate::watchdog::Heartbeat>,
+
     /// The command history every view writes to and reads from.
     ///
     /// One copy for the whole window rather than one per session: the same
@@ -798,6 +802,7 @@ impl App {
             cursor_on: true,
             blink_at: 0.0,
             uid: 0,
+            heartbeat: crate::watchdog::start(),
 
             notice: None,
             lock: None,
@@ -2500,6 +2505,10 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The first thing a frame does, so the watchdog's counter means "this
+        // thread is drawing" and not "this thread got this far". A stall is
+        // then a thread that never reached here at all.
+        self.heartbeat.beat();
         // Browser and transfer jobs call `tokio::spawn` straight from the UI.
         let _guard = self.runtime.enter();
         let ctx = ui.ctx().clone();
@@ -7616,6 +7625,7 @@ mod tests {
             cursor_on: true,
             blink_at: 0.0,
             uid: 0,
+            heartbeat: crate::watchdog::start(),
             notice: None,
             lock: None,
             last_input: std::time::Instant::now(),

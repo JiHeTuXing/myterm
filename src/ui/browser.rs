@@ -62,6 +62,16 @@ enum Loaded {
         path: String,
         result: Result<Vec<Entry>, String>,
     },
+    /// A local folder read on a worker thread.
+    ///
+    /// `read_dir` plus a `metadata` per entry is synchronous filesystem work,
+    /// and a folder of a few thousand files on a slow disk took long enough on
+    /// the UI thread to look like a freeze. The remote pane has always been
+    /// read off-thread; the local one now is too.
+    Local {
+        path: PathBuf,
+        entries: Vec<LocalEntry>,
+    },
     /// A delete, a rename or a folder created out of sight: read it again.
     Changed,
 }
@@ -374,8 +384,45 @@ impl Browser {
         self.refresh_local();
     }
 
-    /// Re-read the local pane (cheap, done inline).
+    /// Re-read the local pane.
+    ///
+    /// The read happens on a worker thread: `read_dir` plus a `metadata` per
+    /// entry is synchronous filesystem work, and a big folder on a slow disk
+    /// blocked the UI thread long enough to look like a freeze. The answer
+    /// arrives as a [`Loaded::Local`] and is applied by `poll`.
+    ///
+    /// The selection is cleared immediately rather than when the answer lands:
+    /// the rows it named belong to the listing that is being replaced, and a
+    /// delete pressed in the meantime must not act on them.
     pub fn refresh_local(&mut self) {
+        self.selected_local.clear();
+        self.anchor_local = None;
+        self.local_booted = true;
+        self.local_buffer = self.local_path.to_string_lossy().into_owned();
+        let path = self.local_path.clone();
+        let tx = self.tx.clone();
+        // The UI thread must never block on a filesystem, and `std::fs` has no
+        // async form, so a plain thread does the walk. It is short-lived and
+        // sends one message, so the cost is a thread per folder change - which
+        // is a human-speed event.
+        let spawned = std::thread::Builder::new()
+            .name("myterm-local-dir".into())
+            .spawn(move || {
+                let entries = read_dir(&path);
+                let _ = tx.send(Loaded::Local { path, entries });
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not read the local folder: {err}");
+        }
+    }
+
+    /// Read the local folder right now, on this thread.
+    ///
+    /// Only for a caller that cannot wait for a frame: the folder listing that
+    /// is being walked has just changed on disk and the answer is needed to
+    /// build a prompt. Everything else goes through [`Self::refresh_local`].
+    #[cfg(test)]
+    fn refresh_local_now(&mut self) {
         self.local = read_dir(&self.local_path);
         self.selected_local.clear();
         self.anchor_local = None;
@@ -396,6 +443,15 @@ impl Browser {
                             self.error = None;
                         }
                         Err(err) => self.error = Some(err),
+                    }
+                }
+                Loaded::Local { path, entries } => {
+                    // A listing for a folder the user has already left is
+                    // stale: showing it would put one folder's files under
+                    // another folder's path. The newest request wins because
+                    // the answer names the path it read.
+                    if path == self.local_path {
+                        self.local = entries;
                     }
                 }
                 Loaded::Changed => self.dirty_remote = true,
@@ -1654,10 +1710,30 @@ impl Browser {
     fn delete(&mut self, conn: Option<&Connection>, doomed: &PendingDelete) {
         match doomed {
             PendingDelete::Local(entries) => {
-                for entry in entries {
-                    remove_local(&entry.path);
+                // `remove_dir_all` walks the tree synchronously. On the UI
+                // thread that froze the window for as long as the delete took,
+                // which for a big folder is seconds - long enough to look like
+                // a hang. The walk happens on a worker and the pane re-reads
+                // itself when it is done.
+                let entries = entries.clone();
+                let path = self.local_path.clone();
+                let tx = self.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("myterm-local-delete".into())
+                    .spawn(move || {
+                        for entry in &entries {
+                            remove_local(&entry.path);
+                        }
+                        let _ = tx.send(Loaded::Local {
+                            path: path.clone(),
+                            entries: read_dir(&path),
+                        });
+                    });
+                if let Err(err) = spawned {
+                    log::warn!("could not start the delete: {err}");
                 }
-                self.refresh_local();
+                self.selected_local.clear();
+                self.anchor_local = None;
             }
             PendingDelete::Remote(entries) => {
                 let Some(conn) = conn else {
@@ -2208,6 +2284,58 @@ mod tests {
             raw.events.clear();
         }
         (shapes, colours.0, colours.1)
+    }
+
+    /// Reading a local folder does not happen on the calling thread.
+    ///
+    /// `read_dir` plus a `metadata` per entry is synchronous filesystem work,
+    /// and a big folder on a slow disk blocked the UI thread long enough to look
+    /// like a freeze. The read goes to a worker and the answer arrives through
+    /// the channel `poll` already drains; this checks that it really does
+    /// arrive, and that a listing for a folder the user has left is not applied
+    /// to the one they are looking at.
+    #[test]
+    fn a_local_listing_arrives_off_thread_and_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+
+        let mut browser = Browser::new();
+        browser.local_path = dir.path().to_path_buf();
+        browser.refresh_local();
+
+        // The call returned without the listing: nothing is on screen yet.
+        assert!(
+            browser.local.is_empty(),
+            "the folder was read on the UI thread: {:?}",
+            browser.local.len()
+        );
+
+        // The worker's answer lands on a later frame.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while browser.local.len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            browser.poll();
+        }
+        assert_eq!(browser.local.len(), 3, "the listing never arrived");
+
+        // An answer for a folder the user has since left is dropped.
+        let mut other = Browser::new();
+        other.local_path = std::env::temp_dir();
+        let stale = dir.path().to_path_buf();
+        let entries = read_dir(&stale);
+        assert!(!entries.is_empty());
+        let tx = other.tx.clone();
+        let _ = tx.send(Loaded::Local {
+            path: stale,
+            entries,
+        });
+        other.poll();
+        assert!(
+            other.local.is_empty(),
+            "a listing for another folder was applied to this one"
+        );
     }
 
     /// A folder far larger than the pane must still show its first rows.

@@ -27,6 +27,7 @@ pub mod startup;
 pub mod terminal;
 pub mod ui;
 pub mod util;
+pub mod watchdog;
 mod vault;
 
 /// Things every binary and UI module needs.
