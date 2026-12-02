@@ -3,6 +3,7 @@
 //! This is the browser that docks next to a terminal, plus a local pane so
 //! uploads and downloads are one click (or one drag) away.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -46,11 +47,14 @@ enum Prompt {
     Rename { path: String, local: bool },
 }
 
-/// A row the delete button was pressed on, kept until the user says so.
+/// The rows the delete button was pressed on, kept until the user says so.
+///
+/// A list: Ctrl+click picks several files, and deleting them one at a time
+/// with a confirmation each would be the worst possible way to empty a folder.
 #[derive(Clone)]
 enum PendingDelete {
-    Remote(Entry),
-    Local(LocalEntry),
+    Remote(Vec<Entry>),
+    Local(Vec<LocalEntry>),
 }
 
 enum Loaded {
@@ -87,10 +91,20 @@ pub struct Browser {
     /// tables ended up taller than the dock and unable to scroll.
     dock_height: f32,
     pub entries: Vec<Entry>,
-    pub selected: Option<usize>,
+    /// The remote rows the user has picked, by index into `entries`.
+    ///
+    /// A set rather than one index: Ctrl+click adds a row and Shift+click
+    /// takes a run, which is how every file manager on the desktop works and
+    /// the only way to upload or download several files at once.
+    pub selected: HashSet<usize>,
+    /// The row a Shift+click measures from, and where the last plain click
+    /// landed. Kept even while the set is empty, because a Shift+click after
+    /// deselecting still has to know where the run starts.
+    anchor: Option<usize>,
     pub local_path: PathBuf,
     pub local: Vec<LocalEntry>,
-    pub local_selected: Option<usize>,
+    pub selected_local: HashSet<usize>,
+    anchor_local: Option<usize>,
     pub loading: bool,
     pub error: Option<String>,
     pub filter: String,
@@ -166,10 +180,12 @@ impl Browser {
             path: "/".into(),
             dock_height: 400.0,
             entries: Vec::new(),
-            selected: None,
+            selected: HashSet::new(),
+            anchor: None,
             local_path: download_dir(),
             local: Vec::new(),
-            local_selected: None,
+            selected_local: HashSet::new(),
+            anchor_local: None,
             loading: false,
             error: None,
             filter: String::new(),
@@ -254,7 +270,8 @@ impl Browser {
         // a navigation that silently did nothing.
         self.entries.clear();
         self.error = None;
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         let tx = self.tx.clone();
         let conn = conn.clone();
         tokio::spawn(async move {
@@ -360,7 +377,8 @@ impl Browser {
     /// Re-read the local pane (cheap, done inline).
     pub fn refresh_local(&mut self) {
         self.local = read_dir(&self.local_path);
-        self.local_selected = None;
+        self.selected_local.clear();
+        self.anchor_local = None;
         self.local_booted = true;
         self.local_buffer = self.local_path.to_string_lossy().into_owned();
     }
@@ -462,25 +480,66 @@ impl Browser {
         self.refresh_local();
     }
 
-    /// Download the selected remote row into the folder the local pane shows.
+    /// The picked remote rows, in the order they are listed.
+    ///
+    /// A set has no order of its own, and a download of five files that
+    /// arrives in a different order every time reads as a bug. Sorting by the
+    /// listing index keeps the queue in the order the user sees.
+    fn selected_remote_entries(&self) -> Vec<Entry> {
+        let mut picked: Vec<usize> = self.selected.iter().copied().collect();
+        picked.sort_unstable();
+        picked
+            .into_iter()
+            .filter_map(|index| self.entries.get(index).cloned())
+            .collect()
+    }
+
+    /// The remote row a one-at-a-time action should use.
+    ///
+    /// Rename and Properties describe a single row; with several picked it is
+    /// the anchor - the one the user touched last - so the action matches what
+    /// the pointer was on.
+    fn anchor_remote_entry(&self) -> Option<Entry> {
+        let index = self
+            .anchor
+            .filter(|index| self.selected.contains(index))
+            .or_else(|| self.selected.iter().min().copied())?;
+        self.entries.get(index).cloned()
+    }
+
+    fn selected_local_entries(&self) -> Vec<LocalEntry> {
+        let mut picked: Vec<usize> = self.selected_local.iter().copied().collect();
+        picked.sort_unstable();
+        picked
+            .into_iter()
+            .filter_map(|index| self.local.get(index).cloned())
+            .collect()
+    }
+
+    fn anchor_local_entry(&self) -> Option<LocalEntry> {
+        let index = self
+            .anchor_local
+            .filter(|index| self.selected_local.contains(index))
+            .or_else(|| self.selected_local.iter().min().copied())?;
+        self.local.get(index).cloned()
+    }
+
+    /// Download every picked remote row into the folder the local pane shows.
     fn download_here(&mut self, conn: Option<&Connection>, queue: &Queue) {
-        let Some(entry) = self
-            .selected
-            .and_then(|index| self.entries.get(index).cloned())
-        else {
-            return;
-        };
+        let picked = self.selected_remote_entries();
         let Some(conn) = conn else {
             return;
         };
         let into = self.local_path.clone();
-        let job = queue.download(
-            conn.clone(),
-            entry.path,
-            into,
-            entry.kind == Kind::Directory,
-        );
-        self.track(job);
+        for entry in picked {
+            let job = queue.download(
+                conn.clone(),
+                entry.path,
+                into.clone(),
+                entry.kind == Kind::Directory,
+            );
+            self.track(job);
+        }
     }
 
     /// The blank-area "Upload file": pick local files, then send them here.
@@ -712,8 +771,8 @@ impl Browser {
                     // at the remote pane asked for a download of whatever was
                     // selected on the far side - usually nothing - so the
                     // button looked dead.
-                    let can_upload = self.local_selected.is_some();
-                    let can_download = self.selected.is_some();
+                    let can_upload = !self.selected_local.is_empty();
+                    let can_download = !self.selected.is_empty();
                     if ui
                         .add_enabled(
                             can_upload,
@@ -830,12 +889,16 @@ impl Browser {
             }
         }
         if remote.remove {
-            if let Some(entry) = self.selected.and_then(|i| self.entries.get(i).cloned()) {
-                self.pending_delete = Some(PendingDelete::Remote(entry));
+            let doomed = self.selected_remote_entries();
+            if !doomed.is_empty() {
+                self.pending_delete = Some(PendingDelete::Remote(doomed));
             }
         }
         if remote.rename {
-            if let Some(entry) = self.selected.and_then(|i| self.entries.get(i).cloned()) {
+            // A rename is one name for one thing; with several rows picked it
+            // acts on the row the pointer was on, which is the only one the
+            // name box can describe.
+            if let Some(entry) = self.anchor_remote_entry() {
                 self.prompt = Some((
                     Prompt::Rename {
                         path: entry.path.clone(),
@@ -859,15 +922,14 @@ impl Browser {
             self.props = Some(Properties::local(local_info(&entry)));
         }
         if local.upload {
-            if let (Some(conn), Some(entry)) = (
-                conn,
-                self.local_selected.and_then(|i| self.local.get(i).cloned()),
-            ) {
-                self.upload_path(conn, queue, entry.path);
+            if let Some(conn) = conn {
+                for entry in self.selected_local_entries() {
+                    self.upload_path(conn, queue, entry.path);
+                }
             }
         }
         if local.rename {
-            if let Some(entry) = self.local_selected.and_then(|i| self.local.get(i).cloned()) {
+            if let Some(entry) = self.anchor_local_entry() {
                 self.prompt = Some((
                     Prompt::Rename {
                         path: entry.path.to_string_lossy().into_owned(),
@@ -878,8 +940,9 @@ impl Browser {
             }
         }
         if local.remove {
-            if let Some(entry) = self.local_selected.and_then(|i| self.local.get(i).cloned()) {
-                self.pending_delete = Some(PendingDelete::Local(entry));
+            let doomed = self.selected_local_entries();
+            if !doomed.is_empty() {
+                self.pending_delete = Some(PendingDelete::Local(doomed));
             }
         }
 
@@ -1140,6 +1203,10 @@ impl Browser {
         // appeared. `max_scroll_height` bounds it to the room the pane has and
         // `min_scrolled_height` gives the wheel something to move.
         let body_room = (self.dock_height * 0.52).max(120.0);
+        // The modifier state is read before the table takes `ui`: a click
+        // inside the body cannot borrow it again, and the click's meaning
+        // depends on what was held when it happened.
+        let held = ui.input(|i| i.modifiers);
         let mut table = TableBuilder::new(ui)
             .striped(true)
             // Cells inherit the layout of the pane that draws them, and that pane
@@ -1185,7 +1252,7 @@ impl Browser {
                     let index = rows[row.index()];
                     {
                         let entry = self.entries[index].clone();
-                        let selected = self.selected == Some(index);
+                        let selected = self.selected.contains(&index);
                         let glyph = match entry.kind {
                             Kind::Directory => "\u{1f4c1}",
                             Kind::Symlink => "\u{1f517}",
@@ -1229,7 +1296,8 @@ impl Browser {
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
-                                self.selected = Some(index);
+                                let kind = click_kind(held, index);
+                                apply_click(&mut self.selected, &mut self.anchor, kind, &rows);
                             }
                             if response.double_clicked() {
                                 match entry.kind {
@@ -1238,29 +1306,54 @@ impl Browser {
                                 }
                             }
                             response.context_menu(|ui| {
+                                // A right-click inside an existing selection
+                                // acts on all of it; on a row outside it, the
+                                // row becomes the selection first. Without the
+                                // test, right-clicking one of five picked files
+                                // silently dropped the other four.
+                                if !self.selected.contains(&index) {
+                                    self.selected.clear();
+                                    self.selected.insert(index);
+                                    self.anchor = Some(index);
+                                }
+                                let count = self.selected.len();
                                 if entry.is_dir() && ui.button(tl!("Open")).clicked() {
                                     cmd.navigate = Some(entry.path.clone());
-                                    self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(tl!("Download")).clicked() {
-                                    cmd.save_as = Some(entry.clone());
-                                    self.selected = Some(index);
+                                // With several rows picked, "Download" means
+                                // the same thing the arrow does - all of them
+                                // into the local folder - because a save dialog
+                                // can only name one file. With one row it keeps
+                                // asking where to put it.
+                                let download = if count > 1 {
+                                    t!("Download {0} items", count)
+                                } else {
+                                    t!("Download").to_string()
+                                };
+                                if ui.button(download).clicked() {
+                                    if count > 1 {
+                                        cmd.download = true;
+                                    } else {
+                                        cmd.save_as = Some(entry.clone());
+                                    }
                                     ui.close();
                                 }
                                 if ui.button(tl!("Rename")).clicked() {
                                     cmd.rename = true;
-                                    self.selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(tl!("Delete")).clicked() {
+                                let delete = if count > 1 {
+                                    t!("Delete {0} items", count)
+                                } else {
+                                    t!("Delete").to_string()
+                                };
+                                if ui.button(delete).clicked() {
                                     cmd.remove = true;
-                                    self.selected = Some(index);
                                     ui.close();
                                 }
                                 if ui.button(tl!("Properties")).clicked() {
                                     cmd.properties = Some(entry.clone());
-                                    self.selected = Some(index);
                                     ui.close();
                                 }
                             });
@@ -1306,6 +1399,7 @@ impl Browser {
         // Bounded the same way as the remote pane: an unconstrained table grows
         // to one row per entry and runs off the dock with no scrollbar.
         let body_room = (self.dock_height * 0.52).max(120.0);
+        let held = ui.input(|i| i.modifiers);
         let mut table = TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -1342,7 +1436,7 @@ impl Browser {
                     let index = rows[row.index()];
                     {
                         let entry = self.local[index].clone();
-                        let selected = self.local_selected == Some(index);
+                        let selected = self.selected_local.contains(&index);
                         let glyph = if entry.is_dir {
                             "\u{1f4c1}"
                         } else {
@@ -1383,30 +1477,48 @@ impl Browser {
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
-                                self.local_selected = Some(index);
+                                let kind = click_kind(held, index);
+                                apply_click(
+                                    &mut self.selected_local,
+                                    &mut self.anchor_local,
+                                    kind,
+                                    &rows,
+                                );
                             }
                             if response.double_clicked() && entry.is_dir {
                                 cmd.open = Some(entry.path.clone());
                             }
                             response.context_menu(|ui| {
-                                if ui.button(tl!("Upload")).clicked() {
+                                if !self.selected_local.contains(&index) {
+                                    self.selected_local.clear();
+                                    self.selected_local.insert(index);
+                                    self.anchor_local = Some(index);
+                                }
+                                let count = self.selected_local.len();
+                                let upload = if count > 1 {
+                                    t!("Upload {0} items", count)
+                                } else {
+                                    t!("Upload").to_string()
+                                };
+                                if ui.button(upload).clicked() {
                                     cmd.upload = true;
-                                    self.local_selected = Some(index);
                                     ui.close();
                                 }
                                 if ui.button(tl!("Rename")).clicked() {
                                     cmd.rename = true;
-                                    self.local_selected = Some(index);
                                     ui.close();
                                 }
-                                if ui.button(tl!("Delete")).clicked() {
+                                let delete = if count > 1 {
+                                    t!("Delete {0} items", count)
+                                } else {
+                                    t!("Delete").to_string()
+                                };
+                                if ui.button(delete).clicked() {
                                     cmd.remove = true;
-                                    self.local_selected = Some(index);
                                     ui.close();
                                 }
                                 if ui.button(tl!("Properties")).clicked() {
                                     cmd.properties = Some(entry.clone());
-                                    self.local_selected = Some(index);
                                     ui.close();
                                 }
                             });
@@ -1436,20 +1548,57 @@ impl Browser {
     ///
     /// Deleting is the one thing in this pane nobody can undo, and a stray
     /// click on the trash icon used to do it to a whole folder. The window
-    /// names the row and says how far the damage reaches.
+    /// names what is about to go and says how far the damage reaches; with
+    /// several rows picked it counts them rather than listing all of them.
     fn confirm_delete_ui(&mut self, ui: &mut Ui, conn: Option<&Connection>) {
         let Some(doomed) = self.pending_delete.clone() else {
             return;
         };
-        let (name, path, is_dir) = match &doomed {
-            PendingDelete::Remote(entry) => {
-                (entry.name.clone(), entry.path.clone(), entry.is_dir())
-            }
-            PendingDelete::Local(entry) => (
-                entry.name.clone(),
-                entry.path.to_string_lossy().into_owned(),
-                entry.is_dir,
-            ),
+        // What the window says. One row gets its own name and path; several get
+        // a count and the folder they sit in, because a list of twelve names is
+        // a wall of text nobody reads before pressing Delete.
+        let (title, detail, holds_folder, count) = match &doomed {
+            PendingDelete::Remote(entries) => match entries.as_slice() {
+                [] => return,
+                [only] => (
+                    only.name.clone(),
+                    only.path.clone(),
+                    only.is_dir(),
+                    1,
+                ),
+                [first, ..] => (
+                    t!("Delete {0} items?", entries.len()).to_string(),
+                    crate::util::remote_parent(&first.path),
+                    entries.iter().any(|entry| entry.is_dir()),
+                    entries.len(),
+                ),
+            },
+            PendingDelete::Local(entries) => match entries.as_slice() {
+                [] => return,
+                [only] => (
+                    only.name.clone(),
+                    only.path.to_string_lossy().into_owned(),
+                    only.is_dir,
+                    1,
+                ),
+                [first, ..] => (
+                    t!("Delete {0} items?", entries.len()).to_string(),
+                    first
+                        .path
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    entries.iter().any(|entry| entry.is_dir),
+                    entries.len(),
+                ),
+            },
+        };
+        let warning = if count > 1 {
+            t!("Everything selected will be deleted. This cannot be undone.")
+        } else if holds_folder {
+            t!("The folder and everything inside it will be deleted. This cannot be undone.")
+        } else {
+            t!("The file will be deleted. This cannot be undone.")
         };
         let (_, _, bad, _) = theme::tones(ui);
         let mut decision: Option<bool> = None;
@@ -1463,25 +1612,15 @@ impl Browser {
             .title_frame(theme::title_frame(ui))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
-                ui.label(RichText::new(name.as_str()).size(12.5).strong());
+                ui.label(RichText::new(title.as_str()).size(12.5).strong());
                 ui.label(
-                    RichText::new(path.as_str())
+                    RichText::new(detail.as_str())
                         .size(11.0)
                         .monospace()
                         .color(theme::muted(ui)),
                 );
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(if is_dir {
-                        t!(
-                            "The folder and everything inside it will be deleted. This cannot be undone."
-                        )
-                    } else {
-                        t!("The file will be deleted. This cannot be undone.")
-                    })
-                    .size(11.5)
-                    .color(bad),
-                );
+                ui.label(RichText::new(warning).size(11.5).color(bad));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if theme::danger(ui, t!("Delete")).clicked() {
@@ -1514,30 +1653,39 @@ impl Browser {
     /// Carry out a confirmed delete. The remote side answers on a later frame.
     fn delete(&mut self, conn: Option<&Connection>, doomed: &PendingDelete) {
         match doomed {
-            PendingDelete::Local(entry) => {
-                remove_local(&entry.path);
+            PendingDelete::Local(entries) => {
+                for entry in entries {
+                    remove_local(&entry.path);
+                }
                 self.refresh_local();
             }
-            PendingDelete::Remote(entry) => {
+            PendingDelete::Remote(entries) => {
                 let Some(conn) = conn else {
                     return;
                 };
                 let conn = conn.clone();
-                let entry = entry.clone();
+                let entries = entries.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    match conn.sftp().await {
-                        Ok(sftp) => {
-                            if let Err(err) = sftp::remove_all(&sftp, &entry).await {
-                                log::warn!("delete {}: {err}", entry.path);
-                            } else {
-                                let _ = tx.send(Loaded::Changed);
-                            }
+                    let Ok(sftp) = conn.sftp().await else {
+                        log::warn!("delete failed: no sftp session");
+                        return;
+                    };
+                    // One at a time: a folder can contain another picked row,
+                    // and removing them concurrently would race the two.
+                    let mut any = false;
+                    for entry in &entries {
+                        match sftp::remove_all(&sftp, entry).await {
+                            Ok(()) => any = true,
+                            Err(err) => log::warn!("delete {}: {err}", entry.path),
                         }
-                        Err(err) => log::warn!("delete failed: {err}"),
+                    }
+                    if any {
+                        let _ = tx.send(Loaded::Changed);
                     }
                 });
-                self.selected = None;
+                self.selected.clear();
+                self.anchor = None;
             }
         }
     }
@@ -1695,6 +1843,73 @@ fn cell(ui: &mut Ui, tag: &str, index: usize, draw: impl FnOnce(&mut Ui)) -> egu
     let response = ui.interact(rect, ui.id().with(("cell", tag, index)), Sense::click());
     draw(ui);
     response
+}
+
+/// What a click on a row means, given the modifiers and the current selection.
+///
+/// Split out from the table so the gesture can be tested without a pointer:
+/// the rules are the ones every desktop file manager uses, and getting them
+/// subtly wrong (a Ctrl+click that clears everything else, a Shift+click that
+/// starts from the wrong end) is the kind of thing a screenshot cannot show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Click {
+    /// Replace the selection with this row.
+    Replace(usize),
+    /// Add or remove this row, leaving the rest alone.
+    Toggle(usize),
+    /// Take everything between the anchor and this row.
+    Extend(usize),
+}
+
+/// The rows a `Click` selects, and where the anchor ends up.
+///
+/// `rows` is the visible order (the filter can hide entries), so a Shift+click
+/// covers what the user sees rather than what happens to sit between two
+/// indices in the unfiltered list.
+fn apply_click(
+    selected: &mut HashSet<usize>,
+    anchor: &mut Option<usize>,
+    click: Click,
+    rows: &[usize],
+) {
+    match click {
+        Click::Replace(index) => {
+            selected.clear();
+            selected.insert(index);
+            *anchor = Some(index);
+        }
+        Click::Toggle(index) => {
+            if !selected.remove(&index) {
+                selected.insert(index);
+            }
+            // Ctrl+click moves the anchor, so a Shift+click after it extends
+            // from the row the user last touched - the same rule Explorer and
+            // Nautilus follow.
+            *anchor = Some(index);
+        }
+        Click::Extend(index) => {
+            let start = anchor
+                .and_then(|anchor| rows.iter().position(|row| *row == anchor))
+                .unwrap_or(0);
+            let end = rows.iter().position(|row| *row == index).unwrap_or(start);
+            let (from, to) = if start <= end { (start, end) } else { (end, start) };
+            selected.clear();
+            selected.extend(rows[from..=to].iter().copied());
+        }
+    }
+}
+
+/// Which rows a Ctrl/Shift/plain click covers, from the frame's modifiers.
+fn click_kind(modifiers: egui::Modifiers, index: usize) -> Click {
+    // Ctrl on this desktop, Command on a Mac: egui folds both into `command`
+    // on the platforms that have it, and `ctrl` stays meaningful elsewhere.
+    if modifiers.command || modifiers.ctrl {
+        Click::Toggle(index)
+    } else if modifiers.shift {
+        Click::Extend(index)
+    } else {
+        Click::Replace(index)
+    }
 }
 
 /// The `..` row at the head of a listing: the folder one level up, in the same
@@ -1959,7 +2174,7 @@ mod tests {
         let queue = Queue::new();
         let mut browser = Browser::new();
         browser.entries = NAMES.iter().map(|name| folder(name)).collect();
-        browser.selected = selected;
+        browser.selected = selected.into_iter().collect();
         // Both panes are fed by hand: no folder is read, no request leaves.
         browser.booted = true;
         browser.local_booted = true;
@@ -2091,9 +2306,130 @@ mod tests {
             .fold(Rect::NOTHING, |seen, rect| seen.union(rect))
     }
 
+    /// Ctrl+click adds and removes rows, a plain click replaces the lot, and a
+    /// Shift+click takes the run between the anchor and the row clicked.
+    ///
+    /// This is the whole point of the change: before it a click could only ever
+    /// pick one row, so uploading or downloading several files at once was
+    /// impossible.
     #[test]
-    fn a_selected_row_sits_in_the_middle_of_its_bar() {
-        let (shapes, bar, _) = painted(Some(2));
+    fn ctrl_and_shift_clicks_build_a_selection() {
+        let rows: Vec<usize> = (0..6).collect();
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+
+        // A plain click replaces whatever was there.
+        apply_click(&mut selected, &mut anchor, Click::Replace(2), &rows);
+        assert_eq!(selected, HashSet::from([2]));
+
+        // Ctrl+click adds a second row without dropping the first.
+        apply_click(&mut selected, &mut anchor, Click::Toggle(4), &rows);
+        assert_eq!(selected, HashSet::from([2, 4]), "both rows are picked");
+        assert_eq!(anchor, Some(4), "the anchor follows the last click");
+
+        // Ctrl+clicking a picked row takes it back out. The anchor follows the
+        // click even here, which is what Explorer does: the next Shift+click
+        // measures from the row the user just touched.
+        apply_click(&mut selected, &mut anchor, Click::Toggle(2), &rows);
+        assert_eq!(selected, HashSet::from([4]), "the second click removed it");
+        assert_eq!(anchor, Some(2));
+
+        // Shift+click covers everything from the anchor to the row clicked,
+        // in either direction.
+        apply_click(&mut selected, &mut anchor, Click::Extend(5), &rows);
+        assert_eq!(selected, HashSet::from([2, 3, 4, 5]));
+        apply_click(&mut selected, &mut anchor, Click::Extend(1), &rows);
+        assert_eq!(
+            selected,
+            HashSet::from([1, 2]),
+            "extending backwards replaces the run rather than adding to it"
+        );
+
+        // A plain click after all that starts over.
+        apply_click(&mut selected, &mut anchor, Click::Replace(0), &rows);
+        assert_eq!(selected, HashSet::from([0]));
+
+        // With the filter on, Shift covers what is *visible*: a run of rows
+        // 0, 3 and 5 must not quietly take 1, 2 and 4 with it.
+        let visible = vec![0usize, 3, 5];
+        let mut filtered = HashSet::new();
+        let mut anchor = None;
+        apply_click(&mut filtered, &mut anchor, Click::Replace(0), &visible);
+        apply_click(&mut filtered, &mut anchor, Click::Extend(5), &visible);
+        assert_eq!(filtered, HashSet::from([0, 3, 5]));
+    }
+
+    /// The modifiers map onto those three gestures the way a desktop does.
+    #[test]
+    fn the_modifiers_choose_the_gesture() {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(click_kind(egui::Modifiers::NONE, 3), Click::Replace(3));
+        assert_eq!(click_kind(ctrl, 3), Click::Toggle(3));
+        assert_eq!(click_kind(shift, 3), Click::Extend(3));
+        // Ctrl+Shift is still "add this one": that is what every file manager
+        // does, and a gesture that meant nothing would feel broken.
+        let both = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(click_kind(both, 3), Click::Toggle(3));
+    }
+
+    /// A picked set becomes an ordered list of entries, so a batch download
+    /// queues its files in the order the pane shows them.
+    #[test]
+    fn a_picked_set_lists_its_rows_in_order() {
+        let mut browser = Browser::new();
+        browser.entries = NAMES.iter().map(|name| folder(name)).collect();
+        browser.selected = HashSet::from([3, 0, 2]);
+        let picked = browser.selected_remote_entries();
+        let names: Vec<&str> = picked.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec![NAMES[0], NAMES[2], NAMES[3]]);
+        assert_eq!(
+            browser.anchor_remote_entry().map(|entry| entry.name),
+            Some(NAMES[0].to_string()),
+            "with no anchor the first picked row is the one a rename describes"
+        );
+    }
+
+    /// Picking several rows and pressing Delete offers to remove all of them,
+    /// and the window says how many rather than naming one.
+    ///
+    /// Before multi-select the button could only ever delete the single row
+    /// that was selected, so "empty this folder" meant confirming one file at
+    /// a time.
+    #[test]
+    fn a_multi_row_delete_carries_every_picked_row() {
+        let mut browser = Browser::new();
+        browser.entries = NAMES.iter().map(|name| folder(name)).collect();
+        browser.selected = HashSet::from([1, 3]);
+        // What the trash button in the pane bar asks for.
+        let doomed = browser.selected_remote_entries();
+        assert_eq!(doomed.len(), 2, "both picked rows are in the batch");
+        assert_eq!(doomed[0].name, NAMES[1]);
+        assert_eq!(doomed[1].name, NAMES[3]);
+    }
+
+    /// An empty selection leaves the delete button with nothing to do.
+    #[test]
+    fn no_selection_means_nothing_to_delete() {
+        let mut browser = Browser::new();
+        browser.entries = NAMES.iter().map(|name| folder(name)).collect();
+        assert!(browser.selected_remote_entries().is_empty());
+        assert!(browser.anchor_remote_entry().is_none());
+        assert!(browser.selected_local_entries().is_empty());
+    }
+
+    #[test]
+    fn a_selected_row_sits_in_the_middle_of_its_bar() {        let (shapes, bar, _) = painted(Some(2));
         let bars = bands(&shapes, bar);
         assert_eq!(
             bars.len(),

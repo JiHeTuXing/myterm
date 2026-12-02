@@ -743,6 +743,15 @@ fn zh(key: &'static str) -> &'static str {
             "\u{8be5}\u{6587}\u{4ef6}\u{5c06}\u{88ab}\u{5220}\u{9664}\u{ff0c}\u{6b64}\u{64cd}\u{4f5c}\u{65e0}\u{6cd5}\u{64a4}\u{9500}\u{3002}",
         "The folder and everything inside it will be deleted. This cannot be undone." =>
             "\u{8be5}\u{6587}\u{4ef6}\u{5939}\u{53ca}\u{5176}\u{4e2d}\u{7684}\u{5168}\u{90e8}\u{5185}\u{5bb9}\u{90fd}\u{4f1a}\u{88ab}\u{5220}\u{9664}\u{ff0c}\u{6b64}\u{64cd}\u{4f5c}\u{65e0}\u{6cd5}\u{64a4}\u{9500}\u{3002}",
+        // A multi-row delete: the window counts them instead of naming each.
+        "Delete {0} items?" =>
+            "\u{5220}\u{9664}\u{8fd9}\u{4e9b}\u{9879}\u{76ee}\u{ff1f}\u{5171} {0} \u{4e2a}",
+        "Everything selected will be deleted. This cannot be undone." =>
+            "\u{6240}\u{9009}\u{5185}\u{5bb9}\u{90fd}\u{4f1a}\u{88ab}\u{5220}\u{9664}\u{ff0c}\u{6b64}\u{64cd}\u{4f5c}\u{65e0}\u{6cd5}\u{64a4}\u{9500}\u{3002}",
+        // Context menu entries that name how many rows they will act on.
+        "Download {0} items" => "\u{4e0b}\u{8f7d} {0} \u{4e2a}\u{9879}\u{76ee}",
+        "Upload {0} items" => "\u{4e0a}\u{4f20} {0} \u{4e2a}\u{9879}\u{76ee}",
+        "Delete {0} items" => "\u{5220}\u{9664} {0} \u{4e2a}\u{9879}\u{76ee}",
         "Author: {0}" => "\u{4f5c}\u{8005}\u{ff1a}{0}",
         "License: Apache License 2.0" =>
             "\u{5f00}\u{6e90}\u{534f}\u{8bae}\u{ff1a}Apache License 2.0",
