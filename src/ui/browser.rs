@@ -416,20 +416,6 @@ impl Browser {
         }
     }
 
-    /// Read the local folder right now, on this thread.
-    ///
-    /// Only for a caller that cannot wait for a frame: the folder listing that
-    /// is being walked has just changed on disk and the answer is needed to
-    /// build a prompt. Everything else goes through [`Self::refresh_local`].
-    #[cfg(test)]
-    fn refresh_local_now(&mut self) {
-        self.local = read_dir(&self.local_path);
-        self.selected_local.clear();
-        self.anchor_local = None;
-        self.local_booted = true;
-        self.local_buffer = self.local_path.to_string_lossy().into_owned();
-    }
-
     fn poll(&mut self) {
         while let Ok(loaded) = self.rx.try_recv() {
             match loaded {

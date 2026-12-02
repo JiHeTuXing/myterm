@@ -704,6 +704,17 @@ pub struct App {
     lock_repeated: String,
 
     dirty: bool,
+    /// When the settings were last written.
+    ///
+    /// `dirty` is set continuously while a settings slider is dragged (and on
+    /// every wheel notch of a zoom), and writing stored it immediately: two
+    /// `atomic_write` + `sync_all` cycles per frame, which is a disk flush on
+    /// the UI thread sixty times a second - a visible stall on a busy or
+    /// network disk, and pure waste everywhere.
+    ///
+    /// A short quiet period is enough: the value only has to survive a crash,
+    /// and the final state is what gets written.
+    settings_saved: Option<std::time::Instant>,
     /// When the layout was last written, and the shape it had then.
     ///
     /// The layout is saved on a quiet timer rather than only on exit: a
@@ -811,6 +822,7 @@ impl App {
             lock_typed: String::new(),
             lock_repeated: String::new(),
             dirty: false,
+            settings_saved: None,
             layout_saved: None,
             layout_signature: 0,
         };
@@ -6251,7 +6263,14 @@ impl App {
             }
         }
 
-        if self.dirty {
+        // A short quiet period, not every frame: a dragged slider sets `dirty`
+        // for as long as the drag lasts, and each write is two fsync'd files.
+        const SETTINGS_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+        let now = std::time::Instant::now();
+        let due = self
+            .settings_saved
+            .is_none_or(|at| now.duration_since(at) >= SETTINGS_QUIET);
+        if self.dirty && due {
             if let Err(err) = self.store.save() {
                 log::warn!("saving settings: {err}");
                 self.storage_error = Some(format!(
@@ -6260,6 +6279,11 @@ impl App {
                 ));
             }
             self.dirty = false;
+            self.settings_saved = Some(now);
+        } else if self.dirty {
+            // Something is waiting to be written; come back for it when the
+            // quiet period is over rather than on the next unrelated frame.
+            ctx.request_repaint_after(SETTINGS_QUIET);
         }
     }
 
@@ -7633,6 +7657,7 @@ mod tests {
             lock_typed: String::new(),
             lock_repeated: String::new(),
             dirty: false,
+            settings_saved: None,
             layout_saved: None,
             layout_signature: 0,
         };

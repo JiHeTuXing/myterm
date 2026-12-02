@@ -143,15 +143,6 @@ struct Viewport {
     /// which happens at human speed, so asking a few times a second is enough.
     info_read_at: Option<Instant>,
 
-    /// The last window size reported by a `Resized` event, in physical pixels.
-    ///
-    /// `winit`'s `Window::inner_size()` is *not* cached - on X11 it is a
-    /// synchronous `GetGeometry` round trip - and `egui_winit::take_egui_input`
-    /// calls it on every frame to fill `RawInput::screen_rect`. That is one
-    /// more unbounded wait on the hot path, and the size is already in hand:
-    /// the `Resized` event carries it, and nothing else can change it.
-    cached_size: Option<winit::dpi::PhysicalSize<u32>>,
-
     /// Any not yet applied deltas for this viewport.
     pending_delta: TexturesDelta,
 
@@ -178,6 +169,26 @@ struct Viewport {
 /// minutes is far longer than any real WM's silence and far shorter than a
 /// session, so a stale state would still correct itself.
 const VIEWPORT_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The full read: everything `egui_winit::update_viewport_info` sets, minus the
+/// two position queries.
+///
+/// `update_viewport_info` also fills `inner_rect` and `outer_rect`, and both go
+/// through `window.inner_position()`, which on X11 is a blocking
+/// `TranslateCoordinates` round trip (`outer_position` can add another for
+/// `_NET_FRAME_EXTENTS`). This application never reads either field, so paying
+/// two unbounded waits for them - on every event that invalidates the cache,
+/// including every window drag - would be pure risk. They are left for the
+/// next version that needs them, with the note that they block.
+///
+/// What remains is the part that must be right: `maximized` and `minimized`
+/// (two `GetProperty` round trips, unavoidable while winit has no event for
+/// them - see winit#2334) plus the four fields winit answers from `SharedState`.
+fn read_window_state(viewport_info: &mut ViewportInfo, egui_ctx: &egui::Context, window: &Window) {
+    update_viewport_info_cheap(viewport_info, egui_ctx, window);
+    viewport_info.maximized = Some(window.is_maximized());
+    viewport_info.minimized = Some(window.is_minimized().unwrap_or(false));
+}
 
 /// Refresh `viewport.info` from the window, but only pay for the blocking part
 /// when it is worth it.
@@ -211,7 +222,7 @@ fn refresh_viewport_info(
         // to prevent: it means a round trip waited on the server for longer
         // than a frame, and a longer one never comes back at all.
         let started = Instant::now();
-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, is_init);
+        read_window_state(&mut viewport.info, egui_ctx, window);
         let took = started.elapsed();
         if took > std::time::Duration::from_millis(500) {
             log::warn!(
@@ -223,35 +234,6 @@ fn refresh_viewport_info(
         // Same information, minus the two round trips: this is exactly what
         // `update_viewport_info` computes from calls that do not block.
         update_viewport_info_cheap(&mut viewport.info, egui_ctx, window);
-    }
-}
-
-/// Replace the size `take_egui_input` measured with the one a `Resized` event
-/// last reported.
-///
-/// `egui_winit::take_egui_input` fills `screen_rect` from
-/// `window.inner_size()`, and on X11 that is a synchronous `GetGeometry` round
-/// trip - one more unbounded wait per frame, on the hot path, for a number the
-/// event loop already has. The cached value is used when there is one; before
-/// the first `Resized`, winit's own measurement stands.
-fn apply_cached_size(
-    raw_input: &mut egui::RawInput,
-    cached: Option<winit::dpi::PhysicalSize<u32>>,
-    egui_ctx: &egui::Context,
-) {
-    let Some(size) = cached else {
-        return;
-    };
-    let pixels_per_point = egui_ctx.pixels_per_point();
-    if pixels_per_point <= 0.0 {
-        return;
-    }
-    let points = egui::vec2(
-        size.width as f32 / pixels_per_point,
-        size.height as f32 / pixels_per_point,
-    );
-    if points.x > 0.0 && points.y > 0.0 {
-        raw_input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points));
     }
 }
 
@@ -767,12 +749,12 @@ impl GlowWinitRunning<'_> {
 
             let is_visible = viewport.info.visible().unwrap_or(true);
 
-            let cached_size = viewport.cached_size;
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
             };
+            // `take_egui_input` now takes the size from its own `Resized`
+            // cache, so this no longer pays an X round trip.
             let mut raw_input = egui_winit.take_egui_input(&window);
-            apply_cached_size(&mut raw_input, cached_size, &egui_ctx);
             let viewport_ui_cb = viewport.viewport_ui_cb.clone();
 
             let show_ui =
@@ -1055,15 +1037,19 @@ impl GlowWinitRunning<'_> {
         // See: https://github.com/emilk/egui/issues/903
         let mut repaint_asap = false;
 
-        // The window manager state is only polled on a throttle, so an event
-        // that can change it has to ask for a fresh read. Resize, focus,
-        // occlusion and movement are the ones winit reports for maximize /
-        // restore / minimize on X11, and they are also what makes the cached
-        // inner/outer rect wrong if left stale.
+        // The window manager state is only read on demand, so an event that can
+        // change it has to ask for a fresh read. Only three events can: a
+        // maximize shows up as a `Resized` (the geometry really changes), a
+        // minimize as `Occluded`, and a focus change is how a WM that does not
+        // set `_NET_WM_STATE` still announces a raise.
+        //
+        // `Moved` is deliberately absent. Dragging a window produces a stream
+        // of them, and a position change cannot affect maximized/minimized -
+        // including it turned a window drag into a burst of blocking X round
+        // trips, which is the very thing this file exists to avoid.
         let invalidate_info = matches!(
             event,
             winit::event::WindowEvent::Resized(_)
-                | winit::event::WindowEvent::Moved(_)
                 | winit::event::WindowEvent::Focused(_)
                 | winit::event::WindowEvent::Occluded(_)
                 | winit::event::WindowEvent::ScaleFactorChanged { .. }
@@ -1097,13 +1083,6 @@ impl GlowWinitRunning<'_> {
                 {
                     repaint_asap = true;
                     glutin.resize(viewport_id, *physical_size);
-                    // The size the frame reports comes from here rather than
-                    // from `inner_size()`, which on X11 is a blocking
-                    // `GetGeometry` round trip. The event carries the number,
-                    // so there is nothing to ask.
-                    if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
-                        viewport.cached_size = Some(*physical_size);
-                    }
                 }
             }
 
@@ -1390,9 +1369,6 @@ impl GlutinWindowContext {
                 // Read once at creation (the `is_init` call above already did),
                 // then on the throttle like every other frame.
                 info_read_at: Some(Instant::now()),
-                // Filled by the first `Resized`; until then the frame asks
-                // winit once, which is what it did every frame before.
-                cached_size: None,
                 pending_delta: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
@@ -1737,9 +1713,6 @@ fn initialize_or_update_viewport(
                 // Read once at creation (the `is_init` call above already did),
                 // then on the throttle like every other frame.
                 info_read_at: Some(Instant::now()),
-                // Filled by the first `Resized`; until then the frame asks
-                // winit once, which is what it did every frame before.
-                cached_size: None,
                 pending_delta: Default::default(),
                 viewport_ui_cb,
                 window: None,
@@ -1851,13 +1824,11 @@ fn render_immediate_viewport(
         };
         // Same throttle as the root path: the maximized/minimized read blocks.
         refresh_viewport_info(viewport, egui_ctx, &window, false, false);
-        let cached_size = viewport.cached_size;
         let Some(egui_winit) = viewport.egui_winit.as_mut() else {
             return;
         };
 
         let mut raw_input = egui_winit.take_egui_input(&window);
-        apply_cached_size(&mut raw_input, cached_size, egui_ctx);
         raw_input.viewports = glutin
             .viewports
             .iter()

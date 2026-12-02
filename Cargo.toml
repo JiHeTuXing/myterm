@@ -1,6 +1,6 @@
 [package]
 name = "myterm"
-version = "0.10.7"
+version = "0.10.8"
 edition = "2021"
 description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
 
@@ -91,3 +91,4 @@ codegen-units = 16
 # copy; everything else comes from crates.io.
 [patch.crates-io]
 eframe = { path = "vendor/eframe" }
+egui-winit = { path = "vendor/egui-winit" }

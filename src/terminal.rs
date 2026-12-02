@@ -782,6 +782,13 @@ impl Emulator {
                 });
             }
         };
+        // Bounded: this runs on the UI thread whenever the find box's needle
+        // changes, and a keystroke that walks 50 000 rows (the default
+        // scrollback) costs visible time - the window looks frozen while a
+        // search it will never show the end of runs. A screenful of hits is
+        // already more than a person walks through; the newest ones are the
+        // ones being looked for.
+        let max = max.min(SEARCH_DEPTH);
         // Deepest first, so the hits come out oldest first and get reversed
         // below; the newest match is where the user's eye already is.
         for offset in (1..=max).rev() {
@@ -1097,6 +1104,14 @@ pub struct TermState {
     pub alternate_screen: bool,
 }
 
+
+/// How far back a find-box search looks, in rows.
+///
+/// `scrollback` can be set to 200 000; walking that on the UI thread for every
+/// keystroke in the find box froze the window for seconds. The newest matches
+/// are the ones a user is walking to, and a hit list longer than this is not
+/// something anyone reads.
+const SEARCH_DEPTH: usize = 2_000;
 
 /// One line of an export, with a clock time in front of it when there is one.
 fn stamped_line(line: &str, at: Option<std::time::SystemTime>) -> String {
@@ -1433,6 +1448,31 @@ fn push_utf8_coord(out: &mut Vec<u8>, value: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search over a huge scrollback stops at the cap.
+    ///
+    /// `search` runs on the UI thread whenever the find box's needle changes.
+    /// Before the cap it walked the whole scrollback - 50 000 rows by default,
+    /// 200 000 at the maximum - which is a multi-second freeze per keystroke on
+    /// the machine this ships to.
+    #[test]
+    fn a_search_does_not_walk_the_whole_scrollback() {
+        let mut emu = Emulator::new(4, 20, 5_000);
+        // Fill far past the search cap.
+        let mut lines = String::new();
+        for index in 0..5_000 {
+            lines.push_str(&format!("needle {index}\r\n"));
+        }
+        emu.feed(lines.as_bytes());
+        let hits = emu.search("needle");
+        assert!(
+            hits.len() <= SEARCH_DEPTH + 4,
+            "the search returned {} hits from a cap of {SEARCH_DEPTH}",
+            hits.len()
+        );
+        // The newest matches still come first, which is what a search is for.
+        assert!(!hits.is_empty(), "the newest matches must still be found");
+    }
 
     /// The export walks the scrollback and then the screen, so a session that
     /// has scrolled still exports from its very first line.

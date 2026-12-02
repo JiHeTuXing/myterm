@@ -1937,10 +1937,38 @@ fn type_report(
 }
 
 /// Read the system clipboard (used by middle-click and Shift+Insert).
+/// What the clipboard holds, or `None` if it could not be read in time.
+///
+/// The read runs on a helper thread with a deadline.
+///
+/// arboard's X11 path opens its own connection and waits up to four seconds
+/// *per format* for the clipboard owner to answer, trying several formats.
+/// A clipboard owner that is slow, hung or exiting (or a large paste arriving
+/// in INCR chunks) parks the caller for up to ~24 seconds. Every caller here is
+/// the UI thread, so a stuck clipboard used to freeze the whole window - and
+/// the window looks alive, because the compositor keeps the last frame.
+///
+/// Two seconds covers any healthy clipboard and bounds the worst case to
+/// something a user reads as "the paste did not happen" rather than "the
+/// program died".
 pub fn clipboard_text() -> Option<String> {
-    arboard::Clipboard::new()
-        .ok()
-        .and_then(|mut clip| clip.get_text().ok())
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // `arboard::Clipboard::new()` may itself create an X connection, so it
+    // belongs on the helper thread too.
+    std::thread::Builder::new()
+        .name("myterm-clipboard".into())
+        .spawn(move || {
+            let text = arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut clip| clip.get_text().ok());
+            // The receiver may have given up already; that is the point.
+            let _ = tx.send(text);
+        })
+        .ok()?;
+    // The thread is left to finish on its own: it only reads, and killing it
+    // mid-D-Bus-call would be worse than letting it run out its own timeout.
+    rx.recv_timeout(DEADLINE).ok().flatten()
 }
 
 // ---------------------------------------------------------------------------

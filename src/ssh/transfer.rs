@@ -356,13 +356,20 @@ impl Queue {
         } else {
             remote_dir.clone()
         };
+        // The walk runs on this thread, so it is bounded: a folder with a
+        // hundred thousand files took long enough to look like a freeze before
+        // a single byte moved. Past the cap the per-file rows are abandoned and
+        // the folder goes as one recursive job, which walks it on the runtime.
         let mut files = Vec::new();
-        if let Err(err) = collect_local_files(&local, &root, &mut files) {
-            let job = self.push(Direction::Upload, local.display().to_string(), root);
-            let mut state = job.state.lock().unwrap();
-            state.phase = Phase::Failed(format!("{err:#}"));
-            state.finished = Some(Instant::now());
-            drop(state);
+        let walked = collect_local_files(&local, &root, &mut files);
+        if files.len() > MAX_PER_FILE_JOBS || walked.is_err() {
+            // Either too big to list, or the walk failed: queue the folder as
+            // one recursive transfer and let the worker deal with it.
+            let job = if recursive {
+                self.upload(conn, local, remote_dir, true)
+            } else {
+                self.push(Direction::Upload, local.display().to_string(), root)
+            };
             return vec![job];
         }
         let jobs: Vec<_> = files
@@ -449,7 +456,35 @@ struct UploadFile {
     size: Option<u64>,
 }
 
+/// How many files may be listed as individual jobs before a folder is sent as
+/// one recursive transfer instead.
+///
+/// A per-file progress row is worth having; a hundred thousand of them is not,
+/// and building that list costs a full recursive walk on the UI thread before
+/// any transfer starts.
+const MAX_PER_FILE_JOBS: usize = 2_000;
+
 fn collect_local_files(dir: &Path, remote_dir: &str, out: &mut Vec<UploadFile>) -> Result<()> {
+    collect_local_files_bounded(dir, remote_dir, out, 0)
+}
+
+/// The walk, capped at [`MAX_PER_FILE_JOBS`] entries.
+///
+/// Returning early keeps a huge tree from being enumerated in full; the caller
+/// sees the count and falls back to one recursive job.
+fn collect_local_files_bounded(
+    dir: &Path,
+    remote_dir: &str,
+    out: &mut Vec<UploadFile>,
+    depth: usize,
+) -> Result<()> {
+    // A symlink loop would otherwise recurse until the stack runs out.
+    if depth > 64 {
+        anyhow::bail!("folder is nested more than 64 levels deep");
+    }
+    if out.len() >= MAX_PER_FILE_JOBS {
+        return Ok(());
+    }
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     if entries.is_empty() {
@@ -460,12 +495,18 @@ fn collect_local_files(dir: &Path, remote_dir: &str, out: &mut Vec<UploadFile>) 
         });
     }
     for entry in entries {
+        // Checked per entry, not only on the way in: a folder with one
+        // thousand-level-deep branch would otherwise fan out past the cap while
+        // each individual call looked small.
+        if out.len() >= MAX_PER_FILE_JOBS {
+            return Ok(());
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let remote = remote_join(remote_dir, &name);
         let metadata = std::fs::metadata(&path)?;
         if metadata.is_dir() {
-            collect_local_files(&path, &remote, out)?;
+            collect_local_files_bounded(&path, &remote, out, depth + 1)?;
         } else {
             out.push(UploadFile {
                 local: path,
@@ -634,6 +675,37 @@ async fn push_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk stops at the cap instead of enumerating a huge tree.
+    ///
+    /// It runs on the UI thread before the first byte moves, so an unbounded
+    /// walk is a freeze that lasts as long as the folder is big - and a folder
+    /// with more files than the cap is exactly the case where the user is
+    /// least willing to wait with a dead window.
+    #[test]
+    fn the_upload_walk_stops_at_the_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "myterm-upload-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // More files than the cap, so the early return has to fire.
+        for index in 0..(MAX_PER_FILE_JOBS + 50) {
+            std::fs::write(dir.join(format!("f{index:05}")), b"x").unwrap();
+        }
+        let mut files = Vec::new();
+        collect_local_files(&dir, "/dest", &mut files).unwrap();
+        assert!(
+            files.len() <= MAX_PER_FILE_JOBS + 1,
+            "the walk enumerated {} entries past a cap of {MAX_PER_FILE_JOBS}",
+            files.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn folder_upload_lists_every_file_with_its_own_size_and_keeps_empty_dirs() {
