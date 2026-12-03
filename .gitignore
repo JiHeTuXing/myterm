@@ -12,3 +12,9 @@
 # 本机的离线构建配置：指向 /home/lmz/vendor，写死了路径。
 # 提交它会让 CI 和别人的机器找不到该目录而直接失败。
 /.cargo/
+
+# Test shims are built by the harness, not shipped
+*.so
+
+# Compiled test helper (the source is committed)
+/ci/xgrab

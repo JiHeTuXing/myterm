@@ -27,7 +27,6 @@ mkdir -p "$PKG_ROOT/DEBIAN" \
          "$PKG_ROOT/usr/share/applications" \
          "$PKG_ROOT/usr/share/doc/myterm"
 
-install -m 755 "$BIN" "$PKG_ROOT/usr/bin/myterm"
 install -m 644 packaging/myterm.desktop "$PKG_ROOT/usr/share/applications/myterm.desktop"
 
 # Every size the hicolor theme asks for, not only the largest.
@@ -90,6 +89,28 @@ Description: Lightweight SSH/SFTP client for Linux
  terminals, a docked two-pane file browser, and locally encrypted
  session storage. This build targets glibc ${GLIBC_MIN} (Kylin V10).
 EOF
+
+# Split the line tables out of the shipped binary.
+#
+# A stall report prints raw return addresses, because a frozen process cannot
+# symbolise them itself and the addresses have to survive to a developer's
+# machine. Mapping them needs the same build's debug info, so the `.debug` file
+# ships beside the .deb (and is attached to the release) while the binary in
+# the package is stripped and carries only a build-id link to it. Without this
+# a field report could never name the line that issued the request that hung.
+if command -v objcopy >/dev/null 2>&1; then
+  if objcopy --only-keep-debug "$BIN" "dist/myterm-${ARCH}.debug" 2>/dev/null; then
+    objcopy --strip-debug "$BIN" 2>/dev/null || true
+    # The recorded name is the basename, resolved next to the binary; the
+    # release keeps it in the same directory as the .deb.
+    objcopy --add-gnu-debuglink="dist/myterm-${ARCH}.debug" "$BIN" 2>/dev/null || true
+  else
+    echo "no debug info in $BIN; packaging it as it is" >&2
+  fi
+else
+  echo "objcopy not found; the binary keeps its line tables" >&2
+fi
+install -m 755 "$BIN" "$PKG_ROOT/usr/bin/myterm"
 
 # Refresh the desktop's caches, or the new icons are not seen until something
 # else rebuilds them.

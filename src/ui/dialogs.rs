@@ -384,6 +384,10 @@ impl SessionEditor {
                     ui.horizontal(|ui| {
                         ui.add_sized([180.0, theme::field_height(ui)], theme::field(&mut mapping.local_path));
                         if ui.button(tl!("Browse")).clicked() {
+                            // A portal dialog blocks this thread on a D-Bus
+                            // reply with no timeout; the guard keeps the stall
+                            // watchdog from calling that a freeze.
+                            let _dialog = crate::watchdog::modal();
                             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                 mapping.local_path = path.to_string_lossy().into_owned();
                             }
@@ -1551,6 +1555,9 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
 
 /// Native "open" dialog used by the private-key browser button.
 pub fn pick_key_file() -> Option<String> {
+    // The portal blocks this thread on a D-Bus reply with no timeout; the
+    // watchdog must not report the wait as a freeze.
+    let _dialog = crate::watchdog::modal();
     let picked = rfd::FileDialog::new()
         .set_title(t!("Select a private key"))
         .add_filter("Private keys", &["pem", "key", "ppk", "id_*"])

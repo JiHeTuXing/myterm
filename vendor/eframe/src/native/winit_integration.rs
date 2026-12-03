@@ -13,6 +13,17 @@ use egui_winit::accesskit_winit;
 ///
 /// These windows don't receive `RedrawRequested` events on Windows,
 /// so they need special handling to keep processing viewport commands.
+///
+/// `window.is_minimized()` used to be a synchronous `GetProperty` round trip,
+/// which made this per-frame check a freeze risk on X11. The vendored winit
+/// now maintains `_NET_WM_STATE` from the property-change events and answers
+/// this from a cached list, so asking the window is both exact and cheap.
+///
+/// Reading a copy out of `ViewportInfo` instead was considered and rejected:
+/// that copy is only refreshed on resize/focus/occlusion changes, so a window
+/// manager that minimises without one of those events would leave it stale
+/// for up to the cache TTL and break the "keep processing viewport commands
+/// while invisible" behaviour this function exists for.
 pub fn is_invisible_or_minimized(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }

@@ -589,6 +589,9 @@ impl Browser {
         let Some(conn) = conn else {
             return;
         };
+        // Modal: the portal blocks the UI thread until the user answers, and
+        // the watchdog must not report that wait as a freeze.
+        let _dialog = crate::watchdog::modal();
         let Some(paths) = rfd::FileDialog::new()
             .set_title(t!("Select files to upload"))
             .set_directory(self.local_path.clone())
@@ -609,6 +612,7 @@ impl Browser {
         let Some(conn) = conn else {
             return;
         };
+        let _dialog = crate::watchdog::modal();
         let dialog = rfd::FileDialog::new()
             .set_title(t!("Choose where to save {0}", entry.name.clone()))
             .set_directory(self.local_path.clone());

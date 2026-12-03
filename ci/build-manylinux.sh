@@ -25,7 +25,11 @@ export PATH="/usr/local/cargo/bin:${PATH}"
 rustc -V
 cargo -V
 
-cargo build --release --locked 2>&1 | tee /tmp/build.log
+# Line tables only: enough for a stall report's raw addresses to be mapped to
+# `file:line` with the release `myterm-<arch>.debug`, and small enough that the
+# .deb does not grow (the tables are split out in package-deb.sh).
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --release --locked 2>&1 | tee /tmp/build.log
 status="${PIPESTATUS[0]}"
 if [ "$status" -ne 0 ]; then
   # The runner cannot show container logs without admin rights, so keep the

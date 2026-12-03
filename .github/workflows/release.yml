@@ -25,6 +25,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test
         run: cargo test --lib -j 2
+      # The frame path is the thing that froze in the field, and it is not
+      # visible from the source: three `_NET_WM_STATE` reads and four
+      # `GetGeometry` reads per frame looked harmless and were ~400 round trips
+      # a second. This measures the bytes actually written to the X socket.
+      - name: Install Xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb libx11-dev
+      - name: Build (release, for the round-trip check)
+        run: cargo build --release -j 2
+      - name: No synchronous X round trips on the frame path
+        run: ci/x11-roundtrips.sh target/release/myterm
 
   windows-x64:
     name: windows-x64 (MSVC)
@@ -75,6 +85,7 @@ jobs:
           name: myterm-amd64
           path: |
             dist/*.deb
+            dist/*.debug
             dist/build-error-*.log
           if-no-files-found: ignore
 
@@ -103,6 +114,7 @@ jobs:
           name: myterm-arm64
           path: |
             dist/*.deb
+            dist/*.debug
             dist/build-error-*.log
           if-no-files-found: ignore
 
@@ -164,7 +176,7 @@ jobs:
             # pointed at `main` while the artefacts were built from `lite` -
             # the download and the source it claims to come from disagreed.
             # Pin the tag to the commit this run actually built.
-            body="$(printf '{"tag_name":"%s","target_commitish":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64)."}' \
+            body="$(printf '{"tag_name":"%s","target_commitish":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line; keep the matching one next to the installed binary when symbolising."}' \
               "$tag" "$GITHUB_SHA" "$version" "$GITHUB_RUN_NUMBER")"
             created="$(curl -sS -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \

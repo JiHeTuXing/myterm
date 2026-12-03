@@ -10,6 +10,8 @@
 //! * [`line_drawing`] - the DEC special graphics set, turned into box characters.
 //! * [`session_state`] - the tabs and splits that were on screen when the
 //!   program last closed, so they can be put back.
+//! * [`recovery`] - detecting a frozen window, saving its layout, and starting
+//!   a fresh process that reconnects.
 //! * [`ui`] - the egui/eframe front-end (tabs, sidebar, file browser, dialogs).
 
 pub mod config;
@@ -20,6 +22,7 @@ pub mod icon;
 pub mod instance;
 pub mod jumpserver;
 pub mod line_drawing;
+pub mod recovery;
 pub mod session_state;
 pub mod shortcuts;
 pub mod ssh;

@@ -109,6 +109,21 @@ impl PtyHandle {
             );
         }
 
+        // The recovery layer restarts the process with `execv`, and a shell
+        // holding a pty fd without `CLOEXEC` would outlive it: one leaked
+        // process per local tab, per restart, none of them visible on screen.
+        // The slave fd is closed in the parent below; the master is the one
+        // that survives.
+        //
+        // `dup`/`try_clone` do **not** copy `FD_CLOEXEC` (it is per-descriptor
+        // flag state, not part of the file description), so the flag has to be
+        // set on the clone as well - marking only `master` left the `try_clone`
+        // below inheritable and undid the whole point.
+        // SAFETY: `master` is a valid descriptor from `openpty`.
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
         // The program and its arguments are copied into C strings before the
         // fork, so the child allocates nothing.
         let c_program = match std::ffi::CString::new(program.clone()) {
@@ -236,6 +251,14 @@ impl PtyHandle {
                 anyhow::bail!("duplicating the terminal descriptor: {err}");
             }
         };
+
+        // The clone is a new descriptor: `FD_CLOEXEC` is not inherited by
+        // `dup`, so it has to be set again or the restart leaks this one.
+        // SAFETY: both files are open; the raw fd is only borrowed.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        }
 
         let alive = Arc::new(AtomicBool::new(true));
         let pid_slot = Arc::new(AtomicI32::new(pid));

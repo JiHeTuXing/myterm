@@ -852,7 +852,15 @@ impl GlowWinitRunning<'_> {
                 return Ok(EventResult::Wait);
             };
 
-            let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+            // The size from the last `Resized` event, not `window.inner_size()`:
+            // on X11 the latter is a synchronous `GetGeometry` round trip whose
+            // reply has no timeout, and this runs on every painted frame.
+            let screen_size_in_pixels: [u32; 2] = viewport
+                .egui_winit
+                .as_ref()
+                .map(|state| state.physical_size(window))
+                .unwrap_or_else(|| window.inner_size())
+                .into();
 
             {
                 frame_timer.pause();
@@ -926,7 +934,8 @@ impl GlowWinitRunning<'_> {
                 frame_timer.resume();
             }
 
-            let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+            // Cached from `Resized`, never a round trip (see the clear above).
+            let screen_size_in_pixels: [u32; 2] = egui_winit.physical_size(&window).into();
 
             if !clear_before_update {
                 painter.clear(screen_size_in_pixels, clear_color);
@@ -999,8 +1008,8 @@ impl GlowWinitRunning<'_> {
             }
         }
 
+        let _ = viewport;
         glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
-
         integration.report_frame_time(frame_timer.total_time_sec()); // don't count auto-save time as part of regular frame time
 
         integration.maybe_autosave(app.as_mut(), Some(&window));
@@ -1650,13 +1659,18 @@ impl GlutinWindowContext {
                 viewport_ui_cb,
             );
 
+            // Only Wayland needs this comparison. On X11 a resize always
+            // arrives as a `Resized` event, which `on_window_event` already
+            // handles, so `inner_size()` here would be two synchronous
+            // `GetGeometry` round trips per frame for nothing.
+            // See https://github.com/emilk/egui/issues/4196
+            #[cfg(feature = "wayland")]
             let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
 
             viewport.process_commands(egui_ctx, commands);
 
-            // For Wayland : https://github.com/emilk/egui/issues/4196
-            if cfg!(target_os = "linux")
-                && let Some(window) = &viewport.window
+            #[cfg(feature = "wayland")]
+            if let Some(window) = &viewport.window
                 && let Some(old_inner_size) = old_inner_size
             {
                 let new_inner_size = window.inner_size();
@@ -1881,7 +1895,8 @@ fn render_immediate_viewport(
         return;
     };
 
-    let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+    // Cached from `Resized`, never a round trip (see `State::physical_size`).
+    let screen_size_in_pixels: [u32; 2] = egui_winit.physical_size(window).into();
 
     change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
 

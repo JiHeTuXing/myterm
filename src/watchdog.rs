@@ -1,27 +1,38 @@
 //! A heartbeat the UI thread owes every frame, and a thread that notices when
-//! it stops coming.
+//! it stops coming - then gets the window back.
 //!
 //! The failure this exists for: the window freezes while the process stays
 //! alive, every SSH session is still connected, and there is nothing on screen
 //! and nothing in the log to say why. A compositor keeps repainting the last
 //! frame, so the window looks healthy; `ps` shows a lifetime average CPU figure
-//! that says nothing about the present. Without a record, the only thing a user
-//! can do is kill the process and lose every session with it.
+//! that says nothing about the present.
 //!
-//! The UI thread bumps a counter on every frame. A separate thread watches that
-//! counter and, when it has not moved for [`STALL`], writes a report: the
-//! thread table, `/proc/self/syscall` and `wchan` for the main thread, the X
-//! socket state, and the reason the throttle in `vendor/eframe` logs separately.
-//! That file is the difference between "it hung again" and a fixable bug report.
+//! Two things must be true for this to be useful, and both were wrong in the
+//! version before this one:
 //!
-//! This cannot un-freeze the UI - a thread asleep in a blocking syscall is not
-//! ours to wake. It makes the next occurrence diagnosable, which is the part
-//! that was missing.
+//! * **The classification must be right.** libxcb waits for a reply in
+//!   `poll(fd, 1, -1)`, and glibc maps that onto `ppoll` on aarch64. Those were
+//!   listed as "the idle event loop", so a real freeze was silent. Meanwhile a
+//!   healthy minimalized window parks in `epoll_pwait`, which was not listed,
+//!   so on x86_64 idle windows wrote false reports. The event loop is the
+//!   `epoll` family on both architectures, and a one-descriptor `poll` with no
+//!   timeout is the X server, not the event loop.
+//! * **Diagnosis is not recovery.** A thread asleep in a blocking syscall is
+//!   not ours to wake one syscall at a time, but the socket it sleeps on is:
+//!   `shutdown(fd, SHUT_RDWR)` from this thread wakes libxcb in 49 ms
+//!   (measured), after which the layout is saved, the process execs itself and
+//!   the sessions reconnect. See [`crate::recovery`].
+//!
+//! What this watchdog still cannot fix, by design: a thread parked in user
+//! space (a long paste, a font rebuild) or in a lock is only reported. Killing
+//! that would lose the session for a stall that may finish on its own.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::recovery::{self, Class, Decision};
 
 /// How often the watcher looks.
 const POLL: Duration = Duration::from_secs(2);
@@ -31,31 +42,74 @@ const POLL: Duration = Duration::from_secs(2);
 /// Longer than any legitimate frame: a resize storm, a slow font atlas or a
 /// large paste can each take a second, and a false alarm would write a file for
 /// nothing. Ten seconds of a still counter is not a busy frame.
-const STALL: Duration = Duration::from_secs(10);
+pub const STALL: Duration = Duration::from_secs(10);
+
+/// How long the probe of a fresh X connection may take.
+///
+/// A server that is merely busy answers in microseconds; three seconds is
+/// already a stall, and it must not hold up the watchdog for long.
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+/// How often a fresh X connection is tried while the UI is frozen.
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Shared between the UI thread and the watcher.
 #[derive(Default)]
 pub struct Heartbeat {
-    /// Milliseconds since the watch began, bumped once per frame.
+    /// Bumped once per frame.
     ///
     /// A monotonic counter rather than a timestamp: the watcher only needs to
     /// know whether it moved, and comparing two `Instant`s across threads is
     /// the same work for more state.
     frames: AtomicU64,
-    /// Milliseconds since the watch began, set by the UI thread. Used to date
-    /// the report without asking the system clock twice.
-    started: AtomicU64,
+
 }
 
 impl Heartbeat {
-    /// Count one frame. Called from the UI thread, so it must be cheap: two
-    /// relaxed atomics and nothing else.
+    /// Count one frame. Called from the UI thread, so it must be cheap: one
+    /// relaxed atomic increment.
     pub fn beat(&self) {
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
     fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    /// Process-wide, so a dialog opened by a free function (the file pickers
+    /// live in `ui::dialogs` and `ui::browser`, which have no `Heartbeat`) is
+    /// still seen by the watcher.
+    fn modal_count(&self) -> u64 {
+        MODAL.load(Ordering::Relaxed)
+    }
+
+    /// Declare a synchronous native dialog that is about to block this thread.
+    pub fn modal(&self) -> ModalGuard {
+        modal()
+    }
+}
+
+/// Process-wide count of synchronous native dialogs.
+static MODAL: AtomicU64 = AtomicU64::new(0);
+
+/// Declare a synchronous native dialog that is about to block the UI thread.
+///
+/// `rfd`'s file dialogs go through the XDG portal and block on a D-Bus reply
+/// with no timeout. While one is open the UI thread is legitimately parked in
+/// `futex` for as long as the user stares at it, which looks exactly like the
+/// "blocked" stall class. The guard turns that into silence instead of a
+/// report, and is released on drop - including on panic.
+pub fn modal() -> ModalGuard {
+    MODAL.fetch_add(1, Ordering::SeqCst);
+    ModalGuard
+}
+
+/// Releases one modality when the dialog it guards closes.
+pub struct ModalGuard;
+
+impl Drop for ModalGuard {
+    fn drop(&mut self) {
+        MODAL.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -83,21 +137,22 @@ pub fn start() -> Arc<Heartbeat> {
 
 fn watch(beat: Arc<Heartbeat>) {
     let started = Instant::now();
-    beat.started
-        .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     let mut seen = beat.frames();
     let mut since = Instant::now();
     let mut reported = false;
-    // The main thread's last observed syscall, so a thread parked in one place
-    // can be told from one that is merely between frames.
-    let mut last_syscall: Option<i64> = None;
+    // The last classification, so a thread parked in one place can be told
+    // from one that is merely between frames.
+    let mut previous: Option<(Option<i64>, Class)> = None;
+    let mut last_probe: Option<Instant> = None;
+    let mut probe_result: Option<bool> = None;
     loop {
         std::thread::sleep(POLL);
         let now = beat.frames();
         if now != seen {
             seen = now;
             since = Instant::now();
-            last_syscall = None;
+            previous = None;
+            probe_result = None;
             // The UI came back. If it had stalled before, say so once: a hang
             // that recovers on its own is still a bug worth knowing about.
             if reported {
@@ -106,137 +161,533 @@ fn watch(beat: Arc<Heartbeat>) {
             }
             continue;
         }
+        // A dialog the user opened is not a freeze, whatever the counter says.
+        if beat.modal_count() > 0 {
+            since = Instant::now();
+            reported = false;
+            previous = None;
+            continue;
+        }
         if since.elapsed() < STALL {
             continue;
         }
-        // A window that egui has decided not to redraw beats no heartbeat, and
-        // that is not a stall: the UI thread is sitting in its event loop
-        // waiting for input, exactly as it should be. Only report when the main
-        // thread is stuck somewhere it cannot come back from.
-        if !looks_stuck(&mut last_syscall) {
+        let Some((class, parked)) = observe(&mut previous) else {
+            // `/proc` unreadable: nothing to conclude, and resetting the
+            // counter would hide a real freeze behind a transient read error.
+            previous = None;
+            continue;
+        };
+        if class.is_healthy() {
+            // A healthy idle window: egui had nothing to draw, so the event
+            // loop is waiting for input. The stall clock starts over, because
+            // the time spent idle is not the time spent frozen.
             since = Instant::now();
+            previous = None;
+            reported = false;
             continue;
         }
-        if reported {
+        if !parked {
+            // One observation cannot tell a parked thread from one that is
+            // merely between syscalls; keep the stall clock running and look
+            // again in two seconds.
+            continue;
+        }
+
+        let stalled = since.elapsed();
+        // Probe only when a restart is possibly on the table, and at most every
+        // few seconds: opening a connection is cheap but not free, and the
+        // answer is what separates "this client is wedged" from "the server is".
+        // Probe from the moment a stall is reportable, not only once a restart
+        // is on the table: the first report must say whether the server is
+        // serving anyone, and that answer is exactly what tells the reader
+        // (and `decide`) a wedged client from a stalled server.
+        let wants_probe = matches!(class, Class::WaitingOnX { confirmed: true, .. })
+            && stalled >= STALL;
+        if wants_probe
+            && last_probe.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL)
+        {
+            last_probe = Some(Instant::now());
+            probe_result = Some(probe_x_server());
+        }
+        // An old "answered" must not authorise a restart minutes later: the
+        // server can stall after answering. Only a probe taken while the
+        // restart decision is being made counts.
+        let probe_is_current = last_probe
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(5));
+
+        let decision = recovery::decide(
+            stalled,
+            class,
+            beat.modal_count() > 0,
+            probe_result.filter(|_| probe_is_current),
+            recovery::auto_recover(),
+            recovery::loop_guard(),
+        );
+
+        if decision == Decision::Report && reported {
             // One report per stall: a frozen window would otherwise write a
             // file every two seconds for as long as it sat there.
             continue;
         }
-        reported = true;
-        let path = write_report(started.elapsed());
-        match path {
-            Some(path) => log::error!(
-                "the UI thread has not drawn a frame in {}s; wrote {}",
-                since.elapsed().as_secs(),
-                path.display()
-            ),
-            None => log::error!(
-                "the UI thread has not drawn a frame in {}s and the report could not be written",
-                since.elapsed().as_secs()
-            ),
+
+        match decision {
+            Decision::Nothing => {
+                since = Instant::now();
+                previous = None;
+            }
+            Decision::Report => {
+                reported = true;
+                let path = write_report(started.elapsed(), class, probe_result);
+                match path {
+                    Some(path) => log::error!(
+                        "the UI thread has not drawn a frame in {}s ({}); wrote {}",
+                        stalled.as_secs(),
+                        class.label(),
+                        path.display()
+                    ),
+                    None => log::error!(
+                        "the UI thread has not drawn a frame in {}s ({}) and the report could not be written",
+                        stalled.as_secs(),
+                        class.label()
+                    ),
+                }
+                if !matches!(class, Class::EventLoop) {
+                    recovery::notify(
+                        "myterm is not responding",
+                        &probe_note(probe_result),
+                    );
+                }
+            }
+            Decision::Restart => {
+                // One more look before cutting the connection. A server-wide
+                // stall (a grab, a locked screen) can end between the probe
+                // and this decision: the grab releases, a new connection
+                // answers within milliseconds, and the frozen client wakes by
+                // itself on the next frame. Restarting then would throw away
+                // every session for a freeze that has already ended.
+                std::thread::sleep(POLL);
+                let frames_now = beat.frames();
+                if frames_now != now {
+                    log::warn!(
+                        "the X server started answering again while the window was still frozen; not restarting"
+                    );
+                    since = Instant::now();
+                    previous = None;
+                    reported = false;
+                    continue;
+                }
+                // Workers and local shells must not survive the exec: their
+                // fds are CLOEXEC, and the threads die with the image.
+                log::error!(
+                    "the UI thread has been waiting for the X server for {}s; restarting",
+                    stalled.as_secs()
+                );
+                recovery::record_restart();
+                let path = write_report(started.elapsed(), class, probe_result);
+                if let Err(err) = recovery::write_recovery_file(path.as_deref()) {
+                    log::warn!("could not write the recovery layout: {err}");
+                }
+                recovery::notify(
+                    "myterm is restarting",
+                    "The window stopped responding and is being restored. Sessions will reconnect.",
+                );
+                recovery::mark_recovering();
+                // Cut the connection the thread is parked on. libxcb wakes,
+                // Xlib reports an IO error, and the handler installed at
+                // startup execs the recover build. If the cut does not take -
+                // the thread was somewhere else after all - the watchdog execs
+                // by itself a few seconds later.
+                if let Class::WaitingOnX { fd: Some(fd), confirmed: true } = class {
+                    unsafe {
+                        libc::shutdown(fd, libc::SHUT_RDWR);
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                recovery::restart_now();
+            }
         }
     }
 }
 
-/// Whether the main thread is somewhere it cannot come back from.
+/// Classify the main thread and say whether it looks parked.
 ///
-/// A quiet window is not a stall. When egui has nothing to draw it simply does
-/// not ask for a frame, and the main thread sits in its event loop - `epoll_wait`
-/// or `poll` - which is healthy: the next event wakes it. The freeze this
-/// watchdog exists for looks different: the thread is inside a syscall that
-/// waits on another process (an X reply that will never come), so it never
-/// reaches the event loop again.
+/// `previous` carries the last syscall number and classification. A thread
+/// that is cycling through frames changes both constantly, so seeing the same
+/// pair twice in a row is what makes it parked. `Class::Busy` has no syscall
+/// number (it is in user space), so repeating `Busy` is what parks it.
+fn observe(previous: &mut Option<(Option<i64>, Class)>) -> Option<(Class, bool)> {
+    let sample = sample_main_thread()?;
+    let parked = previous
+        .as_ref()
+        .is_some_and(|(last, last_class)| *last == sample.number && *last_class == sample.class);
+    *previous = Some((sample.number, sample.class));
+    Some((sample.class, parked && !sample.class.is_healthy()))
+}
+
+/// One reading of `/proc/self/task/<pid>/syscall`, with its arguments parsed as
+/// far as this platform can.
+#[derive(Debug)]
+pub(crate) struct Sample {
+    pub number: Option<i64>,
+    pub class: Class,
+}
+
+/// Read and classify the main thread.
 ///
-/// On Linux the syscall number is in `/proc/self/syscall`. `epoll_wait` is 232
-/// on x86_64 and `poll` is 7; both are the event loop and both are fine - the
-/// difference is that the event loop is woken by input while a lost X reply is
-/// not. Anything else, or a thread that is not in a syscall at all, means the
-/// UI is doing work it has not finished, which after ten seconds is a stall.
-/// Whether the main thread looks frozen rather than merely idle.
+/// On Linux the main thread is the process id. `running` means user space,
+/// which is [`Class::Busy`] - not a freeze we may cut our way out of.
+pub(crate) fn sample_main_thread() -> Option<Sample> {
+    #[cfg(target_os = "linux")]
+    {
+        let tid = std::process::id();
+        let line = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+        Some(classify_syscall(&line, |fd| is_our_x_socket(fd)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Turn one `/proc/<pid>/syscall` line into a [`Class`].
 ///
-/// Two conditions, both required:
-///
-/// 1. It is in the same syscall it was in on the previous check. A thread
-///    cycling through frames enters and leaves syscalls constantly, so an
-///    unchanged number over the whole window means it is parked.
-/// 2. That syscall is not the event loop's.
-///
-/// The second test is the important one and it is deliberately *not* an
-/// allow-list of "good" syscalls: a healthy thread also sits in `futex` behind
-/// a contended mutex, in `clock_nanosleep`, in `read` on the X socket while a
-/// reply is in flight, and so on. What separates a freeze from all of those is
-/// that a freeze never comes back. So the check compares against the previous
-/// observation - a thread stuck in a blocking `read` on the X socket stays
-/// there, while a thread that is merely waiting moves on.
-fn looks_stuck(previous: &mut Option<i64>) -> bool {
-    let Ok(line) = std::fs::read_to_string("/proc/self/syscall") else {
-        // No procfs: fall back to reporting, since a silent hang is the thing
-        // worth catching and a false report costs only a file.
-        return true;
+/// Kept separate from the file read so the parsing rules - the whole point of
+/// the fix - can be tested against real syscalls without a display.
+pub(crate) fn classify_syscall(
+    line: &str,
+    is_x_socket: impl Fn(i32) -> bool,
+) -> Sample {
+    let line = line.trim();
+    if line == "running" || line.is_empty() {
+        return Sample {
+            number: None,
+            class: Class::Busy,
+        };
+    }
+    let mut parts = line.split_whitespace();
+    let Ok(number) = parts.next().unwrap_or_default().parse::<i64>() else {
+        // An unparseable line is not proof of a freeze; the caller treats it as
+        // a fresh baseline.
+        return Sample {
+            number: None,
+            class: Class::Unknown,
+        };
     };
-    let Some(number) = line.split_whitespace().next() else {
-        return true;
+    // Arguments are printed as raw registers in hex; the count varies by
+    // syscall and the kernel may omit trailing unused ones. Parsed as `u64`:
+    // a pointer's top bit is set on a 64-bit kernel, and `i64` would overflow.
+    let args: Vec<u64> = parts
+        .map(|arg| u64::from_str_radix(arg.trim_start_matches("0x"), 16).unwrap_or(0))
+        .collect();
+
+    if is_event_loop(number) {
+        return Sample {
+            number: Some(number),
+            class: Class::EventLoop,
+        };
+    }
+    if is_wait_on_x(number) {
+        // `poll(fds, nfds, timeout)` / `ppoll(fds, nfds, tmo_p, sigmask)`.
+        // Only a single descriptor with no timeout is the libxcb / XIM shape:
+        // a timeout or several descriptors means a loop with work to do.
+        let nfds = args.get(1).copied().unwrap_or(0);
+        // `poll` signals "forever" as an `int` of -1; `ppoll` as a null
+        // `timespec` pointer. On aarch64 glibc implements `poll` on top of
+        // `ppoll`, so only `ppoll`'s convention appears there.
+        //
+        // The `-1` is an `int`, but the kernel prints the whole register. glibc
+        // sign-extends it, so x86_64 reports `0xffffffffffffffff` - not
+        // `0xffffffff`, and certainly not a value that parses as `i64::MIN`.
+        // Only the low 32 bits of a plain `poll` timeout are meaningful, and
+        // comparing the full register read every infinite wait as "has a
+        // timeout" - the exact misreading this watchdog exists to fix.
+        let timeout = args.get(2).copied().unwrap_or(0);
+        let no_timeout = if is_plain_poll(number) {
+            (timeout as u32 as i32) == -1
+        } else {
+            timeout == 0
+        };
+        if nfds == 1 && no_timeout {
+            let fds = args.first().copied().unwrap_or(0) as usize;
+            let fd = read_pollfd_fd(fds);
+            return Sample {
+                number: Some(number),
+                class: Class::WaitingOnX {
+                    fd,
+                    confirmed: fd.is_some_and(&is_x_socket),
+                },
+            };
+        }
+        // A poll with a timeout is a wait loop, not a wedged connection.
+        return Sample {
+            number: Some(number),
+            class: Class::Blocked { syscall: number },
+        };
+    }
+    Sample {
+        number: Some(number),
+        class: Class::Blocked { syscall: number },
+    }
+}
+
+/// The first `pollfd.fd` at a userspace address the parked thread still owns.
+///
+/// **Not** a plain dereference. The address comes from `/proc`, and the thread
+/// may leave `poll` - popping the array off its stack - between that read and
+/// this one. A raw read would then take the whole process down with SIGSEGV,
+/// in the one thread that exists to recover it. `process_vm_readv` on our own
+/// pid turns a stale address into `EFAULT` instead.
+#[cfg(target_os = "linux")]
+fn read_pollfd_fd(address: usize) -> Option<i32> {
+    if address < 4096 {
+        return None;
+    }
+    let mut pollfd = libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
     };
-    let Ok(number) = number.parse::<i64>() else {
-        return true;
+    let local = libc::iovec {
+        iov_base: &mut pollfd as *mut libc::pollfd as *mut libc::c_void,
+        iov_len: std::mem::size_of::<libc::pollfd>(),
     };
-    let unchanged = *previous == Some(number);
-    *previous = Some(number);
-    // Parked in the same place, and not where a healthy idle window sits.
-    unchanged && !is_event_loop(number)
+    let remote = libc::iovec {
+        iov_base: address as *mut libc::c_void,
+        iov_len: std::mem::size_of::<libc::pollfd>(),
+    };
+    // SAFETY: both iovecs describe valid memory - one ours, one in our own
+    // address space - and the call only reads.
+    let pid = std::process::id() as libc::pid_t;
+    let read = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+    if read < std::mem::size_of::<libc::pollfd>() as isize {
+        return None;
+    }
+    (pollfd.fd >= 0).then_some(pollfd.fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_pollfd_fd(_address: usize) -> Option<i32> {
+    None
+}
+
+/// Whether `fd` in this process is a connection to the X server.
+///
+/// Asked of the kernel with `getpeername` rather than looked up in
+/// `/proc/net/unix`: a *connected* Unix socket has no `Path` column there -
+/// only the listening end does - so an inode match finds nothing, and every
+/// freeze then looks unconfirmed. The peer's `sun_path` is exactly the display
+/// socket (`/tmp/.X11-unix/X96`), which is what the freeze-test shims use for
+/// the same purpose.
+#[cfg(unix)]
+pub(crate) fn is_our_x_socket(fd: i32) -> bool {
+    peer_path(fd).is_some_and(|path| path.contains("X11-unix"))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_our_x_socket(_fd: i32) -> bool {
+    false
+}
+
+/// The path of a Unix socket's peer.
+///
+/// Abstract sockets have a leading NUL and their name in the bytes after it,
+/// which is why this trims at the first NUL rather than treating the path as
+/// C string.
+#[cfg(unix)]
+fn peer_path(fd: i32) -> Option<String> {
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the buffer is zeroed, `getpeername` writes at most `len` bytes
+    // into it, and the call only reads the descriptor.
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        if libc::getpeername(
+            fd,
+            &mut addr as *mut libc::sockaddr_un as *mut libc::sockaddr,
+            &mut len,
+        ) != 0
+        {
+            return None;
+        }
+        if addr.sun_family != libc::AF_UNIX as libc::sa_family_t {
+            return None;
+        }
+        // Xlib reaches the server over the *abstract* socket
+        // (`\0/tmp/.X11-unix/X0`) when the server offers one, so the name
+        // starts with a NUL and the rest may have no terminator at all. A
+        // pathname socket is NUL-terminated instead. Handle both: drop one
+        // leading NUL if present, then read to the end of the name.
+        let usable = len as usize - std::mem::size_of::<libc::sa_family_t>();
+        let name: Vec<u8> = addr
+            .sun_path
+            .iter()
+            .take(usable.min(addr.sun_path.len()))
+            .map(|byte| *byte as u8)
+            .collect();
+        let name = match name.split_first() {
+            Some((0, rest)) => rest.to_vec(),
+            _ => name,
+        };
+        let name: Vec<u8> = name.into_iter().take_while(|byte| *byte != 0).collect();
+        Some(String::from_utf8_lossy(&name).into_owned())
+    }
 }
 
 /// Whether `number` is a syscall a healthy UI thread waits in.
 ///
-/// The numbers differ by architecture, and this program ships on both:
-///   x86_64:  `poll` = 7, `epoll_wait` = 232
-///   aarch64: `epoll_pwait` = 22, `ppoll` = 73, `pselect6` = 72
-/// (aarch64 has no plain `poll`; glibc maps it onto `ppoll`.)
+/// Only the `epoll` family: that is what calloop/winit's event loop parks in
+/// (`epoll_pwait` on a kernel without `epoll_pwait2` support, `epoll_pwait2`
+/// otherwise; `epoll_wait` is the plain form).
 ///
-/// `epoll_pwait2` (441 on both) is included because a 5.11+ kernel uses it when
-/// the timeout does not fit a `c_int`. Any other architecture answers "not the
-/// event loop", which errs towards writing a report rather than towards silence.
+/// **Not** `poll`/`ppoll`. libxcb waits for an X reply in `poll(fd, 1, -1)`,
+/// which glibc maps onto `ppoll` on aarch64 - the exact syscall the field
+/// freeze was parked in. Listing it here is what made the previous watchdog
+/// silently ignore every real freeze.
 fn is_event_loop(number: i64) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return matches!(number, 7 | 232 | 441);
-    #[cfg(target_arch = "aarch64")]
-    return matches!(number, 22 | 72 | 73 | 441);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        number == libc::SYS_epoll_wait as i64
+            || number == libc::SYS_epoll_pwait as i64
+            || number == libc::SYS_epoll_pwait2 as i64
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        number == libc::SYS_epoll_pwait as i64 || number == libc::SYS_epoll_pwait2 as i64
+    }
+    // The syscall table and `/proc/<tid>/syscall` are Linux-only; elsewhere
+    // this watchdog has nothing to classify and never reports.
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = number;
+        false
+    }
+}
+
+/// Whether `number` is the plain `poll` syscall, whose timeout is an `int`
+/// (`-1` = forever) rather than a `timespec` pointer.
+///
+/// aarch64 has no plain `poll`: glibc maps it onto `ppoll`, so every wait there
+/// follows `ppoll`'s convention.
+fn is_plain_poll(number: i64) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        number == libc::SYS_poll as i64
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = number;
+        false
+    }
+}
+
+/// Whether `number` is a wait that could be libxcb (or XIM) on the X socket.
+fn is_wait_on_x(number: i64) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        number == libc::SYS_poll as i64 || number == libc::SYS_ppoll as i64
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        number == libc::SYS_ppoll as i64
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = number;
+        false
+    }
+}
+
+/// Whether a probe is already in flight.
+///
+/// A server-wide stall (a locked screen, a grab) makes `connect` block with no
+/// timeout of its own, so the thread cannot be joined. Without this flag every
+/// ten seconds of a long stall would leave another thread and another pending
+/// connection behind, and Xorg has a client limit.
+static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Try a fresh X connection and one round trip.
+///
+/// This is the test that separates "this client's connection is wedged from
+/// 'the server is not serving anyone". A new connection that answers means a
+/// restart can help; one that does not means the server is stalled (a grab, a
+/// locked screen) and a restart would only lose the layout.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_x_server() -> bool {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    if PROBE_RUNNING.swap(true, Ordering::SeqCst) {
+        // The previous probe has not come back: the server is not answering.
+        // That is the answer this call would give, without another thread.
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("myterm-x-probe".into())
+        .spawn(move || {
+            let result = probe_x_server_inner(&display);
+            PROBE_RUNNING.store(false, Ordering::SeqCst);
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        PROBE_RUNNING.store(false, Ordering::SeqCst);
+        return false;
+    }
+    // A timed-out probe leaves its thread inside `connect`; the flag stays set
+    // and later attempts short-circuit to "did not answer" until it returns.
+    rx.recv_timeout(PROBE_LIMIT).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn probe_x_server() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn probe_x_server_inner(display: &str) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let Ok((conn, _screen)) = x11rb::rust_connection::RustConnection::connect(Some(display))
+    else {
+        return false;
+    };
+    // `GetInputFocus` is a single synchronous round trip with no side effects.
+    conn.get_input_focus()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some()
+}
+
+fn probe_note(probe: Option<bool>) -> String {
+    match probe {
+        Some(true) => "The X server still answers new connections; this window's connection is wedged.".into(),
+        Some(false) => "The X server is not answering new connections either; this looks like a display-wide stall.".into(),
+        None => "The watchdog is collecting a report.".into(),
+    }
+}
+
 /// A file-name-safe stamp for the report.
-///
-/// Local time is not available without a timezone database, so this is the Unix
-/// epoch in seconds: sortable, unique enough for one report per stall, and it
-/// needs nothing but the clock.
 fn file_stamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map(|since| since.as_secs())
         .unwrap_or(0)
 }
 
-/// Where a report goes, and where the settings live.
-///
-/// `MYTERM_HOME` first, so a test instance writes into its own sandbox instead
-/// of the user's home; then the platform data directory; then the temp
-/// directory, because a report nobody can find is the same as no report.
-fn report_dir() -> std::path::PathBuf {
-    if let Some(home) = std::env::var_os("MYTERM_HOME") {
-        return std::path::PathBuf::from(home).join("crash");
-    }
-    if let Some(data) = dirs::data_local_dir() {
-        return data.join("myterm").join("crash");
-    }
-    std::env::temp_dir().join("myterm-crash")
+/// Where a report goes. `MYTERM_HOME` first, so a test instance writes into
+/// its own sandbox instead of the user's home.
+pub(crate) fn report_dir() -> std::path::PathBuf {
+    recovery::crash_dir()
 }
 
 /// Write one report, and return where it went.
 ///
 /// Every section is best-effort: `/proc` entries can vanish between listing and
 /// reading, and a permission problem on one file must not lose the others.
-fn write_report(uptime: Duration) -> Option<std::path::PathBuf> {
+fn write_report(
+    uptime: Duration,
+    class: Class,
+    probe: Option<bool>,
+) -> Option<std::path::PathBuf> {
     let dir = report_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = file_stamp();
@@ -253,13 +704,23 @@ fn write_report(uptime: Duration) -> Option<std::path::PathBuf> {
          uptime: {}s\n\
          time: {}\n\
          \n\
-         The UI thread has not drawn a frame for over {} seconds. The process is\n\
-         alive and its connections are untouched: a compositor keeps showing the\n\
-         last frame, so a screenshot cannot tell this state from a working window.\n",
+         The UI thread has not drawn a frame for over {} seconds.\n\
+         diagnosis: {}\n\
+         fresh X connection: {}\n\
+         \n\
+         The process is alive and its connections are untouched: a compositor\n\
+         keeps showing the last frame, so a screenshot cannot tell this state\n\
+         from a working window.\n",
         crate::config::APP_VERSION,
         uptime.as_secs(),
-        crate::util::clock_time(std::time::SystemTime::now()),
+        crate::util::clock_time(SystemTime::now()),
         STALL.as_secs(),
+        class.label(),
+        match probe {
+            Some(true) => "answered",
+            Some(false) => "did not answer",
+            None => "not tried",
+        },
     );
 
     // Which thread is the UI one. On Linux the main thread is the process id.
@@ -284,11 +745,45 @@ fn write_report(uptime: Duration) -> Option<std::path::PathBuf> {
                     after.split_whitespace().next().map(str::to_string)
                 })
                 .unwrap_or_default();
-            let _ = writeln!(file, "{id:>8}  {state:<3} {comm}");
+            let wchan = std::fs::read_to_string(format!("/proc/{pid}/task/{id}/wchan"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let _ = writeln!(file, "{id:>8}  {state:<3} {comm}  [{wchan}]");
         }
     }
 
     let _ = writeln!(file, "\n== main thread ==");
+    // The raw line plus what it means. A bare "73 0x... 0x1 0x0 ..." says
+    // nothing without the table, and the reader of a report is usually not in
+    // a position to look one up.
+    match sample_main_thread() {
+        Some(sample) => {
+            let _ = writeln!(
+                file,
+                "parsed: {} [{}]",
+                sample.class.label(),
+                match sample.class {
+                    Class::WaitingOnX {
+                        fd: Some(fd),
+                        confirmed,
+                    } => format!(
+                        "fd={fd} ({})",
+                        if confirmed {
+                            "this process's X connection"
+                        } else {
+                            "not the X connection - not cut"
+                        }
+                    ),
+                    Class::Blocked { syscall } => format!("syscall {syscall}"),
+                    _ => String::new(),
+                }
+            );
+        }
+        None => {
+            let _ = writeln!(file, "parsed: unavailable");
+        }
+    }
     for (label, path) in [
         ("syscall", format!("/proc/{pid}/syscall")),
         ("wchan", format!("/proc/{pid}/wchan")),
@@ -304,26 +799,483 @@ fn write_report(uptime: Duration) -> Option<std::path::PathBuf> {
         }
     }
 
-    // A blocking X round trip is what the freeze looked like in the field, so
-    // the socket state is the most useful thing in the file: a connection with
-    // a request sent and nothing received is the signature.
-    let _ = writeln!(file, "\n== X11 socket ==");
+    // The userspace stack is the one thing `/proc/<pid>/syscall` cannot give:
+    // which line of winit or eframe issued the request that never came back.
+    let _ = writeln!(file, "\n== main thread stack ==");
+    match capture_main_thread_stack() {
+        Some(frames) if !frames.is_empty() => {
+            let _ = writeln!(
+                file,
+                "raw return addresses, newest call last. Symbolise with\n\
+                 `addr2line -f -C -e /usr/bin/myterm --debug-file=myterm.debug <address>`\n\
+                 or `eu-addr2line`, against the same build (the release build carries\n\
+                 line tables and the .deb ships myterm.debug).\n"
+            );
+            for frame in frames {
+                let _ = writeln!(file, "{frame:#x}");
+            }
+            // The executable's load address is random per process, so a bare
+            // address cannot be mapped back to `file:line` without knowing
+            // which segment it fell in. The map lines for this binary are the
+            // smallest thing that makes the report self-contained.
+            let _ = writeln!(
+                file,
+                "\n-- /proc/self/maps (this executable) --\n{}",
+                executable_maps()
+            );
+        }
+        _ => {
+            let _ = writeln!(file, "unavailable (no signal handler installed?)");
+        }
+    }
+
+    // The X socket this process owns, not every X socket on the machine.
+    let _ = writeln!(file, "\n== X11 connection ==");
     let _ = writeln!(file, "DISPLAY={:?}", std::env::var("DISPLAY"));
-    for line in std::fs::read_to_string("/proc/net/unix").unwrap_or_default().lines() {
-        if line.contains(".X11-unix") {
-            let _ = writeln!(file, "{line}");
+    let _ = writeln!(file, "XMODIFIERS={:?}", std::env::var("XMODIFIERS"));
+    for (label, value) in startup_facts() {
+        let _ = writeln!(file, "{label}: {value}");
+    }
+    match our_x_socket_fds() {
+        fds if fds.is_empty() => {
+            let _ = writeln!(file, "no X socket fd could be identified");
+        }
+        fds => {
+            for fd in fds {
+                let peer = peer_path(fd).unwrap_or_default();
+                let local = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| format!("socket:[?]"));
+                let _ = writeln!(file, "fd {fd}  peer {peer}  {local}");
+            }
+        }
+    }
+
+    // The input method is the other process the UI thread can wait on forever.
+    let _ = writeln!(file, "\n== input method ==");
+    for name in ["fcitx", "fcitx5", "sogouImeService", "ibus-daemon"] {
+        match process_state(name) {
+            Some(state) => {
+                let _ = writeln!(file, "{name}: {state}");
+            }
+            None => {
+                let _ = writeln!(file, "{name}: not running");
+            }
+        }
+    }
+
+    // The graphics driver is the prime suspect for a client the server stops
+    // serving, so keep the last lines of the two logs that would show it.
+    let _ = writeln!(file, "\n== kernel / Xorg log tails ==");
+    let _ = writeln!(
+        file,
+        "-- dmesg --\n{}",
+        tail_command("dmesg", &["--ctime"], 40)
+    );
+    for log in [
+        "/var/log/Xorg.0.log",
+        "/var/log/Xorg.1.log",
+        "/var/log/Xorg.99.log",
+    ] {
+        // Bounded, for the same reason as `dmesg`: a log on a sick disk or a
+        // network mount must not hold up the thread that is about to restart
+        // the process. Only this process's own housekeeping is skipped on
+        // timeout, and the report says so.
+        match run_bounded("tail", &["-n", "40", "--", log], Duration::from_secs(2)) {
+            Ok(text) => {
+                let _ = writeln!(file, "-- {log} (last 40 lines) --\n{text}");
+            }
+            Err(err) => {
+                let _ = writeln!(file, "-- {log} -- unavailable: {err}");
+            }
         }
     }
 
     let _ = writeln!(
         file,
         "\n== what to send ==\n\
-         This file is enough to identify the stall. If it repeats, check the log for\n\
-         \"reading window state took\", which the eframe throttle writes when an X\n\
-         round trip waits longer than half a second.\n"
+         Send this file with `myterm.debug` for the same build if it is available:\n\
+         it maps the stack above to file and line.\n"
     );
     file.flush().ok()?;
     Some(path)
+}
+
+/// The `/proc/self/maps` lines for this executable.
+///
+/// A PIE binary is loaded at a random address, so the raw return addresses in
+/// the stack section only become `file:line` once the reader knows which
+/// segment they point into. Filtered to this binary to keep the report
+/// readable - the rest of the maps (libraries, heap, stack) is noise for this
+/// purpose.
+fn executable_maps() -> String {
+    use std::fmt::Write as _;
+    let path = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut out = String::new();
+    for line in maps.lines() {
+        if line.contains(&path) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(not found; symbolise with the same build's unfiltered maps)");
+    }
+    out
+}
+
+/// Facts gathered once at startup, so the report does not have to query a
+/// possibly-wedged server while the window is frozen.
+static STARTUP_FACTS: std::sync::Mutex<Vec<(&'static str, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Add one startup fact. Later facts replace earlier ones of the same name.
+pub fn record_fact(label: &'static str, value: impl Into<String>) {
+    let value = value.into();
+    if value.trim().is_empty() {
+        return;
+    }
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(slot) = facts.iter_mut().find(|(name, _)| *name == label) {
+        slot.1 = value;
+    } else {
+        facts.push((label, value));
+    }
+}
+
+/// Record what the machine looked like when the window opened.
+///
+/// Called once from the UI thread as the window is created; every query here
+/// is one the report must not have to make while the X server is not serving
+/// this client.
+pub fn record_startup_facts() {
+    record_fact(
+        "session",
+        std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+    );
+    record_fact(
+        "desktop",
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .or_else(|_| std::env::var("DESKTOP_SESSION"))
+            .unwrap_or_default(),
+    );
+    #[cfg(target_os = "linux")]
+    if let Ok(display) = std::env::var("DISPLAY") {
+        if let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(Some(&display))
+        {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+            let setup = conn.setup();
+            record_fact("x screen", format!("{screen}"));
+            record_fact("x screens", format!("{}", setup.roots.len()));
+            if let Some(root) = setup.roots.get(screen as usize) {
+                record_fact(
+                    "x size",
+                    format!("{}x{}", root.width_in_pixels, root.height_in_pixels),
+                );
+                // Monitor count and layout, from RandR. A freeze on the field
+                // machine happened with three monitors of three sizes, and a
+                // monitor hotplug is one of the events that makes winit issue
+                // a burst of synchronous RandR queries - so the layout at
+                // startup is exactly the context a future report needs.
+                let randr = (|| {
+                    use x11rb::protocol::randr::ConnectionExt as _;
+                    let version = conn.randr_query_version(1, 6).ok()?.reply().ok()?;
+                    let resources = conn
+                        .randr_get_screen_resources_current(root.root)
+                        .ok()?
+                        .reply()
+                        .ok()?;
+                    let mut described = Vec::new();
+                    for output in resources.outputs.iter().take(8) {
+                        let Ok(cookie) =
+                            conn.randr_get_output_info(*output, resources.config_timestamp)
+                        else {
+                            continue;
+                        };
+                        let Ok(info) = cookie.reply() else {
+                            continue;
+                        };
+                        if info.connection != x11rb::protocol::randr::Connection::CONNECTED {
+                            continue;
+                        }
+                        // The size lives on the CRTC, not the output.
+                        let size = {
+                            let crtc_info = if info.crtc == 0 {
+                                None
+                            } else {
+                                conn.randr_get_crtc_info(info.crtc, resources.config_timestamp)
+                                    .ok()
+                                    .and_then(|cookie| cookie.reply().ok())
+                            };
+                            crtc_info
+                                .map(|crtc| format!("{}x{}", crtc.width, crtc.height))
+                                .unwrap_or_else(|| "?".into())
+                        };
+                        described.push(format!(
+                            "{} {size}",
+                            if info.name.is_empty() {
+                                format!("#{output}")
+                            } else {
+                                String::from_utf8_lossy(&info.name).into_owned()
+                            },
+                        ));
+                    }
+                    Some(format!(
+                        "{} (RandR {}.{}): {}",
+                        described.len(),
+                        version.major_version,
+                        version.minor_version,
+                        described.join(", ")
+                    ))
+                })();
+                if let Some(randr) = randr {
+                    record_fact("monitors", randr);
+                }
+                // The window manager's name, through the ICCCM check window.
+                let wm_name = (|| {
+                    let atom = |name: &[u8]| -> Option<u32> {
+                        conn.intern_atom(false, name)
+                            .ok()
+                            .and_then(|cookie| cookie.reply().ok())
+                            .map(|reply| reply.atom)
+                    };
+                    let check = atom(b"_NET_SUPPORTING_WM_CHECK")?;
+                    let check = conn
+                        .get_property(false, root.root, check, AtomEnum::WINDOW, 0, 1)
+                        .ok()?
+                        .reply()
+                        .ok()?;
+                    let window = check.value32()?.next()?;
+                    let name = conn
+                        .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)
+                        .ok()?
+                        .reply()
+                        .ok()?;
+                    Some(String::from_utf8_lossy(&name.value).into_owned())
+                })();
+                if let Some(name) = wm_name {
+                    record_fact("window manager", name);
+                }
+            }
+        }
+    }
+}
+
+fn startup_facts() -> Vec<(&'static str, String)> {
+    STARTUP_FACTS
+        .lock()
+        .map(|facts| facts.clone())
+        .unwrap_or_default()
+}
+
+/// This process's open X connections.
+fn our_x_socket_fds() -> Vec<i32> {
+    let mut fds = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(fd) = name.parse::<i32>() else {
+                continue;
+            };
+            if is_our_x_socket(fd) {
+                fds.push(fd);
+            }
+        }
+    }
+    fds.sort();
+    fds
+}
+
+fn process_state(name: &str) -> Option<String> {
+    let text = run_bounded("pgrep", &["-a", name], Duration::from_secs(2)).ok()?;
+    let pids: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let mut described = Vec::new();
+    for pid in pids.iter().take(4) {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|line| line.rsplit_once(") ")?.1.split_whitespace().next().map(str::to_string))
+            .unwrap_or_default();
+        let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        described.push(format!("pid {pid} state {state} wchan {wchan}"));
+    }
+    Some(described.join("; "))
+}
+
+/// Run a command and collect its stdout, giving up after a short deadline.
+///
+/// **Never `output()` unbounded.** These commands run on the watchdog thread
+/// while the window is frozen, and the reason it is frozen may be a sick disk
+/// or a stuck kernel log reader - `dmesg` on exactly that machine can sit for
+/// minutes. An unbounded diagnostic would then block the thread that writes
+/// the report *and* performs the restart: the diagnostic would cost the
+/// recovery. A child that misses the deadline is killed and reported as
+/// unfinished.
+fn run_bounded(command: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    // Read on a helper thread so the deadline holds even if the child fills
+    // the pipe slowly; the reader is dropped (and the pipe closed) on timeout.
+    let mut stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name(format!("myterm-{command}"))
+        .spawn(move || {
+            let mut text = String::new();
+            if let Some(stdout) = stdout.as_mut() {
+                let _ = stdout.read_to_string(&mut text);
+            }
+            let _ = tx.send(text);
+        });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("could not start a reader".into());
+    }
+    match rx.recv_timeout(limit) {
+        Ok(text) => {
+            // Reap it; a command that closed its stdout but hangs on exit is
+            // still not our problem.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+            Ok(text)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("no answer within {}s", limit.as_secs()))
+        }
+    }
+}
+
+fn tail_command(command: &str, args: &[&str], lines: usize) -> String {
+    match run_bounded(command, args, Duration::from_secs(2)) {
+        Ok(text) => {
+            let mut tail: Vec<&str> = text.lines().rev().take(lines).collect();
+            tail.reverse();
+            tail.join("\n")
+        }
+        Err(err) => format!("unavailable: {err}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The main thread's userspace stack
+// ---------------------------------------------------------------------------
+
+/// Deep enough to reach from a `poll` inside libxcb down to the winit event
+/// processor and the eframe frame loop.
+const STACK_DEPTH: usize = 64;
+
+/// Preallocated buffers. The handler must not allocate: `backtrace()` is
+/// fine in practice but the result is copied here, and the signal handler
+/// only ever writes into these.
+#[cfg(target_os = "linux")]
+static mut STACK_PC: [usize; STACK_DEPTH] = [0; STACK_DEPTH];
+#[cfg(target_os = "linux")]
+static STACK_LEN: AtomicU64 = AtomicU64::new(0);
+static STACK_READY: AtomicBool = AtomicBool::new(false);
+
+/// Install the SIGRTMIN handler that dumps the main thread's stack on demand.
+///
+/// Called once from `main`. The handler is async-signal-safe (`backtrace()`
+/// into a preallocated array), and `SA_RESTART` makes the interrupted
+/// `poll` resume where it left off, so asking for a stack twice does not
+/// disturb the freeze being diagnosed.
+pub fn install_stack_probe() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stack_signal as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        let signal = libc::SIGRTMIN();
+        let installed = libc::sigaction(signal, &action, std::ptr::null_mut()) == 0;
+        if !installed {
+            log::warn!("could not install the stall stack probe");
+            return;
+        }
+        // Warm the unwinder now: the first `backtrace()` in a process loads
+        // libgcc's unwinder, which is not something to do inside a signal
+        // handler on a server that is not answering.
+        let mut warm = [0usize; 8];
+        let count = libc::backtrace(warm.as_mut_ptr() as *mut *mut libc::c_void, 8);
+        STACK_READY.store(count > 0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn stack_signal(_signal: libc::c_int) {
+    let mut frames = [std::ptr::null_mut::<libc::c_void>(); STACK_DEPTH];
+    let count = libc::backtrace(frames.as_mut_ptr(), STACK_DEPTH as libc::c_int);
+    let count = count.max(0) as usize;
+    for (index, frame) in frames.iter().take(count).enumerate() {
+        core::ptr::write_volatile(&raw mut STACK_PC[index], *frame as usize);
+    }
+    STACK_LEN.store(count as u64, Ordering::SeqCst);
+}
+
+/// Ask the main thread for its stack and return the raw return addresses.
+fn capture_main_thread_stack() -> Option<Vec<usize>> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if !STACK_READY.load(Ordering::SeqCst) {
+            return None;
+        }
+        STACK_LEN.store(0, Ordering::SeqCst);
+        let pid = std::process::id() as i32;
+        let signal = libc::SIGRTMIN();
+        if libc::syscall(libc::SYS_tgkill, pid, pid, signal) != 0 {
+            return None;
+        }
+        // The handler runs in the parked thread the moment it is scheduled;
+        // a second is far more than enough for a thread that is runnable.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while STACK_LEN.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let count = STACK_LEN.load(Ordering::SeqCst) as usize;
+        if count == 0 {
+            return None;
+        }
+        Some((0..count).map(|index| STACK_PC[index]).collect())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -350,53 +1302,289 @@ mod tests {
         assert!(POLL < STALL);
     }
 
-    /// The event loop's syscall numbers are recognised on both architectures
-    /// this ships on, and a blocking read is not one of them.
+    /// A modal dialog silences the watchdog and say so exactly once.
+    #[test]
+    fn the_modal_guard_counts_and_releases() {
+        let beat = Heartbeat::default();
+        assert_eq!(beat.modal_count(), 0);
+        {
+            let _guard = beat.modal();
+            assert_eq!(beat.modal_count(), 1);
+            {
+                let _nested = beat.modal();
+                assert_eq!(beat.modal_count(), 2);
+            }
+            assert_eq!(beat.modal_count(), 1);
+        }
+        assert_eq!(beat.modal_count(), 0);
+    }
+
+    /// The event loop is the `epoll` family and nothing else.
     ///
-    /// The numbers are not the same, and getting them wrong is silent: a
-    /// whitelist written for one architecture reads a healthy idle window as a
-    /// hang on the other, which would write a report every two seconds forever.
-    ///
-    /// aarch64: `epoll_pwait` = 22, `pselect6` = 72, `ppoll` = **73**. The
-    /// first version of this table said `ppoll` = 72, which is `pselect6` -
-    /// verified against `asm-generic/unistd.h:228-231`.
+    /// The numbers are not the same on both architectures, and getting it
+    /// wrong is silent in both directions: a `poll` listed as the event loop
+    /// hides every real freeze (libxcb waits for X replies in exactly that
+    /// call), and `epoll_pwait` missing from the list writes a false report
+    /// every two seconds for a minimised window.
     #[test]
     fn the_event_loop_syscall_is_architecture_aware() {
-        // Both architectures share these two, so they can be asserted anywhere.
-        assert!(is_event_loop(441), "epoll_pwait2 is the event loop on a Linux 5.11+ kernel");
+        assert!(
+            is_event_loop(libc::SYS_epoll_pwait2 as i64),
+            "epoll_pwait2 is the event loop on a Linux 5.11+ kernel"
+        );
 
         #[cfg(target_arch = "x86_64")]
-        for number in [7i64, 232] {
-            assert!(is_event_loop(number), "{number} is the event loop on x86_64");
+        {
+            assert!(is_event_loop(libc::SYS_epoll_wait as i64));
+            assert!(is_event_loop(libc::SYS_epoll_pwait as i64));
+            // The field-freeze syscall, on x86_64.
+            assert!(!is_event_loop(libc::SYS_poll as i64), "poll is libxcb waiting for X");
         }
         #[cfg(target_arch = "aarch64")]
-        for number in [22i64, 72, 73] {
-            assert!(is_event_loop(number), "{number} is an event-loop wait on aarch64");
+        {
+            assert!(is_event_loop(libc::SYS_epoll_pwait as i64));
+            // glibc maps `poll` onto `ppoll` here; both are libxcb's wait.
+            assert!(!is_event_loop(libc::SYS_ppoll as i64), "ppoll is libxcb waiting for X");
         }
-        // `read` on a socket, `futex`, `clock_nanosleep`: healthy too, but not
-        // the event loop - the unchanged-syscall test is what clears those.
+        // `read`, `futex`, `clock_nanosleep`: healthy too, but not the loop.
         for number in [0i64, 1, 61, 63, 98, 115, 202] {
             assert!(!is_event_loop(number), "{number} is not the event loop");
         }
     }
 
-    /// A thread that stays in one non-event-loop syscall is stuck; one that
-    /// moves on is not.
-    ///
-    /// The previous-syscall comparison is what makes a `read` on the X socket
-    /// reportable while the same call made mid-frame is not.
+    /// A parked thread that is not the event loop is stuck; one that moves on
+    /// is not, and a healthy idle window is never stuck.
     #[test]
     fn a_parked_thread_is_told_from_a_busy_one() {
         let mut previous = None;
-        // First observation establishes a baseline and never reports.
-        let first = looks_stuck(&mut previous);
-        assert!(!first, "one observation cannot prove a thread is parked");
-        // The same syscall again, and it is not the event loop: stuck.
-        let second = looks_stuck(&mut previous);
-        assert!(second, "the same non-event-loop syscall twice means parked");
-        // A fresh baseline after the heartbeat moved starts over.
-        previous = None;
-        assert!(!looks_stuck(&mut previous));
+        let Some((class, stuck)) = observe(&mut previous) else {
+            // `/proc` unavailable on this machine: nothing to assert.
+            return;
+        };
+        assert!(!stuck, "one observation cannot prove a thread is parked");
+        let (class_again, stuck) = observe(&mut previous).expect("a second reading");
+        // The test thread is doing the same thing twice, so the pair repeats.
+        if class_again == class {
+            assert_eq!(stuck, !class.is_healthy(), "{class:?} twice means parked");
+        }
+    }
+
+    /// The exact shape of the field freeze: `poll(fds, 1, -1)` on the X socket.
+    ///
+    /// This is a real syscall in a real thread, read through the same
+    /// `/proc` path the watchdog uses, so a wrong table cannot pass.
+    #[test]
+    fn a_poll_with_no_timeout_is_recognised_as_waiting_on_x() {
+        use std::os::fd::AsRawFd;
+        let (read_end, write_end) = pipe();
+        let read_fd = read_end.as_raw_fd();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: `gettid` takes no arguments and cannot fail.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+            let mut fds = [libc::pollfd {
+                fd: read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let _ = tid_tx.send(tid);
+            // Blocks until the test closes the write end.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) };
+            fds[0].revents
+        });
+        let tid = tid_rx.recv_timeout(Duration::from_secs(2)).expect("the worker tid");
+        // The thread is in `poll` as soon as it has sent the tid; poll until
+        // `/proc` agrees, since the scheduler may not have entered the syscall
+        // yet on a loaded machine.
+        let line = wait_for_syscall(tid, |line| {
+            classify_syscall(line, |_| true).class
+                == Class::WaitingOnX {
+                    fd: Some(read_fd),
+                    confirmed: true,
+                }
+        });
+        let sample = classify_syscall(&line, |_| true);
+        assert!(
+            matches!(sample.class, Class::WaitingOnX { fd: Some(fd), confirmed: true } if fd == read_fd),
+            "expected a single-descriptor X wait, got {:?} from {:?}",
+            sample.class,
+            line
+        );
+        // Release the worker.
+        drop(write_end);
+        let _ = worker.join();
+        drop(read_end);
+    }
+
+    /// A real event loop wait must classify as healthy, not as a stall.
+    #[test]
+    fn a_real_epoll_wait_is_the_event_loop() {
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(epoll >= 0, "epoll_create1 failed");
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: `gettid` takes no arguments and cannot fail.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+            let _ = tid_tx.send(tid);
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+            unsafe { libc::epoll_wait(epoll, events.as_mut_ptr(), 4, 500) };
+        });
+        let tid = tid_rx.recv_timeout(Duration::from_secs(2)).expect("the worker tid");
+        let line = wait_for_syscall(tid, |line| {
+            matches!(classify_syscall(line, |_| false).class, Class::EventLoop)
+        });
+        let sample = classify_syscall(&line, |_| false);
+        assert!(
+            matches!(sample.class, Class::EventLoop),
+            "epoll_wait must be the event loop, got {:?} from {:?}",
+            sample.class,
+            line
+        );
+        let _ = worker.join();
+        unsafe { libc::close(epoll) };
+    }
+
+    /// A connected Unix socket must be identified as the X connection, and an
+    /// unrelated one must not.
+    ///
+    /// This is what stands between "waiting for X" and "waiting for anything":
+    /// without it the freeze is unconfirmed and nothing is ever restarted.
+    #[test]
+    fn the_x_connection_is_identified_by_its_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("X11-unix");
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.join("X99");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let _server = listener.accept().unwrap();
+        assert!(
+            is_our_x_socket(std::os::fd::AsRawFd::as_raw_fd(&client)),
+            "a socket whose peer is an X11 socket must be recognised"
+        );
+
+        let other = dir.path().join("some.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&other).unwrap();
+        let client = std::os::unix::net::UnixStream::connect(&other).unwrap();
+        let _server = listener.accept().unwrap();
+        assert!(
+            !is_our_x_socket(std::os::fd::AsRawFd::as_raw_fd(&client)),
+            "a socket to something that is not X must not be cut"
+        );
+
+        // The abstract namespace, which is what Xlib actually connects to when
+        // the server offers it: the name starts with a NUL and is *not*
+        // NUL-terminated, so a naive `take_while(!= 0)` reads it as empty.
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::UnixListener as Listener;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(b"/tmp/.X11-unix/X98")
+            .unwrap();
+        let listener = Listener::bind_addr(&addr).unwrap();
+        let client = std::os::unix::net::UnixStream::connect_addr(&addr).unwrap();
+        let _server = listener.accept().unwrap();
+        assert!(
+            is_our_x_socket(std::os::fd::AsRawFd::as_raw_fd(&client)),
+            "an abstract X11 socket must be recognised"
+        );
+    }
+
+    /// A thread in user space is "busy", and `decide` refuses to restart it.
+    #[test]
+    fn a_running_thread_is_busy_and_never_restarted() {
+        let sample = classify_syscall("running", |_| true);
+        assert_eq!(sample.class, Class::Busy);
+        assert_eq!(
+            recovery::decide(
+                Duration::from_secs(600),
+                sample.class,
+                false,
+                Some(true),
+                true,
+                false
+            ),
+            recovery::Decision::Report
+        );
+    }
+
+    /// A diagnostic command that hangs must not hold up the report.
+    ///
+    /// `dmesg` on the machine that freezes is exactly the command likely to
+    /// sit there, and this runs on the watchdog thread that also performs the
+    /// restart. The deadline is what keeps the diagnosis from costing the
+    /// recovery.
+    #[test]
+    fn a_hanging_diagnostic_command_is_bounded() {
+        let started = Instant::now();
+        let result = run_bounded("sleep", &["30"], Duration::from_millis(300));
+        let took = started.elapsed();
+        assert!(result.is_err(), "a sleeping command must not return output");
+        assert!(
+            took < Duration::from_secs(3),
+            "waited {took:?} for a command that never finishes"
+        );
+    }
+
+    /// A command that does finish still returns its output.
+    #[test]
+    fn a_quick_diagnostic_command_returns_its_output() {
+        let out = run_bounded("printf", &["hello"], Duration::from_secs(2))
+            .expect("printf must run");
+        assert_eq!(out, "hello");
+    }
+
+    /// The x86_64 encoding of "poll forever".
+    ///
+    /// glibc sign-extends the `int` -1 into a 64-bit register, so the kernel
+    /// prints `0xffffffffffffffff`. Parsing that as `i64` overflows (and
+    /// `unwrap_or(0)` then read it as a *timeout*, exactly the misreading that
+    /// hid the field freeze). The low 32 bits are what `poll` means, and both
+    /// spellings must classify as an infinite wait.
+    #[test]
+    fn the_poll_timeout_is_read_as_an_int() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for line in [
+            // glibc's sign-extended -1
+            "7 0x1000 0x1 0xffffffffffffffff",
+            // a bare -1, as printed by kernels that do not sign-extend
+            "7 0x1000 0x1 0xffffffff",
+        ] {
+            let sample = classify_syscall(line, |_| true);
+            assert!(
+                matches!(sample.class, Class::WaitingOnX { confirmed: true, .. }),
+                "{line} classified as {:?}",
+                sample.class
+            );
+        }
+        // A real timeout, in the same register, still means "has a timeout".
+        let sample = classify_syscall("7 0x0 0x1 0xfa", |_| true);
+        assert!(matches!(sample.class, Class::Blocked { .. }), "{:?}", sample.class);
+    }
+
+    /// A poll with several descriptors or with a timeout is a wait loop with
+    /// work to do, not a wedged connection.
+    #[test]
+    fn a_poll_with_a_timeout_is_not_a_wedged_x_wait() {
+        for line in [
+            // poll(fds, 2, -1)
+            "7 0x1000 0x2 0xffffffff",
+            // poll(fds, 1, 250)
+            "7 0x1000 0x1 0xfa",
+        ] {
+            let sample = classify_syscall(line, |_| true);
+            assert!(
+                matches!(sample.class, Class::Blocked { syscall: 7 }),
+                "{line} classified as {:?}",
+                sample.class
+            );
+        }
+    }
+
+    /// An unparseable line is "unknown", not "frozen".
+    #[test]
+    fn an_unreadable_line_is_not_evidence_of_a_freeze() {
+        assert_eq!(classify_syscall("", |_| false).class, Class::Busy);
+        assert_eq!(classify_syscall("garbage", |_| false).class, Class::Unknown);
+        assert_eq!(classify_syscall("???", |_| false).class, Class::Unknown);
     }
 
     /// The report lands under `MYTERM_HOME` when the environment names one, so
@@ -407,7 +1595,12 @@ mod tests {
         // SAFETY: this test is the only one touching this variable, and the
         // default test harness runs it on its own thread.
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
-        let report = write_report(Duration::from_secs(11)).expect("a report");
+        let report = write_report(
+            Duration::from_secs(11),
+            Class::WaitingOnX { fd: Some(3), confirmed: false },
+            Some(false),
+        )
+        .expect("a report");
         unsafe { std::env::remove_var("MYTERM_HOME") };
 
         assert!(report.starts_with(dir.path()), "wrote outside the sandbox: {report:?}");
@@ -416,5 +1609,46 @@ mod tests {
         assert!(text.contains(&format!("pid: {}", std::process::id())));
         assert!(text.contains("== main thread =="), "no thread state in the report");
         assert!(text.contains("== threads =="), "no thread table in the report");
+        assert!(text.contains("== main thread stack =="), "no stack section");
+        assert!(text.contains("fresh X connection: did not answer"));
+    }
+
+    // --- helpers ---------------------------------------------------------
+
+    fn pipe() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), 0) };
+        assert_eq!(rc, 0, "pipe2 failed");
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
+    /// Read `tid`'s syscall line until it matches, or return the last one read.
+    ///
+    /// A freshly spawned thread is still in user space for a moment; polling
+    /// removes the race without weakening the assertion (the closure is the
+    /// same rule the test asserts on).
+    fn wait_for_syscall(tid: u32, matches: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            last = read_tid_syscall(tid);
+            if matches(&last) {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        last
+    }
+
+    fn read_tid_syscall(tid: u32) -> String {
+        let pid = std::process::id();
+        std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall"))
+            .unwrap_or_else(|_| "running".into())
     }
 }

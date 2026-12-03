@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Frame-path regression: the UI thread must not make synchronous X round trips
+# while the window is idle or receiving output.
+#
+# Why this exists: the freeze this project was chasing stayed invisible because
+# each fix was checked against its own patch rather than against the traffic
+# actually written to the X socket. The field stack was
+# `libxcb poll <- x11rb GetPropertyReply <- winit PropIterator::next_window`:
+# three `_NET_WM_STATE` reads and four `GetGeometry` reads per frame looked
+# harmless in the source and were ~400 round trips a second at 60 fps, each one
+# able to park the process forever.
+#
+# `ci/xcount.c` is an LD_PRELOAD shim that parses the request bytes this
+# process writes to its X socket and counts them per opcode on the main thread.
+# The numbers it prints are the ones the servers actually received.
+#
+# Usage: ci/x11-roundtrips.sh [binary]     (default: target/release/myterm)
+#
+# Requirements: Xvfb, cc. Exits 0 when the counts are zero, 77 (skipped) when
+# Xvfb is missing, 1 otherwise.
+
+set -euo pipefail
+
+BIN="${1:-target/release/myterm}"
+if [ ! -x "$BIN" ]; then
+  echo "no binary at $BIN (build one with: cargo build --release)" >&2
+  exit 1
+fi
+if ! command -v Xvfb >/dev/null 2>&1; then
+  echo "Xvfb not installed; skipping the round-trip check" >&2
+  exit 77
+fi
+if ! command -v cc >/dev/null 2>&1; then
+  echo "cc not installed; skipping the round-trip check" >&2
+  exit 77
+fi
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+WORK="$(mktemp -d)"
+DISPLAY_NUM=":${XVFB_DISPLAY_NUM:-98}"
+XVFB_PID=""
+APP_PID=""
+
+cleanup() {
+  [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
+  [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null || true
+  if [ -z "${KEEP_WORK:-}" ]; then rm -rf "$WORK"; else echo "kept: $WORK"; fi
+}
+trap cleanup EXIT
+
+cc -O1 -shared -fPIC -o "$WORK/xcount.so" "$HERE/xcount.c" -ldl -lpthread
+
+# A private, isolated display: never the user's desktop.
+Xvfb "$DISPLAY_NUM" -screen 0 1280x800x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
+XVFB_PID=$!
+for _ in $(seq 1 50); do
+  if xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+if ! xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then
+  echo "Xvfb did not come up on $DISPLAY_NUM" >&2
+  cat "$WORK/xvfb.log" >&2 || true
+  exit 1
+fi
+
+mkdir -p "$WORK/home"
+# `--recover` is not passed: this is a cold start with no layout, so nothing
+# has to reconnect and the run is only measuring the frame path.
+XCOUNT_OUT="$WORK/counts.txt" XCOUNT_STACKS="$WORK/stacks.txt" \
+LD_PRELOAD="$WORK/xcount.so" MYTERM_HOME="$WORK/home" DISPLAY="$DISPLAY_NUM" \
+  "$BIN" >"$WORK/app.log" 2>&1 &
+APP_PID=$!
+
+# Startup: the window appears, the first frame reads state once. Those reads are
+# expected - this check is about the steady state.
+sleep 20
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+  echo "the application exited during startup" >&2
+  tail -40 "$WORK/app.log" >&2 || true
+  exit 1
+fi
+
+echo "== idle window (20 s) =="
+sleep 20
+IDLE_MARK=$(wc -l <"$WORK/counts.txt")
+
+# The second phase is a *drawing* window, not just a blinking cursor. The field
+# freeze grew out of the repaint loop, so measuring only an idle window would
+# miss a round trip that runs once per painted frame. Mouse motion is what the
+# original investigation used to prove events still reached a frozen client;
+# here it keeps egui repainting, which is the load the check cares about.
+echo "== window under continuous repaint (20 s) =="
+if command -v xdotool >/dev/null 2>&1; then
+  # `xdotool search --name` relies on `_NET_WM_NAME`, which a bare Xvfb has no
+  # window manager to expose. `xwininfo -tree` reads the plain `WM_NAME` that
+  # winit always sets, so that is what ids the window here. `|| true`: a miss
+  # makes the helper exit non-zero, and under `pipefail` that used to abort the
+  # check before it printed a verdict.
+  WINDOW_ID="$(xwininfo -display "$DISPLAY_NUM" -root -tree 2>/dev/null \
+    | grep -i 'myterm' | head -1 \
+    | sed -n 's/^\( *\)\(0x[0-9a-fA-F]*\).*/\2/p' || true)"
+  if [ -n "$WINDOW_ID" ]; then
+    (
+      end=$((SECONDS + 20))
+      while [ "$SECONDS" -lt "$end" ]; do
+        # `DISPLAY=...` in the environment rather than `--display`: the latter
+        # is only accepted before the subcommand in older xdotool releases and
+        # prints "unknown opt" noise on every call when placed after it. The
+        # point is only to make the window repaint, which any pointer motion
+        # over it does.
+        DISPLAY="$DISPLAY_NUM" xdotool mousemove \
+          $((RANDOM % 600 + 100)) $((RANDOM % 400 + 100)) >/dev/null 2>&1 || true
+        sleep 0.05
+      done
+    ) &
+    REPAINT_PID=$!
+    wait "$REPAINT_PID" 2>/dev/null || true
+  else
+    echo "note: no myterm window found; measuring the idle window only" >&2
+    sleep 20
+  fi
+else
+  echo "note: xdotool missing; measuring the idle window only" >&2
+  sleep 20
+fi
+REPAINT_MARK=$(wc -l <"$WORK/counts.txt")
+echo "counts before repaint: $IDLE_MARK lines; after: $REPAINT_MARK lines"
+
+python3 - "$WORK/counts.txt" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path).read().splitlines()
+# Every five seconds the shim prints a block: a header then one line per op.
+blocks, current = [], None
+for line in lines:
+    if line.startswith("---"):
+        current = {"header": line, "ops": {}, "driver": {}}
+        blocks.append(current)
+    elif current is not None and "  " in line:
+        parts = line.strip().split()
+        # "op 14 3", "op 14 3 (driver 290)" or "GetProperty atom 252 3"
+        if parts and parts[0] == "op":
+            op = int(parts[1])
+            current["ops"][op] = int(parts[2])
+            if len(parts) >= 5 and parts[3] == "(driver":
+                count = parts[4].strip(")")
+                if count.isdigit():
+                    current["driver"][op] = int(count)
+        elif parts and parts[0] == "GetProperty":
+            current["ops"][("atom", int(parts[2]))] = int(parts[3])
+# Ignore the first two blocks (startup, where the first frame legitimately
+# reads geometry). Keep every block after that: a block is only printed when
+# the shim's five-second interval elapses, so each one is complete. Dropping
+# the last one as "partial" against a short run left zero samples, which used
+# to pass as a silent exit rather than a failure.
+steady = blocks[2:]
+if not steady:
+    print("FAIL: no steady-state samples were recorded", file=sys.stderr)
+    sys.exit(1)
+bad, driver = {}, {}
+for block in steady:
+    for op, count in block["ops"].items():
+        if op not in (14, 20, 40) or not count:
+            continue
+        own = count - block["driver"].get(op, 0)
+        if own > 0:
+            bad[op] = bad.get(op, 0) + own
+        if block["driver"].get(op):
+            driver[op] = driver.get(op, 0) + block["driver"][op]
+if driver:
+    print("note: driver-issued round trips (Mesa/llvmpipe, not our code): "
+          + ", ".join(f"op {op}: {n}" for op, n in sorted(driver.items())))
+if bad:
+    names = {14: "GetGeometry", 20: "GetProperty", 40: "TranslateCoordinates"}
+    print("FAIL: steady-state synchronous round trips on the main thread:", file=sys.stderr)
+    for op, count in sorted(bad.items()):
+        label = names.get(op, f"op {op}")
+        print(f"  {label}: {count}", file=sys.stderr)
+    print(f"\nFull counts: {path}", file=sys.stderr)
+    sys.exit(1)
+print(f"OK: {len(steady)} steady-state samples with no application-issued "
+      f"GetGeometry/GetProperty/TranslateCoordinates")
+PY

@@ -144,6 +144,28 @@ pub struct State {
 }
 
 impl State {
+    /// The window size last seen in a `Resized` event, in physical pixels.
+    ///
+    /// `None` only before the first `Resized`. Callers on X11 use this instead
+    /// of `window.inner_size()`, which is a synchronous `GetGeometry` round
+    /// trip per call and has no timeout.
+    pub fn cached_size(&self) -> Option<winit::dpi::PhysicalSize<u32>> {
+        self.cached_size
+    }
+
+    /// The current size in physical pixels, from the cache when possible.
+    ///
+    /// The fallback to `window.inner_size()` is for the first frame only, when
+    /// no `Resized` has been delivered yet.
+    pub fn physical_size(&self, window: &Window) -> winit::dpi::PhysicalSize<u32> {
+        match self.cached_size {
+            Some(size) => size,
+            None => window.inner_size(),
+        }
+    }
+}
+
+impl State {
     /// Construct a new instance
     pub fn new(
         egui_ctx: egui::Context,
@@ -1162,6 +1184,17 @@ impl State {
         self.apply_cursor(window, event_loop, cursor_icon, cursor_image.as_ref());
 
         let allow_ime = ime.is_some();
+        // On X11/XIM, `set_ime_allowed(false)` destroys the input context and a
+        // following `true` creates a fresh one - two synchronous round trips to
+        // the input method process, each awaited with no timeout. egui reports
+        // `ime: None` whenever the focused widget does not want IME, which
+        // includes moving focus from the terminal to a menu item and back, so
+        // toggling here turned every click into four XIM requests. The window
+        // keeps one input context for as long as it has focus instead; a
+        // widget that ignores IME text simply never receives any.
+        #[cfg(target_os = "linux")]
+        let is_toggling_ime = self.allow_ime != allow_ime && allow_ime;
+        #[cfg(not(target_os = "linux"))]
         let is_toggling_ime = self.allow_ime != allow_ime;
         if is_toggling_ime {
             self.allow_ime = allow_ime;
@@ -1181,11 +1214,22 @@ impl State {
 
         if let Some(ime) = ime {
             if !is_toggling_ime && ime.should_interrupt_composition {
-                // TODO(umajho): use a more proper way to interrupt composition
-                // if `winit` provides one in the future.
-
-                window.set_ime_allowed(false);
-                window.set_ime_allowed(true);
+                // egui sets this whenever focus moves to another widget
+                // (`Memory::request_focus`), i.e. on every click between the
+                // terminal and a field. On X11 the only way to express it is
+                // `set_ime_allowed(false)` followed by `true`, and each of
+                // those destroys or creates an input context through XIM -
+                // two synchronous round trips to fcitx with no timeout, per
+                // click, on the UI thread. Winit has nothing better; the
+                // composition is dropped by ignoring the pending preedit
+                // instead, which is what egui does on the next commit anyway.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    // TODO(umajho): use a more proper way to interrupt
+                    // composition if `winit` provides one in the future.
+                    window.set_ime_allowed(false);
+                    window.set_ime_allowed(true);
+                }
             }
 
             if ime.purpose != self.old_ime_purpose {
@@ -1195,9 +1239,11 @@ impl State {
 
             let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
             let ime_rect_px = pixels_per_point * ime.rect;
-            if self.ime_rect_px != Some(ime_rect_px)
-                || self.egui_ctx.input(|i| !i.events.is_empty())
-            {
+            // Only when the rectangle actually moved. `set_ime_cursor_area` is
+            // a synchronous `XSetICValues` whose reply is awaited with no
+            // timeout on XIM, and resending it on every key press put one
+            // round trip per typed character on the UI thread.
+            if self.ime_rect_px != Some(ime_rect_px) {
                 self.ime_rect_px = Some(ime_rect_px);
                 profiling::scope!("set_ime_cursor_area");
                 window.set_ime_cursor_area(
@@ -1213,6 +1259,11 @@ impl State {
             }
         } else {
             self.ime_rect_px = None;
+            #[cfg(target_os = "linux")]
+            {
+                // Nothing wants IME text. The context stays alive (see above),
+                // but nothing is composed until a widget asks again.
+            }
         }
 
         #[cfg(feature = "accesskit")]

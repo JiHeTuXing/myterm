@@ -14,6 +14,12 @@ pub struct Startup {
     pub session: Option<String>,
     pub host: Option<String>,
     pub connection: Option<Session>,
+    /// This launch is the watchdog restarting a frozen window.
+    ///
+    /// The layout and the list of sessions that were connected come from
+    /// `recover.toml`; the ordinary args are ignored, because whatever the
+    /// frozen window was showing is what has to come back.
+    pub recover: bool,
 }
 
 #[derive(Parser, Serialize, Deserialize)]
@@ -53,6 +59,12 @@ pub struct Args {
     /// Temporary JumpServer gateway connection; disables agent and monitoring
     #[arg(long, requires = "destination", conflicts_with = "identity")]
     jumpserver: bool,
+    /// Restart after a frozen window: restore the saved layout and reconnect.
+    ///
+    /// Set by the watchdog, never by a user. Hidden from `--help` because it
+    /// consumes a file the user did not write.
+    #[arg(long, hide = true)]
+    recover: bool,
 }
 
 impl Args {
@@ -123,6 +135,7 @@ impl Args {
             session: self.session,
             host: None,
             connection,
+            recover: self.recover,
         }
     }
 }

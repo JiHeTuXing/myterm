@@ -663,6 +663,15 @@ pub struct App {
     /// frozen one and write a report before the user has to kill the process.
     heartbeat: Arc<crate::watchdog::Heartbeat>,
 
+    /// Rate limit and change detection for the layout snapshot the watchdog
+    /// restarts from.
+    recovery_clock: std::cell::Cell<crate::recovery::PublishClock>,
+    /// What the last published snapshot was made of: the layout signature and
+    /// the per-tab liveness. Rebuilding the snapshot clones every session, so
+    /// it only happens when one of these moved.
+    recovery_signature: u64,
+    recovery_live: Vec<bool>,
+
     /// The command history every view writes to and reads from.
     ///
     /// One copy for the whole window rather than one per session: the same
@@ -814,6 +823,9 @@ impl App {
             blink_at: 0.0,
             uid: 0,
             heartbeat: crate::watchdog::start(),
+            recovery_clock: std::cell::Cell::new(crate::recovery::PublishClock::default()),
+            recovery_signature: 0,
+            recovery_live: Vec::new(),
 
             notice: None,
             lock: None,
@@ -827,18 +839,26 @@ impl App {
             layout_signature: 0,
         };
         app.apply_theme(&cc.egui_ctx);
-        if app.deferred_startup.is_none() {
+        if app.deferred_startup.is_none() && !startup.recover {
             app.startup(&startup);
+        }
+        // A `--recover` launch is the watchdog restarting a frozen window: the
+        // layout and the sessions that were connected come from
+        // `recover.toml`, whatever the ordinary arguments say. The file is
+        // consumed here so a later restart cannot replay it.
+        if startup.recover {
+            app.recover();
         }
         // A session named on the command line is a request for that session,
         // not for yesterday's window: only an unexplained launch restores.
         if app.tabs.is_empty()
+            && !startup.recover
             && app.deferred_startup.is_none()
             && app.store.config.restore_tabs
         {
             if let Some(state) = crate::session_state::WindowState::load() {
                 let had = state.tabs.len();
-                app.restore(state);
+                let _ = app.restore(state);
                 // Everything in the file was unusable - a layout written by a
                 // build that saved hostless tabs, or one hand-edited into
                 // nonsense. Nothing was restored, so the file is dropped rather
@@ -852,6 +872,26 @@ impl App {
                 }
             }
         }
+        // Everything the stall report would otherwise have to ask a server
+        // that is not answering this client: GL, WM, screen geometry.
+        if let Some(gl) = cc.gl.as_ref() {
+            use eframe::glow::HasContext as _;
+            // SAFETY: creation happens on the thread that owns the context.
+            unsafe {
+                if let Some(renderer) = gl.get_parameter_string(eframe::glow::RENDERER).into() {
+                    if !renderer.trim().is_empty() {
+                        crate::watchdog::record_fact("GL renderer", renderer);
+                    }
+                }
+                if let Some(version) = gl.get_parameter_string(eframe::glow::VERSION).into() {
+                    if !version.trim().is_empty() {
+                        crate::watchdog::record_fact("GL version", version);
+                    }
+                }
+            }
+        }
+        crate::watchdog::record_startup_facts();
+        app.publish_recovery();
         cc.egui_ctx.request_repaint();
         app
     }
@@ -1349,19 +1389,181 @@ impl App {
             && (!tab.session.protocol.is_remote() || !tab.session.host.trim().is_empty())
     }
 
+    /// Publish what the watchdog needs to restart into this window.
+    ///
+    /// Cheap: the same layout builder the five-second autosave uses, plus one
+    /// liveness check per tab. Rate-limited because a frozen UI cannot publish
+    /// anything, and the snapshot from a second earlier is what a restart
+    /// needs - not a fresh one per frame.
+    fn publish_recovery(&mut self) {
+        let mut clock = self.recovery_clock.get();
+        let due = clock.due();
+        self.recovery_clock.set(clock);
+        if !due {
+            return;
+        }
+        // Liveness first: it is one lock per tab, while `window_state` clones
+        // every session. The comment on `layout_now` notes that this clone is
+        // the largest recurring allocation an idle window makes, so it must not
+        // happen on the two-second recovery clock as well as on the layout
+        // autosave.
+        //
+        // `window_state` drops tabs the layout will not keep, so liveness has
+        // to be collected by the same filter or the flags land on the wrong
+        // tabs.
+        let live: Vec<bool> = self
+            .tabs
+            .iter()
+            .filter(|tab| Self::is_saved_tab(tab))
+            .map(|tab| tab.is_live())
+            .collect();
+        let signature = self.layout_now();
+        if signature == self.recovery_signature && live == self.recovery_live {
+            return;
+        }
+        let state = self.window_state();
+        self.recovery_signature = signature;
+        self.recovery_live = live.clone();
+        crate::recovery::publish(state, live);
+    }
+
+    /// Put back the window the watchdog restarted, and reconnect what was
+    /// connected.
+    ///
+    /// The layout is the same `window.toml` shape the ordinary restore uses,
+    /// so splits, titles and panel preferences all come back. What differs is
+    /// the session state: a tab whose session was live reconnects on its own
+    /// instead of waiting for a click, because the user never asked for it to
+    /// stop. A tab with no stored password stays idle - a restart must not
+    /// turn into a password prompt storm.
+    fn recover(&mut self) {
+        let Some(file) = crate::recovery::take_requested_recovery() else {
+            // Nothing to recover (a manual `--recover`): behave like a normal
+            // launch and restore the ordinary layout.
+            if let Some(state) = crate::session_state::WindowState::load() {
+                let _ = self.restore(state);
+            }
+            return;
+        };
+        let report = file.report.clone();
+        let recoverable = file.tabs.len();
+        let live: Vec<bool> = file.tabs.iter().map(|tab| tab.live).collect();
+        let mut state = crate::session_state::WindowState {
+            tabs: file.tabs.into_iter().map(|tab| tab.state).collect(),
+            active: file.active,
+        };
+        if state.tabs.is_empty() {
+            // The window that froze had nothing open. `restore` appends, so
+            // calling it twice would duplicate everything; pick one source
+            // instead. The last layout `window.toml` holds is what the user
+            // would expect to come back, and an empty window would read as
+            // recovery having lost it.
+            if let Some(saved) = crate::session_state::WindowState::load() {
+                state = saved;
+            }
+        }
+        let wanted_active = state.active;
+        let landed = self.restore(state);
+
+        // `restore` filtered nothing but `recover.toml` was written from
+        // `window_state`, which applies the same filter - so indexes line up.
+        let mut reconnected = 0usize;
+        let mut waiting = 0usize;
+        let mut lost = 0usize;
+        // Indexed, not `zip`: a shorter `landed` would silently drop the tail
+        // and the notice would then claim a smaller total than the file held.
+        for position in 0..live.len() {
+            let was_live = live[position];
+            let Some(landed) = landed.get(position) else {
+                lost += 1;
+                continue;
+            };
+            if !was_live {
+                continue;
+            }
+            let Some(index) = *landed else {
+                lost += 1;
+                continue;
+            };
+            let Some(tab) = self.tabs.get(index) else {
+                continue;
+            };
+            if !tab.session.protocol.is_remote() {
+                continue;
+            }
+            if tab.session.password.is_empty() {
+                waiting += 1;
+                continue;
+            }
+            self.restart_tab_with(index, false);
+            reconnected += 1;
+        }
+        let body = if waiting > 0 || lost > 0 {
+            t!(
+                "The interface stopped responding and was restarted. {0} of {1} sessions reconnected; {2} are waiting for a password and {3} could not be restored.",
+                reconnected,
+                recoverable,
+                waiting,
+                lost
+            )
+            .to_string()
+        } else {
+            t!(
+                "The interface stopped responding and was restarted. {0} of {1} sessions reconnected.",
+                reconnected,
+                recoverable
+            )
+            .to_string()
+        };
+        let body = match report {
+            Some(path) => format!("{body} {}", t!("Report: {0}", path)),
+            None => body,
+        };
+        // `restore` already put the keyboard where the layout said; the
+        // reconnects above must not have moved it. Re-assert it so the window
+        // comes back on the tab the user was looking at - through `landed`,
+        // because `restore` may have dropped tabs before that position and a
+        // raw index would then select a different session.
+        if let Some(Some(index)) = landed.get(wanted_active) {
+            self.active = *index;
+        } else {
+            // The recorded tab was unusable; stay on whatever `restore` chose
+            // rather than jumping to a neighbour that happens to share its
+            // position.
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.pane_mut().view.want_focus = true;
+        }
+        self.notice = Some((body, std::time::Instant::now()));
+        log::warn!(
+            "recovered after a UI stall: {reconnected} reconnected, {waiting} waiting for a password, {lost} not restorable"
+        );
+    }
+
     /// Put back the tabs that were open when the program last closed.
     ///
     /// The tabs come back idle: nothing is dialled until the user asks. A
     /// window restored with eight tabs would otherwise open eight connections
     /// behind a blank window, and a machine that has been off for a week
     /// should not try to reach hosts that may have moved.
-    fn restore(&mut self, state: crate::session_state::WindowState) {
+    /// Returns one entry per input tab: `Some(index)` where it landed in
+    /// `self.tabs`, `None` when the tab was unusable and dropped.
+    ///
+    /// The recovery path carries a "was connected" flag per tab, and it must
+    /// land on the same tab it was recorded for. Addressing by position in
+    /// `self.tabs` would be wrong the moment `restore` drops one - the flags
+    /// would shift and the window would dial the *next* session instead, which
+    /// is worse than not reconnecting at all.
+    fn restore(&mut self, state: crate::session_state::WindowState) -> Vec<Option<usize>> {
+        let mut landed = Vec::new();
         for tab_state in state.tabs {
             // A remote tab with no host cannot be connected, so restoring it
             // only brings back something that reads "restored from the previous
             // session" and ignores Enter. Older builds wrote those; they are
             // dropped here rather than kept alive by the next save.
             if tab_state.session.protocol.is_remote() && tab_state.session.host.trim().is_empty() {
+                landed.push(None);
                 continue;
             }
             // The layout never carried a password - it is plain text - so a
@@ -1382,6 +1584,7 @@ impl App {
                 }
             }
             let index = self.new_tab(session);
+            landed.push(Some(index));
             let Some(tab) = self.tabs.get_mut(index) else {
                 continue;
             };
@@ -1440,6 +1643,7 @@ impl App {
             self.active = state.active.min(self.tabs.len() - 1);
             self.tabs[self.active].pane_mut().view.want_focus = true;
         }
+        landed
     }
 
     fn sink_for_handles(handles: &PaneHandles, ctx: Context) -> TermSink {
@@ -2514,6 +2718,10 @@ impl eframe::App for App {
         }
         self.autosave_layout(ctx);
         self.autosave_history();
+        // Keep the watchdog's restart snapshot in step with the window. Done
+        // after the layout autosave so a restart and a clean quit agree on what
+        // the window looked like.
+        self.publish_recovery();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3365,6 +3573,11 @@ impl App {
     /// keeps the split layout the user arranged instead of collapsing it into
     /// one view the way closing and reopening the tab would.
     fn restart_tab(&mut self, index: usize) {
+        self.restart_tab_with(index, true);
+    }
+
+    /// Reconnect one tab, optionally without moving the keyboard to it.
+    fn restart_tab_with(&mut self, index: usize, activate: bool) {
         let scrollback = self.store.config.scrollback;
         let palette = self.palette.clone();
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -3431,7 +3644,12 @@ impl App {
             // itself. SCP/SFTP ride a transport and want none.
             pane.wants_shell = matches!(session.protocol, Protocol::Ssh | Protocol::Local);
         }
-        self.active = index;
+        // Connecting a tab the user just clicked brings it to the front; a
+        // recovery reconnect of several tabs must not move the keyboard, so
+        // the caller says which it is.
+        if activate {
+            self.active = index;
+        }
         match session.protocol {
             // A local tab has no transport to dial. Without this branch it fell
             // into `start_ssh` - after its shell had already been killed above -
@@ -3512,6 +3730,7 @@ impl App {
             sanitize_for_filename(&session_name),
             timestamp_for_filename(),
         );
+        let _dialog = crate::watchdog::modal();
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&name)
             // One extension only: GTK appends the first one it is given when
@@ -7660,6 +7879,9 @@ mod tests {
             blink_at: 0.0,
             uid: 0,
             heartbeat: crate::watchdog::start(),
+            recovery_clock: std::cell::Cell::new(crate::recovery::PublishClock::default()),
+            recovery_signature: 0,
+            recovery_live: Vec::new(),
             notice: None,
             lock: None,
             last_input: std::time::Instant::now(),
@@ -8187,7 +8409,7 @@ mod tests {
     #[test]
     fn a_session_with_no_host_is_not_launched_or_saved() {
         let (mut app, _dir) = test_app();
-        let mut blank = app.store.config.new_session(Protocol::Ssh);
+        let blank = app.store.config.new_session(Protocol::Ssh);
         assert!(blank.host.is_empty(), "a fresh session has no host yet");
 
         app.launch(blank.clone());
@@ -8226,7 +8448,7 @@ mod tests {
 
         let mut blank = TabState::default(); // no host
         blank.session.name = "New SSH session".into();
-        app.restore(WindowState {
+        let _ = app.restore(WindowState {
             active: 0,
             tabs: vec![blank],
         });
@@ -8728,6 +8950,84 @@ mod tests {
         );
     }
 
+    /// A tab `restore` drops must not shift the recovery "was connected" flags
+    /// onto its neighbours.
+    ///
+    /// The layout can hold a remote tab with no host (older builds wrote
+    /// them); `restore` drops it. If the reconnect loop addressed tabs by
+    /// position it would then reconnect the tab after the hole with the hole's
+    /// flag - dialling a session the user never had open, from a snapshot that
+    /// said so.
+    #[test]
+    fn a_dropped_tab_does_not_shift_the_recovery_flags() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        let (mut app, _dir) = test_app();
+        let mut good = app.store.config.new_session(Protocol::Ssh);
+        good.host = "10.0.0.9".into();
+
+        let landed = app.restore(WindowState {
+            active: 0,
+            tabs: vec![
+                // Unusable: a remote session with no host.
+                TabState::default(),
+                TabState {
+                    session: good.clone(),
+                    panes: vec![PaneState::default()],
+                    focused: 0,
+                    title: None,
+                    show_browser: false,
+                    show_sidebar: true,
+                },
+            ],
+        });
+        assert_eq!(landed, vec![None, Some(0)], "the hole is recorded, not skipped");
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].session.host, "10.0.0.9");
+    }
+
+    /// The recovery click-through: the active tab is mapped through the
+    /// landing table, so a dropped tab before it does not move the keyboard.
+    ///
+    /// `recover()` used the file's raw index, which selects a *different*
+    /// session as soon as `restore` drops one ahead of it.
+    #[test]
+    fn recovering_selects_the_same_tab_the_file_named() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        let (mut app, _dir) = test_app();
+
+        let mut first = app.store.config.new_session(Protocol::Ssh);
+        first.host = "10.0.0.1".into();
+        let mut second = app.store.config.new_session(Protocol::Ssh);
+        second.host = "10.0.0.2".into();
+        let tab = |session, title: &str| TabState {
+            session,
+            panes: vec![PaneState::default()],
+            focused: 0,
+            title: Some(title.into()),
+            show_browser: false,
+            show_sidebar: true,
+        };
+
+        // The file names tab 2 (the third entry); tab 1 is unusable and will
+        // be dropped, so a raw index would land on the wrong session.
+        let state = WindowState {
+            active: 2,
+            tabs: vec![tab(first.clone(), "a"), TabState::default(), tab(second, "c")],
+        };
+        let landed = app.restore(state);
+        assert_eq!(landed, vec![Some(0), None, Some(1)]);
+
+        let wanted_active = 2;
+        let index = landed.get(wanted_active).copied().flatten();
+        assert_eq!(index, Some(1), "the file's third tab became tab index 1");
+        assert_eq!(
+            app.tabs[index.unwrap()].session.host, "10.0.0.2",
+            "recovery must not land on a neighbouring session"
+        );
+    }
+
     /// Restoring puts the tabs back but dials nothing: every view comes up
     /// idle, so opening the program never starts eight SSH handshakes.
     #[test]
@@ -8759,7 +9059,7 @@ mod tests {
                 },
             ],
         };
-        app.restore(state);
+        let _ = app.restore(state);
         assert_eq!(app.tabs.len(), 2, "both tabs came back");
         let tab = &app.tabs[0];
         assert_eq!(tab.title(), "logs", "the rename survived");
@@ -9078,7 +9378,7 @@ mod tests {
             let (mut app, _dir) = test_app();
             let mut seeded = app.store.config.new_session(Protocol::Ssh);
             seeded.host = "10.0.0.5".into();
-            app.restore(WindowState {
+            let _ = app.restore(WindowState {
                 active: 0,
                 tabs: vec![TabState {
                     session: seeded,
@@ -9127,7 +9427,7 @@ mod tests {
         let (mut app, _dir) = test_app();
         let mut seeded = app.store.config.new_session(Protocol::Ssh);
         seeded.host = "10.0.0.6".into();
-        app.restore(WindowState {
+        let _ = app.restore(WindowState {
             active: 0,
             tabs: vec![TabState {
                 session: seeded,

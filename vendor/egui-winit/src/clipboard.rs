@@ -115,8 +115,10 @@ impl Clipboard {
     ///
     /// The backend handle is moved to a helper thread and handed back when it
     /// answers, so the deadline can be enforced without giving up the
-    /// connection. If it misses the deadline the handle is gone: the backends
-    /// are cheap to recreate and refusing to keep reading is the point.
+    /// connection. Missing the deadline does **not** lose it: the receiver is
+    /// kept in `pending_*`, and the next call collects the handle without
+    /// waiting. Losing it would silently downgrade every later copy to the
+    /// in-process fallback - text that never reached the desktop clipboard.
     pub fn get(&mut self) -> Option<String> {
         const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
         let fallback = self.clipboard.clone();

@@ -16,6 +16,14 @@ fn main() -> eframe::Result {
     env_logger::init();
     let cli = Args::parse();
 
+    // Everything a restart needs, before the window can freeze: the command
+    // line to exec, the X IO-error handler that runs it when the watchdog cuts
+    // the connection, and the signal handler that lets a stall report carry the
+    // UI thread's userspace stack. Each is a no-op when the platform or the
+    // environment cannot support it.
+    myterm::recovery::arm();
+    myterm::watchdog::install_stack_probe();
+
     #[cfg(windows)]
     let instance = match myterm::instance::Instance::start(&cli) {
         Ok(myterm::instance::Launch::Forwarded) => return Ok(()),
