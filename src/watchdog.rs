@@ -28,7 +28,9 @@
 //! that would lose the session for a stall that may finish on its own.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -127,6 +129,13 @@ impl Drop for ModalGuard {
 pub fn start() -> Arc<Heartbeat> {
     let beat = Arc::new(Heartbeat::default());
     if std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
+        return beat;
+    }
+    // The classification reads `/proc/<tid>/syscall`, and every decision
+    // depends on it. Without that file the watcher could only ever guess;
+    // running a thread that cannot conclude anything would be worse than not
+    // running one, because it would look like protection.
+    if !cfg!(target_os = "linux") {
         return beat;
     }
     let watched = Arc::clone(&beat);
@@ -342,6 +351,7 @@ fn watch(beat: Arc<Heartbeat>) {
                                 "fd {fd} is no longer this process's X connection; not cutting it"
                             );
                         } else {
+                            #[cfg(unix)]
                             unsafe {
                                 libc::shutdown(fd, libc::SHUT_RDWR);
                             }
@@ -995,7 +1005,10 @@ fn write_report_with(
         }
         fds => {
             for fd in fds {
+                #[cfg(unix)]
                 let peer = peer_path(fd).unwrap_or_default();
+                #[cfg(not(unix))]
+                let peer = String::new();
                 let local = std::fs::read_link(format!("/proc/self/fd/{fd}"))
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|_| format!("socket:[?]"));

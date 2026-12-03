@@ -438,11 +438,14 @@ static PREPARED_EXEC: OnceLock<Option<(CString, ExecArgv)>> = OnceLock::new();
 ///
 /// Raw pointers are not `Send`/`Sync`, so they are wrapped rather than made
 /// global. Every field is set once at startup and only ever read afterwards.
+#[cfg(unix)]
 struct ExecArgv(Vec<*const c_char>);
 
 // SAFETY: the pointers are only dereferenced by `execv`, which replaces the
 // process; nothing in this program reads through them.
+#[cfg(unix)]
 unsafe impl Send for ExecArgv {}
+#[cfg(unix)]
 unsafe impl Sync for ExecArgv {}
 
 /// Non-Unix builds have no `execv`; the watchdog never reports there (there is
