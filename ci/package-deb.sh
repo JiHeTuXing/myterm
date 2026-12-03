@@ -79,7 +79,7 @@ Version: ${DEB_VERSION}
 Architecture: ${DEB_ARCH}
 Maintainer: myterm <noreply@example.invalid>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1 | libgcc1, libx11-6, libxcb1, libxkbcommon0, libxcursor1, libxrandr2, libxi6, libgl1 | libgl1-mesa-glx
+Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1 | libgcc1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxrandr2, libxi6, libgl1 | libgl1-mesa-glx
 Recommends: libegl1 | libegl1-mesa, xdg-desktop-portal, xdg-utils, fonts-dejavu-core, fonts-noto-cjk
 Section: net
 Priority: optional

@@ -335,6 +335,12 @@ fn zh(key: &'static str) -> &'static str {
         "Reopen tabs on the next launch" => "下次启动时恢复标签页",
         "Restored tabs wait for you to connect; nothing is dialled on its own." =>
             "恢复的标签页会等你点击连接，不会自动拨号。",
+        "Restarted after the window stopped responding" => "窗口无响应后已重启",
+        "Reconnect attempts started: {0}" => "已发起重连：{0} 个",
+        "No saved password: {0}" => "未保存密码：{0} 个",
+        "Tabs not restored: {0}" => "未恢复的标签页：{0} 个",
+        "Reconnect attempts not started: {0}" => "未能发起重连：{0} 个",
+        "Report: {0}" => "报告：{0}",
         // --- keyboard shortcuts --------------------------------------------
         "Keyboard shortcuts" => "键盘快捷键",
         "Right-click pastes (Shift+right-click opens the menu)" =>
@@ -868,6 +874,12 @@ mod tests {
             "New SSH session",
             "Make the file browser follow the terminal's working directory",
             "Dismiss",
+            "Restarted after the window stopped responding",
+            "Reconnect attempts started: {0}",
+            "No saved password: {0}",
+            "Tabs not restored: {0}",
+            "Reconnect attempts not started: {0}",
+            "Report: {0}",
             "Start the file browser in follow-the-terminal mode",
             "The session ended - exit code {0}",
             "The shell has exited",

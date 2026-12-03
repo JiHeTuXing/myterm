@@ -64,8 +64,8 @@ const BROKEN: Color32 = rgb(0xf2, 0x62, 0x6c);
 /// of the tile the cyan is lit by, which is what the picture does with it.
 const ON_PROMPT: Color32 = rgb(0x06, 0x20, 0x2e);
 /// The same three for a light ground, where the dark-ground set would glare.
-const LIVE_LIGHT: Color32 = rgb(0x15, 0x7a, 0x48);
-const BUSY_LIGHT: Color32 = rgb(0x8a, 0x64, 0x10);
+const LIVE_LIGHT: Color32 = rgb(0x15, 0x74, 0x45);
+const BUSY_LIGHT: Color32 = rgb(0x83, 0x5d, 0x10);
 const BROKEN_LIGHT: Color32 = rgb(0xc0, 0x32, 0x3e);
 /// `BROKEN` lifted for a mid-grey ground, where the navy-tuned red reads short.
 const BROKEN_PLAIN: Color32 = rgb(0xff, 0x7a, 0x82);
@@ -206,7 +206,7 @@ impl Base {
     }
 
     fn button(self) -> Color32 {
-        self.toward_ink(if self.dark { 0.13 } else { 0.10 })
+        self.toward_ink(if self.dark { 0.13 } else { 0.04 })
     }
 
     /// The face under the pointer.
@@ -217,11 +217,11 @@ impl Base {
     /// face took it to 2.8:1 - well under the 4.5 the rest of the file holds
     /// itself to. 0.10/0.15 reads as a clear change and keeps the text legal.
     fn button_hover(self) -> Color32 {
-        self.toward_ink(if self.dark { 0.10 } else { 0.05 })
+        self.toward_ink(if self.dark { 0.10 } else { 0.08 })
     }
 
     fn button_active(self) -> Color32 {
-        self.toward_ink(if self.dark { 0.15 } else { 0.11 })
+        self.toward_ink(if self.dark { 0.15 } else { 0.13 })
     }
 
     /// The status lights, darkened on a light ground so they stay legible.
@@ -297,15 +297,15 @@ pub fn tokens(theme: Theme) -> Tokens {
         }
 
         // -- Paper -----------------------------------------------------------
-        // The light look. Not white: a very slightly blue-tinted paper, which
-        // is what keeps a full screen of it from feeling like a blank page.
+        // Warm paper, graphite ink and a muted teal accent. The card stays
+        // nearly white, while the chrome and recessed fields carry the tint.
         Theme::Paper => {
             let base = Base {
                 dark: false,
-                surface: rgb(0xf2, 0xf4, 0xf7),
-                text: rgb(0x1c, 0x22, 0x2c),
-                muted: rgb(0x4e, 0x59, 0x68),
-                accent: rgb(0x09, 0x5a, 0x86),
+                surface: rgb(0xf3, 0xf0, 0xea),
+                text: rgb(0x2b, 0x2a, 0x27),
+                muted: rgb(0x58, 0x56, 0x50),
+                accent: rgb(0x2f, 0x62, 0x5c),
             };
             finish(base, base.accent)
         }
@@ -484,8 +484,8 @@ fn paint(v: &mut Visuals, t: &Tokens) {
     // per-look shapes in `dress` were dead code - which is why four colour
     // schemes still read as four recolourings rather than four designs.
     v.window_stroke = Stroke::new(1.0, t.border);
-    v.window_shadow = shadow(4, 26);
-    v.popup_shadow = shadow(2, 14);
+    v.window_shadow = shadow(4, 26, if t.dark { 110 } else { 42 });
+    v.popup_shadow = shadow(2, 14, if t.dark { 110 } else { 32 });
     v.button_frame = true;
     v.collapsing_header_frame = true;
     v.striped = true;
@@ -545,12 +545,12 @@ fn paint(v: &mut Visuals, t: &Tokens) {
     w.open.expansion = 0.0;
 }
 
-fn shadow(offset: i8, blur: u8) -> Shadow {
+fn shadow(offset: i8, blur: u8, opacity: u8) -> Shadow {
     Shadow {
         offset: [0, offset],
         blur,
         spread: 0,
-        color: Color32::from_black_alpha(110),
+        color: Color32::from_black_alpha(opacity),
     }
 }
 

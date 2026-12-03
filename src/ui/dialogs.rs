@@ -958,6 +958,7 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
     // belong to the current look are listed.
     ui.add_space(6.0);
     ui.label(RichText::new(tl!("Colour scheme")).size(11.5).color(muted));
+    let effective_palette = config.palette();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         for name in crate::config::Palette::names() {
@@ -967,7 +968,7 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
             if !preset.suits(config.theme) {
                 continue;
             }
-            let chosen = config.palette == name;
+            let chosen = preset == effective_palette;
             let response = palette_swatch(ui, name, &preset, chosen);
             if response.clicked() {
                 config.palette = name.to_string();
@@ -1574,48 +1575,59 @@ fn palette_swatch(
     selected: bool,
 ) -> egui::Response {
     let (accent, hairline, muted) = (theme::accent(ui), theme::border(ui), theme::muted(ui));
-    let size = Vec2::new(76.0, 58.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let swatch = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 32.0));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(96.0, 64.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
+    });
     if ui.is_rect_visible(rect) {
-        let radius = CornerRadius::same(9);
-        if selected {
-            ui.painter().rect_filled(swatch.expand(2.5), radius, accent);
+        let radius = ui.visuals().widgets.inactive.corner_radius;
+        let edge = if selected || response.has_focus() {
+            accent
         } else if response.hovered() {
-            ui.painter()
-                .rect_filled(swatch.expand(2.5), radius, hairline);
+            ui.visuals().widgets.hovered.bg_stroke.color
+        } else {
+            hairline
+        };
+        let width = if selected || response.has_focus() { 2.0 } else { 1.0 };
+        let fill = if selected { theme::accent_dim(ui) } else { ui.visuals().window_fill };
+        let painter = ui.painter();
+        painter.rect(rect, radius, fill, (width, edge), egui::StrokeKind::Inside);
+        if response.has_focus() {
+            painter.rect_stroke(rect.shrink(3.0), radius, (1.0, accent), egui::StrokeKind::Inside);
         }
-        let bg = egui::Color32::from_rgb(
-            preset.background[0],
-            preset.background[1],
-            preset.background[2],
+
+        let swatch = egui::Rect::from_min_max(rect.min + egui::vec2(5.0, 5.0), rect.max - egui::vec2(5.0, 19.0));
+        let rgb = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
+        painter.rect(swatch, CornerRadius::same(3), rgb(preset.background), (1.0, hairline), egui::StrokeKind::Inside);
+        let foreground = rgb(preset.foreground);
+        let sample = painter.text(
+            swatch.min + egui::vec2(6.0, 3.0),
+            egui::Align2::LEFT_TOP,
+            "$ ls",
+            FontId::monospace(11.0),
+            foreground,
         );
-        ui.painter().rect_filled(swatch, radius, bg);
-        let chips = [1usize, 2, 3, 6];
-        let inner = swatch.shrink(7.0);
-        let gap = 3.0;
-        let w = (inner.width() - gap * (chips.len() as f32 - 1.0)) / chips.len() as f32;
-        for (i, index) in chips.iter().enumerate() {
-            let [r, g, b] = preset.ansi[*index];
-            let x = inner.min.x + i as f32 * (w + gap);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(egui::pos2(x, inner.min.y), Vec2::new(w, inner.height())),
-                CornerRadius::same(3),
-                egui::Color32::from_rgb(r, g, b),
+        painter.rect_filled(
+            egui::Rect::from_min_size(sample.right_top() + egui::vec2(4.0, 2.0), egui::vec2(2.0, 9.0)),
+            CornerRadius::ZERO,
+            rgb(preset.cursor),
+        );
+        let inner = swatch.shrink(6.0);
+        let w = (inner.width() - 5.0 * 2.0) / 6.0;
+        for (i, color) in preset.ansi[1..=6].iter().enumerate() {
+            let pos = egui::pos2(inner.min.x + i as f32 * (w + 2.0), inner.max.y - 7.0);
+            painter.rect_filled(
+                egui::Rect::from_min_size(pos, egui::vec2(w, 7.0)),
+                CornerRadius::same(2),
+                rgb(*color),
             );
         }
-        let font_id = FontId::proportional(10.5);
-        let color = if selected { accent } else { muted };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(name.to_string(), font_id, color);
-        ui.painter().galley(
-            egui::pos2(
-                swatch.center().x - galley.size().x / 2.0,
-                swatch.max.y + 8.0,
-            ),
-            galley,
-            color,
+        painter.text(
+            egui::pos2(rect.center().x, rect.max.y - 3.0),
+            egui::Align2::CENTER_BOTTOM,
+            name,
+            FontId::proportional(11.0),
+            if selected { ui.visuals().text_color() } else { muted },
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)

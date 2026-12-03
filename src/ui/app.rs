@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use egui::epaint;
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
-    FontId, FontTweak, Margin, Pos2, Rect, Response, Sense, StrokeKind, Ui, Vec2,
+    FontId, FontTweak, Margin, Pos2, Rect, Response, RichText, Sense, StrokeKind, Ui, Vec2,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -671,6 +671,8 @@ pub struct App {
     /// it only happens when one of these moved.
     recovery_signature: u64,
     recovery_live: Vec<bool>,
+    /// The outcome of the watchdog restart, kept until dismissed.
+    recovery_notice: Option<RecoveryNotice>,
 
     /// The command history every view writes to and reads from.
     ///
@@ -826,6 +828,7 @@ impl App {
             recovery_clock: std::cell::Cell::new(crate::recovery::PublishClock::default()),
             recovery_signature: 0,
             recovery_live: Vec::new(),
+            recovery_notice: None,
 
             notice: None,
             lock: None,
@@ -1445,8 +1448,14 @@ impl App {
             }
             return;
         };
-        let report = file.report.clone();
-        let recoverable = file.tabs.len();
+        self.restore_recovery(file);
+    }
+
+    fn restore_recovery(&mut self, file: crate::recovery::RecoveryFile) {
+        let mut notice = RecoveryNotice {
+            report: file.report,
+            ..Default::default()
+        };
         let mut live: Vec<bool> = file.tabs.iter().map(|tab| tab.live).collect();
         let mut state = crate::session_state::WindowState {
             tabs: file.tabs.into_iter().map(|tab| tab.state).collect(),
@@ -1471,60 +1480,28 @@ impl App {
         let wanted_active = state.active;
         let landed = self.restore(state);
 
-        // `restore` filtered nothing but `recover.toml` was written from
-        // `window_state`, which applies the same filter - so indexes line up.
-        let mut reconnected = 0usize;
-        let mut waiting = 0usize;
-        let mut lost = 0usize;
-        // Indexed, not `zip`: a shorter `landed` would silently drop the tail
-        // and the notice would then claim a smaller total than the file held.
-        for position in 0..live.len() {
-            let was_live = live[position];
-            let Some(landed) = landed.get(position) else {
-                lost += 1;
+        for (position, was_live) in live.into_iter().enumerate() {
+            let Some(tab) = landed
+                .get(position)
+                .copied()
+                .flatten()
+                .and_then(|index| self.tabs.get(index).map(|tab| (index, tab)))
+            else {
+                notice.unrestored += 1;
                 continue;
             };
-            if !was_live {
-                continue;
-            }
-            let Some(index) = *landed else {
-                lost += 1;
-                continue;
-            };
-            let Some(tab) = self.tabs.get(index) else {
-                continue;
-            };
-            if !tab.session.protocol.is_remote() {
+            let (index, tab) = tab;
+            if !was_live || !tab.session.protocol.is_remote() {
                 continue;
             }
             if tab.session.password.is_empty() {
-                waiting += 1;
-                continue;
+                notice.no_password += 1;
+            } else if self.restart_tab_with(index, false) {
+                notice.attempted += 1;
+            } else {
+                notice.not_started += 1;
             }
-            self.restart_tab_with(index, false);
-            reconnected += 1;
         }
-        let body = if waiting > 0 || lost > 0 {
-            t!(
-                "The interface stopped responding and was restarted. {0} of {1} sessions reconnected; {2} are waiting for a password and {3} could not be restored.",
-                reconnected,
-                recoverable,
-                waiting,
-                lost
-            )
-            .to_string()
-        } else {
-            t!(
-                "The interface stopped responding and was restarted. {0} of {1} sessions reconnected.",
-                reconnected,
-                recoverable
-            )
-            .to_string()
-        };
-        let body = match report {
-            Some(path) => format!("{body} {}", t!("Report: {0}", path)),
-            None => body,
-        };
         // `restore` already put the keyboard where the layout said; the
         // reconnects above must not have moved it. Re-assert it so the window
         // comes back on the tab the user was looking at - through `landed`,
@@ -1541,10 +1518,23 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.pane_mut().view.want_focus = true;
         }
-        self.notice = Some((body, std::time::Instant::now()));
         log::warn!(
-            "recovered after a UI stall: {reconnected} reconnected, {waiting} waiting for a password, {lost} not restorable"
+            "recovered after a UI stall: {} reconnect attempts started, {} without a saved password, {} tabs not restored, {} reconnect attempts could not start",
+            notice.attempted,
+            notice.no_password,
+            notice.unrestored,
+            notice.not_started,
         );
+        self.recovery_notice = Some(notice);
+    }
+
+    fn show_recovery_banner(&mut self, ui: &mut Ui) {
+        if let Some(notice) = &self.recovery_notice {
+            if notice.show(ui).clicked() {
+                self.recovery_notice = None;
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     /// Put back the tabs that were open when the program last closed.
@@ -1875,11 +1865,23 @@ impl App {
         // whichever tab is in that slot now, so it is dropped with the tab it
         // was asked about.
         self.confirm_close = None;
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        // Keep the open dialogs bound to the same session, even when the
+        // user closes an earlier tab while deciding what to do.
+        let remaining_index = |target: usize| match target.cmp(&index) {
+            std::cmp::Ordering::Less => Some(target),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(target - 1),
+        };
+        self.confirm_restart_tab = self.confirm_restart_tab.and_then(remaining_index);
+        if let Some(NamePrompt { kind: NameKind::RenameTab(target), .. }) = &mut self.name_prompt {
+            if let Some(updated) = remaining_index(*target) {
+                *target = updated;
+            } else {
+                self.name_prompt = None;
+            }
         }
+        self.active = remaining_index(self.active)
+            .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.view.want_focus = true;
         }
@@ -2682,6 +2684,8 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Count UI-thread progress even when eframe skips drawing a frame.
+        self.heartbeat.beat();
         // Everything that starts a transfer spawns onto the runtime, and a drop
         // handled here is one of them: `take_dropped_files` queues an upload
         // the moment a file lands on the window. Tokio panics outside a runtime
@@ -2731,10 +2735,6 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // The first thing a frame does, so the watchdog's counter means "this
-        // thread is drawing" and not "this thread got this far". A stall is
-        // then a thread that never reached here at all.
-        self.heartbeat.beat();
         // Browser and transfer jobs call `tokio::spawn` straight from the UI.
         let _guard = self.runtime.enter();
         let ctx = ui.ctx().clone();
@@ -2790,6 +2790,7 @@ impl eframe::App for App {
         // a panel border drawn over it.
         caption::resize_margins(&ctx);
         self.menu_bar(ui);
+        self.show_recovery_banner(ui);
         if self.store.config.show_statusbar && !self.focus_hides_statusbar {
             self.status_bar(ui);
         }
@@ -2929,6 +2930,66 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------------
 // Background state -> UI
 // ---------------------------------------------------------------------------
+
+/// Snapshot of the restart outcome. Translate when drawn so language changes
+/// also reach a banner that is already on screen.
+#[derive(Default)]
+struct RecoveryNotice {
+    attempted: usize,
+    no_password: usize,
+    unrestored: usize,
+    not_started: usize,
+    report: Option<String>,
+}
+
+impl RecoveryNotice {
+    fn show(&self, ui: &mut Ui) -> egui::Response {
+        egui::Panel::top("recovery-banner")
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().window_fill)
+                    .stroke((1.0, theme::border(ui)))
+                    .inner_margin(Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let dismiss = ui
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let dismiss = ui.add(egui::Button::new(tl!("Dismiss")).small());
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let accent = theme::accent(ui);
+                            ui.add(egui::Label::new(RichText::new(tl!(
+                                "Restarted after the window stopped responding"
+                            )).strong().color(accent)).wrap().selectable(false));
+                            let mut summary = t!("Reconnect attempts started: {0}", self.attempted);
+                            for item in [
+                                (self.no_password > 0).then(|| t!("No saved password: {0}", self.no_password)),
+                                (self.unrestored > 0).then(|| t!("Tabs not restored: {0}", self.unrestored)),
+                                (self.not_started > 0).then(|| t!("Reconnect attempts not started: {0}", self.not_started)),
+                            ].into_iter().flatten() {
+                                summary.push_str(" · ");
+                                summary.push_str(&item);
+                            }
+                            ui.add(egui::Label::new(RichText::new(summary).small()).wrap().selectable(false));
+                        });
+                        dismiss
+                    })
+                    .inner;
+                if let Some(path) = &self.report {
+                    let report = t!("Report: {0}", path);
+                    egui::ScrollArea::vertical()
+                        .max_height(42.0)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(report).monospace().small())
+                                .wrap()
+                                .selectable(true));
+                        });
+                }
+                dismiss
+            })
+            .inner
+    }
+}
 
 /// The screen-lock prompt: what has been typed, and whether it was refused.
 struct Lock {
@@ -3582,20 +3643,24 @@ impl App {
         self.restart_tab_with(index, true);
     }
 
-    /// Reconnect one tab, optionally without moving the keyboard to it.
-    fn restart_tab_with(&mut self, index: usize, activate: bool) {
+    /// Start a reconnect, optionally without moving the keyboard to the tab.
+    /// The result reports whether a start was dispatched, not its outcome.
+    fn restart_tab_with(&mut self, index: usize, activate: bool) -> bool {
         let scrollback = self.store.config.scrollback;
         let palette = self.palette.clone();
         let Some(tab) = self.tabs.get_mut(index) else {
-            return;
+            return false;
         };
+        if tab.session.protocol.is_remote() && self.ctx.is_none() {
+            return false;
+        }
         // A transfer holds its own clone of this connection, so tearing the
         // transport down mid-flight would strand the job: it would fail and
         // stay in the queue with nothing to talk to. Refuse rather than
         // corrupt a transfer the user is watching.
         if self.queue.active() > 0 && matches!(tab.session.protocol, Protocol::Scp) {
             log::warn!("not restarting: a transfer is running on this session");
-            return;
+            return false;
         }
         // Hang up whatever was still running before the screens are cleared.
         for pane in &tab.panes {
@@ -3668,6 +3733,7 @@ impl App {
             _ => self.start_ssh(index),
         }
         // Views other than the first are picked up by `pump_panes`.
+        true
     }
 
     /// Start the tab on screen over again, in place.
@@ -7884,10 +7950,11 @@ mod tests {
             cursor_on: true,
             blink_at: 0.0,
             uid: 0,
-            heartbeat: crate::watchdog::start(),
+            heartbeat: Arc::default(),
             recovery_clock: std::cell::Cell::new(crate::recovery::PublishClock::default()),
             recovery_signature: 0,
             recovery_live: Vec::new(),
+            recovery_notice: None,
             notice: None,
             lock: None,
             last_input: std::time::Instant::now(),
@@ -8072,6 +8139,34 @@ mod tests {
         assert_eq!(tab.panes.len(), 2);
         assert_eq!(tab.focused, 1);
         assert_eq!(tab.splits.len(), 1);
+    }
+
+    #[test]
+    fn closing_a_background_tab_keeps_focus_and_dialogs_on_the_original_session() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        for name in ["A", "B", "C"] {
+            let mut session = app.store.config.new_session(Protocol::Ssh);
+            session.name = name.into();
+            app.new_tab(session);
+        }
+        app.active = 1;
+        app.confirm_restart_tab = Some(1);
+        app.name_prompt = Some(NamePrompt {
+            title: String::new(),
+            value: String::new(),
+            kind: NameKind::RenameTab(1),
+        });
+
+        app.close_tab(0);
+        assert_eq!(app.tabs[app.active].session.name, "B");
+        assert_eq!(app.confirm_restart_tab, Some(0));
+        assert!(matches!(app.name_prompt.as_ref().map(|p| &p.kind), Some(NameKind::RenameTab(0))));
+
+        app.close_tab(0);
+        assert_eq!(app.tabs[app.active].session.name, "C");
+        assert!(app.confirm_restart_tab.is_none());
+        assert!(app.name_prompt.is_none());
     }
 
     /// A tab renamed from its menu shows the name the user gave it, and the
@@ -8992,46 +9087,88 @@ mod tests {
         assert_eq!(app.tabs[0].session.host, "10.0.0.9");
     }
 
-    /// The recovery click-through: the active tab is mapped through the
-    /// landing table, so a dropped tab before it does not move the keyboard.
-    ///
-    /// `recover()` used the file's raw index, which selects a *different*
-    /// session as soon as `restore` drops one ahead of it.
+    /// Recovery keeps the recorded active tab through a gap in the layout and
+    /// distinguishes tabs left idle from reconnects that were started.
     #[test]
     fn recovering_selects_the_same_tab_the_file_named() {
         use super::*;
-        use crate::session_state::{PaneState, TabState, WindowState};
+        use crate::recovery::{RecoveryFile, RecoveryTab};
+        use crate::session_state::{PaneState, TabState};
         let (mut app, _dir) = test_app();
+        app.ctx = None; // A reconnect with credentials cannot dispatch in this fixture.
 
         let mut first = app.store.config.new_session(Protocol::Ssh);
         first.host = "10.0.0.1".into();
         let mut second = app.store.config.new_session(Protocol::Ssh);
         second.host = "10.0.0.2".into();
-        let tab = |session, title: &str| TabState {
-            session,
-            panes: vec![PaneState::default()],
-            focused: 0,
-            title: Some(title.into()),
-            show_browser: false,
-            show_sidebar: true,
+        second.password = "fixture".into();
+        let tab = |session, title: &str| RecoveryTab {
+            live: true,
+            state: TabState {
+                session,
+                panes: vec![PaneState::default()],
+                focused: 0,
+                title: Some(title.into()),
+                show_browser: false,
+                show_sidebar: true,
+            },
         };
 
-        // The file names tab 2 (the third entry); tab 1 is unusable and will
-        // be dropped, so a raw index would land on the wrong session.
-        let state = WindowState {
+        let path = "/tmp/test reports/stall.txt";
+        app.restore_recovery(RecoveryFile {
             active: 2,
-            tabs: vec![tab(first.clone(), "a"), TabState::default(), tab(second, "c")],
-        };
-        let landed = app.restore(state);
-        assert_eq!(landed, vec![Some(0), None, Some(1)]);
+            report: Some(path.into()),
+            tabs: vec![
+                tab(first, "a"),
+                RecoveryTab { live: false, state: TabState::default() },
+                tab(second, "c"),
+            ],
+            ..Default::default()
+        });
 
-        let wanted_active = 2;
-        let index = landed.get(wanted_active).copied().flatten();
-        assert_eq!(index, Some(1), "the file's third tab became tab index 1");
-        assert_eq!(
-            app.tabs[index.unwrap()].session.host, "10.0.0.2",
-            "recovery must not land on a neighbouring session"
-        );
+        assert_eq!(app.tabs[app.active].session.host, "10.0.0.2");
+        let notice = app.recovery_notice.as_ref().unwrap();
+        assert_eq!(notice.attempted, 0);
+        assert_eq!(notice.no_password, 1);
+        assert_eq!(notice.unrestored, 1);
+        assert_eq!(notice.not_started, 1);
+        assert_eq!(notice.report.as_deref(), Some(path));
+    }
+
+    #[test]
+    fn recovery_banner_can_be_dismissed_with_the_keyboard() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.recovery_notice = Some(RecoveryNotice {
+            report: Some(format!("/tmp/{}/stall.txt", "nested/".repeat(30))),
+            ..Default::default()
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 300.0));
+        ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let dismiss = app.recovery_notice.as_ref().unwrap().show(ui);
+                assert!(screen.contains_rect(dismiss.rect));
+                assert!(ui.available_height() >= 180.0, "the banner should stay compact");
+                dismiss.request_focus();
+            },
+        ).textures_delta.clear();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.show_recovery_banner(ui),
+        ).textures_delta.clear();
+        assert!(app.recovery_notice.is_none());
     }
 
     /// Restoring puts the tabs back but dials nothing: every view comes up

@@ -1392,7 +1392,7 @@ pub fn encode_mouse(
     }
 
     let mut button = button_base;
-    if matches!(report, MouseReport::Motion) {
+    if is_motion {
         button |= 32;
     }
     if mods.shift {
@@ -1675,6 +1675,21 @@ mod tests {
                 .unwrap(),
             vec![0x1b, b'x']
         );
+    }
+
+    #[test]
+    fn mouse_drag_sets_the_motion_bit() {
+        let state = TermState {
+            mouse_mode: MouseProtocolMode::ButtonMotion,
+            mouse_encoding: MouseProtocolEncoding::Sgr,
+            ..Default::default()
+        };
+        let mods = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        let drag = MouseReport::Drag { button: MOUSE_RIGHT };
+        assert_eq!(encode_mouse(state, drag, 2, 5, mods).unwrap(), b"\x1b[<38;6;3M");
     }
 
     #[test]

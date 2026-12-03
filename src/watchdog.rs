@@ -64,7 +64,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 /// Shared between the UI thread and the watcher.
 #[derive(Default)]
 pub struct Heartbeat {
-    /// Bumped once per frame.
+    /// Bumped when the UI enters application logic, including hidden passes.
     ///
     /// A monotonic counter rather than a timestamp: the watcher only needs to
     /// know whether it moved, and comparing two `Instant`s across threads is
@@ -138,7 +138,7 @@ pub fn start() -> Arc<Heartbeat> {
     if !cfg!(target_os = "linux") {
         return beat;
     }
-    let watched = Arc::clone(&beat);
+    let watched = Arc::downgrade(&beat);
     let spawned = std::thread::Builder::new()
         .name("myterm-watchdog".into())
         .spawn(move || watch(watched));
@@ -150,9 +150,9 @@ pub fn start() -> Arc<Heartbeat> {
     beat
 }
 
-fn watch(beat: Arc<Heartbeat>) {
+fn watch(watched: std::sync::Weak<Heartbeat>) {
     let started = Instant::now();
-    let mut seen = beat.frames();
+    let mut seen = 0;
     let mut since = Instant::now();
     let mut reported = false;
     // The last classification, so a thread parked in one place can be told
@@ -160,14 +160,20 @@ fn watch(beat: Arc<Heartbeat>) {
     let mut previous: Option<(Option<i64>, Class)> = None;
     let mut last_probe: Option<Instant> = None;
     let mut probe_result: Option<bool> = None;
+    let mut notified = false;
+    let mut last_notice: Option<Instant> = None;
+    let mut last_attempt: Option<Instant> = None;
     loop {
         std::thread::sleep(POLL);
+        let Some(beat) = watched.upgrade() else { return };
         let now = beat.frames();
         if now != seen {
             seen = now;
             since = Instant::now();
             previous = None;
             probe_result = None;
+            last_probe = None;
+            notified = false;
             // The UI came back. If it had stalled before, say so once: a hang
             // that recovers on its own is still a bug worth knowing about.
             if reported {
@@ -181,6 +187,9 @@ fn watch(beat: Arc<Heartbeat>) {
             since = Instant::now();
             reported = false;
             previous = None;
+            last_probe = None;
+            probe_result = None;
+            notified = false;
             continue;
         }
         if since.elapsed() < STALL {
@@ -199,6 +208,9 @@ fn watch(beat: Arc<Heartbeat>) {
             since = Instant::now();
             previous = None;
             reported = false;
+            last_probe = None;
+            probe_result = None;
+            notified = false;
             continue;
         }
         if !parked {
@@ -230,18 +242,26 @@ fn watch(beat: Arc<Heartbeat>) {
         let probe_is_current = last_probe
             .is_some_and(|at| at.elapsed() <= Duration::from_secs(5));
 
-        let decision = recovery::decide(
-            stalled,
-            class,
-            beat.modal_count() > 0,
-            probe_result.filter(|_| probe_is_current),
-            recovery::auto_recover(),
-            recovery::loop_guard(),
-        );
+        let probe = probe_result.filter(|_| probe_is_current);
+        let auto = recovery::auto_recover();
+        let actionable = wants_probe && stalled >= recovery::RESTART_AFTER && probe == Some(true);
+        let refused = actionable && auto && bounded(IO_LIMIT, recovery::loop_guard).unwrap_or(true);
+        let decision = recovery::decide(stalled, class, beat.modal_count() > 0, probe, auto, refused);
 
+        // Reports alone do not imply a fault the user can act on. Only alert
+        // when the same X wait persists and automatic recovery is unavailable.
+        if decision == Decision::Report && actionable && (!auto || refused)
+            && !notified && last_notice.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
+            && still_waiting(&beat, now, class, sample_main_thread().map(|s| s.class))
+        {
+            notified = true;
+            last_notice = Some(Instant::now());
+            recovery::notify(
+                "myterm: X11 window stalled",
+                "Automatic recovery is unavailable. Close and reopen myterm if the window stays frozen. See the latest stall report in the crash directory.",
+            );
+        }
         if decision == Decision::Report && reported {
-            // One report per stall: a frozen window would otherwise write a
-            // file every two seconds for as long as it sat there.
             continue;
         }
 
@@ -253,7 +273,6 @@ fn watch(beat: Arc<Heartbeat>) {
             Decision::Report => {
                 reported = true;
                 let uptime = started.elapsed();
-                let refused = recovery::loop_guard();
                 let path = bounded(IO_LIMIT, move || {
                     write_report_with(uptime, class, probe_result, refused)
                 })
@@ -271,101 +290,77 @@ fn watch(beat: Arc<Heartbeat>) {
                         class.label()
                     ),
                 }
-                if !matches!(class, Class::EventLoop) {
-                    recovery::notify(
-                        "myterm is not responding",
-                        &probe_note(probe_result),
-                    );
-                }
             }
             Decision::Restart => {
-                // One more look before cutting the connection. A server-wide
-                // stall (a grab, a locked screen) can end between the probe
-                // and this decision: the grab releases, a new connection
-                // answers within milliseconds, and the frozen client wakes by
-                // itself on the next frame. Restarting then would throw away
-                // every session for a freeze that has already ended.
-                std::thread::sleep(POLL);
-                let frames_now = beat.frames();
-                if frames_now != now {
-                    log::warn!(
-                        "the X server started answering again while the window was still frozen; not restarting"
-                    );
-                    since = Instant::now();
-                    previous = None;
-                    reported = false;
-                    continue;
+                if last_attempt.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL) {
+                    last_attempt = Some(Instant::now());
+                    #[cfg(target_os = "linux")]
+                    restart_if_still_waiting(&beat, now, class, started.elapsed(), probe);
                 }
-                // Workers and local shells must not survive the exec: their
-                // fds are CLOEXEC, and the threads die with the image.
-                log::error!(
-                    "the UI thread has been waiting for the X server for {}s; restarting",
-                    stalled.as_secs()
-                );
-                // Recorded only after the files are on disk, so a failed
-                // write cannot count towards the restart limit and lock the
-                // user out of the recovery that never happened.
-                let uptime = started.elapsed();
-                let report_path = bounded(IO_LIMIT, move || {
-                    write_report_with(uptime, class, probe_result, false)
-                })
-                .flatten();
-                let report_for_file = report_path.clone();
-                let layout = bounded(IO_LIMIT, move || {
-                    recovery::write_recovery_file(report_for_file.as_deref())
-                });
-                match layout {
-                    Some(Ok(())) => {}
-                    Some(Err(err)) => log::warn!("could not write the recovery layout: {err}"),
-                    None => log::warn!(
-                        "the recovery layout did not reach the disk within {}s; restarting without it",
-                        IO_LIMIT.as_secs()
-                    ),
-                }
-                recovery::record_restart();
-                recovery::notify(
-                    "myterm is restarting",
-                    "The window stopped responding and is being restored. Sessions will reconnect.",
-                );
-                recovery::mark_recovering();
-                // Cut the connection the thread is parked on. libxcb wakes,
-                // Xlib reports an IO error, and the handler installed at
-                // startup execs the recover build. If the cut does not take -
-                // the thread was somewhere else after all - the watchdog execs
-                // by itself a few seconds later.
-                //
-                // The descriptor is re-sampled here rather than taken from the
-                // `class` above. That reading is up to two polls old (the
-                // restart branch sleeps one and the decision used the previous
-                // one), and a number is not a handle: if the UI thread closed
-                // the connection in the meantime, the same number can belong
-                // to anything by now - an SSH socket, a local shell's pty - and
-                // `shutdown` would break *that* instead. Re-reading and
-                // re-confirming the peer costs one `/proc` read and one
-                // `getpeername`, against a worst case of severing a session
-                // that had nothing to do with the freeze.
-                match fresh_x_wait() {
-                    Some(fd) => {
-                        if !is_our_x_socket(fd) {
-                            log::warn!(
-                                "fd {fd} is no longer this process's X connection; not cutting it"
-                            );
-                        } else {
-                            #[cfg(unix)]
-                            unsafe {
-                                libc::shutdown(fd, libc::SHUT_RDWR);
-                            }
-                        }
-                    }
-                    None => log::warn!(
-                        "the UI thread is no longer parked in a one-descriptor wait; not cutting anything"
-                    ),
-                }
-                std::thread::sleep(Duration::from_secs(3));
-                recovery::restart_now();
             }
         }
     }
+}
+
+fn still_waiting(beat: &Heartbeat, frame: u64, expected: Class, current: Option<Class>) -> bool {
+    matches!(expected, Class::WaitingOnX { fd: Some(_), confirmed: true })
+        && current == Some(expected)
+        && beat.frames() == frame
+        && beat.modal_count() == 0
+}
+
+#[cfg(target_os = "linux")]
+fn restart_if_still_waiting(
+    beat: &Heartbeat,
+    frame: u64,
+    expected: Class,
+    uptime: Duration,
+    probe: Option<bool>,
+) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let Class::WaitingOnX { fd: Some(fd), confirmed: true } = expected else { return };
+    // Pin the socket before the slow work. An integer descriptor can be
+    // recycled while diagnostics or persistence are running.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 { return; }
+    let socket = unsafe { OwnedFd::from_raw_fd(duplicate) };
+    let identity = |fd| std::fs::metadata(format!("/proc/self/fd/{fd}"))
+        .ok().map(|metadata| (metadata.dev(), metadata.ino()));
+    let pinned = identity(socket.as_raw_fd());
+    if pinned.is_none() || !is_our_x_socket(socket.as_raw_fd()) { return; }
+    let valid = || {
+        identity(fd) == pinned
+            && still_waiting(beat, frame, expected, sample_main_thread().map(|s| s.class))
+    };
+    if !valid() { return; }
+
+    let report = bounded(IO_LIMIT, move || write_report_with(uptime, expected, probe, false)).flatten();
+    let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
+    if !matches!(layout, Some(Ok(()))) {
+        log::warn!("automatic recovery postponed: could not save the recovery layout");
+        return;
+    }
+    if !valid() || !probe_x_server() { return; }
+    // A server grab can end just as the probe completes. Let the old
+    // connection make progress before committing to a restart.
+    std::thread::sleep(POLL);
+    if !valid() { return; }
+    if !matches!(bounded(IO_LIMIT, recovery::record_restart), Some(Ok(true))) {
+        log::warn!("automatic recovery postponed: could not reserve a restart");
+        return;
+    }
+    if !valid() { return; }
+
+    recovery::mark_recovering();
+    if unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+        recovery::clear_recovering();
+        return;
+    }
+    log::error!("confirmed X11 stall: restarting myterm");
+    std::thread::sleep(Duration::from_secs(3));
+    recovery::restart_now();
 }
 
 /// Classify the main thread and say whether it looks parked.
@@ -376,6 +371,7 @@ fn watch(beat: Arc<Heartbeat>) {
 /// number (it is in user space), so repeating `Busy` is what parks it.
 fn observe(previous: &mut Option<(Option<i64>, Class)>) -> Option<(Class, bool)> {
     let sample = sample_main_thread()?;
+    if sample.class == Class::Unknown { return None; }
     let parked = previous
         .as_ref()
         .is_some_and(|(last, last_class)| *last == sample.number && *last_class == sample.class);
@@ -412,10 +408,11 @@ pub(crate) fn sample_main_thread() -> Option<Sample> {
 ///
 /// Kept separate from the file read so the parsing rules - the whole point of
 /// the fix - can be tested against real syscalls without a display.
-pub(crate) fn classify_syscall(
-    line: &str,
-    is_x_socket: impl Fn(i32) -> bool,
-) -> Sample {
+pub(crate) fn classify_syscall(line: &str, is_x_socket: impl Fn(i32) -> bool) -> Sample {
+    classify_for_arch(ARCH, line, is_x_socket)
+}
+
+fn classify_for_arch(table: &ArchTable, line: &str, is_x_socket: impl Fn(i32) -> bool) -> Sample {
     let line = line.trim();
     if line == "running" || line.is_empty() {
         return Sample {
@@ -435,29 +432,25 @@ pub(crate) fn classify_syscall(
     // Arguments are printed as raw registers in hex; the count varies by
     // syscall and the kernel may omit trailing unused ones. Parsed as `u64`:
     // a pointer's top bit is set on a 64-bit kernel, and `i64` would overflow.
-    let args: Vec<u64> = parts
-        .map(|arg| u64::from_str_radix(arg.trim_start_matches("0x"), 16).unwrap_or(0))
-        .collect();
+    let mut args = parts.map(|arg| u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok());
 
-    if is_event_loop(number) {
+    if is_event_loop_in(table, number) {
         return Sample {
             number: Some(number),
             class: Class::EventLoop,
         };
     }
-    if is_wait_on_x(number) {
+    if is_wait_on_x_in(table, number) {
         // `poll(fds, nfds, timeout)` / `ppoll(fds, nfds, tmo_p, sigmask)`.
         // Only a single descriptor with no timeout is the libxcb / XIM shape:
         // a timeout or several descriptors means a loop with work to do.
-        let nfds = args.get(1).copied().unwrap_or(0);
+        let (fds, nfds, timeout) = (args.next().flatten(), args.next().flatten(), args.next().flatten());
         // The third argument is a `poll` timeout (`int`, -1 = forever) or a
         // `ppoll` `timespec` pointer (null = forever) depending on which call
         // glibc used, which in turn depends on the architecture.
-        let timeout = args.get(2).copied().unwrap_or(0);
-        let no_timeout = poll_waits_forever(is_plain_poll(number), timeout);
-        if nfds == 1 && no_timeout {
-            let fds = args.first().copied().unwrap_or(0) as usize;
-            let fd = read_pollfd_fd(fds);
+        let no_timeout = timeout.is_some_and(|value| poll_waits_forever(table.plain_poll == Some(number), value));
+        if nfds == Some(1) && no_timeout {
+            let fd = fds.and_then(|address| read_pollfd_fd(address as usize));
             return Sample {
                 number: Some(number),
                 class: Class::WaitingOnX {
@@ -567,7 +560,7 @@ fn peer_path(fd: i32) -> Option<String> {
         // starts with a NUL and the rest may have no terminator at all. A
         // pathname socket is NUL-terminated instead. Handle both: drop one
         // leading NUL if present, then read to the end of the name.
-        let usable = len as usize - std::mem::size_of::<libc::sa_family_t>();
+        let usable = (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
         let name: Vec<u8> = addr
             .sun_path
             .iter()
@@ -593,6 +586,7 @@ fn peer_path(fd: i32) -> Option<String> {
 /// which glibc maps onto `ppoll` on aarch64 - the exact syscall the field
 /// freeze was parked in. Listing it here is what made the previous watchdog
 /// silently ignore every real freeze.
+#[cfg(all(test, target_os = "linux"))]
 fn is_event_loop(number: i64) -> bool {
     is_event_loop_in(ARCH, number)
 }
@@ -682,34 +676,9 @@ fn poll_waits_forever(plain_poll: bool, timeout: u64) -> bool {
     }
 }
 
-/// Whether `number` is the plain `poll` syscall, whose timeout is an `int`
-/// (`-1` = forever) rather than a `timespec` pointer.
-fn is_plain_poll(number: i64) -> bool {
-    ARCH.plain_poll == Some(number)
-}
-
-/// Whether `number` is a wait that could be libxcb (or XIM) on the X socket.
-fn is_wait_on_x(number: i64) -> bool {
-    is_wait_on_x_in(ARCH, number)
-}
-
 /// Whether `number` is a poll-family wait in `table`.
 fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
     table.wait_on_x.contains(&number)
-}
-
-/// The descriptor the main thread is waiting on, read fresh.
-///
-/// Separate from [`Sample`] so the restart path can verify the wait *now*
-/// instead of trusting a classification from up to two polls ago.
-fn fresh_x_wait() -> Option<i32> {
-    match sample_main_thread()?.class {
-        Class::WaitingOnX {
-            fd: Some(fd),
-            confirmed: true,
-        } => Some(fd),
-        _ => None,
-    }
 }
 
 /// Whether a probe is already in flight.
@@ -798,14 +767,6 @@ fn bounded<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
     rx.recv_timeout(limit).ok()
 }
 
-fn probe_note(probe: Option<bool>) -> String {
-    match probe {
-        Some(true) => "The X server still answers new connections; this window's connection is wedged.".into(),
-        Some(false) => "The X server is not answering new connections either; this looks like a display-wide stall.".into(),
-        None => "The watchdog is collecting a report.".into(),
-    }
-}
-
 /// A file-name-safe stamp for the report.
 fn file_stamp() -> u64 {
     SystemTime::now()
@@ -839,12 +800,12 @@ fn write_report_with(
     let dir = report_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = file_stamp();
-    let path = dir.join(format!("stall-{stamp}.txt"));
+    let path = dir.join(format!("stall-{stamp}-{}.txt", std::process::id()));
     // Written beside the target and renamed into place. The report is produced
     // on a deadline-bounded helper thread, so a restart can outlive this write;
     // a reader must then find either the whole file or nothing, never half of
     // one that looks complete.
-    let staged = dir.join(format!(".stall-{stamp}.part"));
+    let staged = dir.join(format!(".stall-{stamp}-{}.part", std::process::id()));
     let mut file = std::fs::File::create(&staged).ok()?;
 
     let pid = std::process::id();
@@ -1465,7 +1426,7 @@ fn capture_main_thread_stack() -> Option<Vec<usize>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -1707,8 +1668,8 @@ mod tests {
         // NUL-terminated, so a naive `take_while(!= 0)` reads it as empty.
         use std::os::linux::net::SocketAddrExt as _;
         use std::os::unix::net::UnixListener as Listener;
-        let addr = std::os::unix::net::SocketAddr::from_abstract_name(b"/tmp/.X11-unix/X98")
-            .unwrap();
+        let name = format!("/tmp/.X11-unix/X{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
         let listener = Listener::bind_addr(&addr).unwrap();
         let client = std::os::unix::net::UnixStream::connect_addr(&addr).unwrap();
         let _server = listener.accept().unwrap();
@@ -1815,6 +1776,34 @@ mod tests {
         // `ppoll` passes a pointer: null means forever, anything else does not.
         assert!(poll_waits_forever(false, 0), "ppoll(NULL) is an infinite wait");
         assert!(!poll_waits_forever(false, 0x7ffd_1234), "ppoll(timespec) has a timeout");
+    }
+
+    #[test]
+    fn the_actual_syscall_parser_handles_both_linux_abis() {
+        for (arch, line, idle) in [
+            (&X86_64, "7 0x0 0x1 0xffffffff", "281"),
+            (&AARCH64, "73 0x0 0x1 0x0", "22"),
+        ] {
+            assert_eq!(classify_for_arch(arch, idle, |_| false).class, Class::EventLoop);
+            assert!(matches!(classify_for_arch(arch, line, |_| false).class,
+                Class::WaitingOnX { confirmed: false, .. }));
+        }
+        for line in ["73 0x1000 0x1", "73 0x1000 0x1 broken"] {
+            assert_eq!(classify_for_arch(&AARCH64, line, |_| true).class,
+                Class::Blocked { syscall: 73 });
+        }
+    }
+
+    #[test]
+    fn restart_requires_the_same_wait_after_preparation() {
+        let beat = Heartbeat::default();
+        let expected = Class::WaitingOnX { fd: Some(3), confirmed: true };
+        assert!(!still_waiting(&beat, 0, expected, None));
+        assert!(!still_waiting(&beat, 0, expected, Some(Class::EventLoop)));
+        assert!(!still_waiting(&beat, 0, expected,
+            Some(Class::WaitingOnX { fd: Some(4), confirmed: true })));
+        beat.beat();
+        assert!(!still_waiting(&beat, 0, expected, Some(expected)));
     }
 
     /// A poll with several descriptors or with a timeout is a wait loop with

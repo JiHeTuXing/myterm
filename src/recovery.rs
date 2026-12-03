@@ -285,12 +285,15 @@ fn history_path() -> std::path::PathBuf {
     crash_dir().join("recover-history")
 }
 
-fn restart_times(now: u64) -> Vec<u64> {
-    let text = std::fs::read_to_string(history_path()).unwrap_or_default();
+fn restart_times(path: &std::path::Path, now: u64) -> std::io::Result<Vec<u64>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
     text.lines()
-        .filter_map(|line| line.trim().parse::<u64>().ok())
-        // A clock jump must not keep stale entries alive forever.
-        .filter(|at| now.saturating_sub(*at) <= RESTART_WINDOW.as_secs())
+        .map(|line| line.trim().parse::<u64>().map_err(std::io::Error::other))
+        .filter(|at| at.as_ref().map_or(true, |at| now.saturating_sub(*at) <= RESTART_WINDOW.as_secs()))
         .collect()
 }
 
@@ -301,24 +304,30 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// True when a restart now would be the one that exceeds [`RESTART_LIMIT`].
+/// Fail closed if the restart history cannot be checked.
 pub fn loop_guard() -> bool {
-    restart_times(now_secs()).len() + 1 > RESTART_LIMIT
+    restart_times(&history_path(), now_secs()).map_or(true, |times| times.len() >= RESTART_LIMIT)
 }
 
-/// Record a restart about to happen.
-pub fn record_restart() {
-    let now = now_secs();
-    let mut times = restart_times(now);
+/// Reserve one restart, keeping the limit consistent across instances.
+pub fn record_restart() -> std::io::Result<bool> {
+    record_restart_at(&history_path(), now_secs())
+}
+
+fn record_restart_at(path: &std::path::Path, now: u64) -> std::io::Result<bool> {
+    std::fs::create_dir_all(path.parent().expect("restart history has a parent"))?;
+    // Lock a separate file because the history is replaced atomically.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock().map_err(std::io::Error::other)?;
+    let mut times = restart_times(path, now)?;
+    if times.len() >= RESTART_LIMIT {
+        return Ok(false);
+    }
     times.push(now);
-    let dir = crash_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let text = times
-        .iter()
-        .map(|at| at.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let _ = std::fs::write(history_path(), text);
+    let text = times.iter().map(u64::to_string).collect::<Vec<_>>().join("\n");
+    crate::config::atomic_write(path, text.as_bytes()).map_err(std::io::Error::other)?;
+    Ok(true)
 }
 
 /// Whether automatic restarts are enabled. On by default; the field build can
@@ -341,6 +350,11 @@ static RECOVERING: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_recovering() {
     RECOVERING.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_recovering() {
+    RECOVERING.store(false, Ordering::SeqCst);
 }
 
 /// Install everything a restart needs. Called once from `main`, before the
@@ -512,7 +526,7 @@ pub fn notify(summary: &str, body: &str) {
 /// How long ago a restart last happened, for logging.
 pub fn last_restart_age() -> Option<Duration> {
     let now = now_secs();
-    restart_times(now)
+    restart_times(&history_path(), now).ok()?
         .into_iter()
         .max()
         .map(|at| Duration::from_secs(now.saturating_sub(at)))
@@ -760,6 +774,7 @@ mod tests {
     /// `arm()` prepares the exec image at startup, and `restart_now` only
     /// reads it. Building argv inside the fatal path would allocate and read
     /// the environment after the display connection was cut.
+    #[cfg(unix)]
     #[test]
     fn the_exec_image_is_prepared_before_any_fault() {
         // `arm` also installs signal handlers; calling it twice is harmless
@@ -799,7 +814,7 @@ mod tests {
         let _ = std::fs::remove_file(history_path());
         assert!(!loop_guard(), "the first restart is allowed");
         for expected in 0..RESTART_LIMIT {
-            record_restart();
+            assert!(record_restart().unwrap());
             let refused = loop_guard();
             assert_eq!(
                 refused,
@@ -809,6 +824,15 @@ mod tests {
             );
         }
         unsafe { std::env::remove_var("MYTERM_HOME") };
+    }
+
+    #[test]
+    fn corrupt_restart_history_refuses_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::fs::write(&path, "truncated").unwrap();
+        assert!(record_restart_at(&path, now_secs()).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "truncated");
     }
 
     /// The guard forgets restarts older than its window, so a machine that

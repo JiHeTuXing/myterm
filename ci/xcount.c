@@ -53,8 +53,7 @@ static int x_socket(int fd) {
 }
 /* Whether the innermost frame that is not this shim lives in a graphics
  * driver: /usr/lib/.../dri/swrast_dri.so, libEGL_mesa.so, libGL.so, ... */
-static int from_driver(void) {
-    void *pc[DEPTH]; int d = backtrace(pc, DEPTH);
+static int from_driver(void *const *pc, int d) {
     /* Anywhere in the stack, not just the innermost frame: the request itself
      * is issued by libxcb, and the driver is further out (libxcb <-
      * libEGL_mesa <- swrast_dri <- ... <- our GL call). */
@@ -75,15 +74,30 @@ static int roundtrip(unsigned op) { return op == 14 || op == 20 || op == 38 || o
 
 static void record(unsigned op, unsigned atom, int main) {
     if (!main) return;
-    ops[op]++;
-    if (op == 20 && atom < 65536) props[atom]++;
-    if (!roundtrip(op)) return;
-    if (from_driver()) { drv[op]++; }
-    void *pc[DEPTH]; int d = backtrace(pc, DEPTH);
+    int rt = roundtrip(op);
+    void *pc[DEPTH];
+    int d = rt ? backtrace(pc, DEPTH) : 0;
+    int driver = rt && from_driver(pc, d);
     unsigned long h = op * 1315423911ul + atom;
     for (int i = 0; i < d; i++) h = h * 31 + (unsigned long)pc[i];
-    for (int i = 0; i < nstk; i++) if (stks[i].hash == h) { stks[i].n++; return; }
-    if (nstk < MAXSTK) { struct stk *s = &stks[nstk++]; s->hash = h; s->op = op; s->atom = atom; s->n = 1; s->depth = d; memcpy(s->pc, pc, sizeof(void *) * d); }
+
+    /* Publish total, attribution and stack together in the dumper's bucket. */
+    pthread_mutex_lock(&mu);
+    ops[op]++;
+    if (op == 20 && atom < 65536) props[atom]++;
+    if (driver) drv[op]++;
+    if (rt) {
+        int i = 0;
+        while (i < nstk && stks[i].hash != h) i++;
+        if (i < nstk) {
+            stks[i].n++;
+        } else if (nstk < MAXSTK) {
+            struct stk *s = &stks[nstk++];
+            s->hash = h; s->op = op; s->atom = atom; s->n = 1; s->depth = d;
+            memcpy(s->pc, pc, sizeof(void *) * d);
+        }
+    }
+    pthread_mutex_unlock(&mu);
 }
 
 static void feed(int fd, const struct iovec *iov, int n, size_t written) {

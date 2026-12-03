@@ -365,12 +365,7 @@ impl Queue {
         if files.len() > MAX_PER_FILE_JOBS || walked.is_err() {
             // Either too big to list, or the walk failed: queue the folder as
             // one recursive transfer and let the worker deal with it.
-            let job = if recursive {
-                self.upload(conn, local, remote_dir, true)
-            } else {
-                self.push(Direction::Upload, local.display().to_string(), root)
-            };
-            return vec![job];
+            return vec![self.upload(conn, local, remote_dir, recursive)];
         }
         let jobs: Vec<_> = files
             .iter()
@@ -468,10 +463,8 @@ fn collect_local_files(dir: &Path, remote_dir: &str, out: &mut Vec<UploadFile>) 
     collect_local_files_bounded(dir, remote_dir, out, 0)
 }
 
-/// The walk, capped at [`MAX_PER_FILE_JOBS`] entries.
-///
-/// Returning early keeps a huge tree from being enumerated in full; the caller
-/// sees the count and falls back to one recursive job.
+/// Keep one entry beyond the cap so `upload_files` can distinguish an
+/// oversized tree from a complete plan of exactly [`MAX_PER_FILE_JOBS`].
 fn collect_local_files_bounded(
     dir: &Path,
     remote_dir: &str,
@@ -482,7 +475,7 @@ fn collect_local_files_bounded(
     if depth > 64 {
         anyhow::bail!("folder is nested more than 64 levels deep");
     }
-    if out.len() >= MAX_PER_FILE_JOBS {
+    if out.len() > MAX_PER_FILE_JOBS {
         return Ok(());
     }
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -498,7 +491,7 @@ fn collect_local_files_bounded(
         // Checked per entry, not only on the way in: a folder with one
         // thousand-level-deep branch would otherwise fan out past the cap while
         // each individual call looked small.
-        if out.len() >= MAX_PER_FILE_JOBS {
+        if out.len() > MAX_PER_FILE_JOBS {
             return Ok(());
         }
         let path = entry.path();
@@ -562,12 +555,41 @@ async fn download_file(
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut src = sftp::open_read(sftp, remote).await?;
-    if let Some(parent) = local.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
+    let src = sftp::open_read(sftp, remote).await?;
     let total = src.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let mut file = tokio::fs::File::create(local).await?;
+    receive_download(src, remote, local, total, state, cancel).await
+}
+
+async fn receive_download(
+    mut src: impl tokio::io::AsyncRead + Unpin,
+    remote: &str,
+    local: &Path,
+    total: u64,
+    state: &Arc<Mutex<Progress>>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    let parent = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    // Keep an existing download intact on cancellation, disconnect or write failure.
+    // Stage beside the destination so the final rename stays on one filesystem.
+    let (staged, path) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+    let mut file = tokio::fs::File::from_std(staged);
+    match tokio::fs::symlink_metadata(local).await {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.permissions().readonly() {
+                bail!("cannot replace {}: expected a writable regular file", local.display());
+            }
+            // Keep the original access check when replacement uses a rename.
+            tokio::fs::OpenOptions::new().write(true).open(local).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777)).await?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -586,6 +608,11 @@ async fn download_file(
         state.lock().unwrap().done += n as u64;
     }
     file.flush().await?;
+    drop(file);
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
+    path.persist(local)?;
     Ok(())
 }
 
@@ -676,35 +703,56 @@ async fn push_tree(
 mod tests {
     use super::*;
 
-    /// The walk stops at the cap instead of enumerating a huge tree.
-    ///
-    /// It runs on the UI thread before the first byte moves, so an unbounded
-    /// walk is a freeze that lasts as long as the folder is big - and a folder
-    /// with more files than the cap is exactly the case where the user is
-    /// least willing to wait with a dead window.
+    #[tokio::test]
+    async fn interrupted_download_preserves_the_previous_file() {
+        struct Disconnect;
+        impl tokio::io::AsyncRead for Disconnect {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("report");
+        std::fs::write(&dst, b"previous").unwrap();
+        let state = Arc::new(Mutex::new(Progress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let partial = (&b"incomplete"[..]).chain(Disconnect);
+        assert!(receive_download(partial, "/report", &dst, 20, &state, &cancel).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert!(receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+        cancel.store(false, Ordering::Relaxed);
+        receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
-    fn the_upload_walk_stops_at_the_cap() {
-        let dir = std::env::temp_dir().join(format!(
-            "myterm-upload-cap-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        // More files than the cap, so the early return has to fire.
-        for index in 0..(MAX_PER_FILE_JOBS + 50) {
-            std::fs::write(dir.join(format!("f{index:05}")), b"x").unwrap();
+    fn the_upload_walk_distinguishes_a_full_plan_from_an_oversized_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..MAX_PER_FILE_JOBS {
+            std::fs::write(dir.path().join(format!("f{index:05}")), b"x").unwrap();
         }
         let mut files = Vec::new();
-        collect_local_files(&dir, "/dest", &mut files).unwrap();
-        assert!(
-            files.len() <= MAX_PER_FILE_JOBS + 1,
-            "the walk enumerated {} entries past a cap of {MAX_PER_FILE_JOBS}",
-            files.len()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        collect_local_files(dir.path(), "/dest", &mut files).unwrap();
+        assert_eq!(files.len(), MAX_PER_FILE_JOBS);
+
+        // Cross the boundary inside the last directory, then stop the walk.
+        let nested = dir.path().join("z");
+        std::fs::create_dir(&nested).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(nested.join(name), b"x").unwrap();
+        }
+        files.clear();
+        collect_local_files(dir.path(), "/dest", &mut files).unwrap();
+        assert_eq!(files.len(), MAX_PER_FILE_JOBS + 1);
     }
 
     #[test]

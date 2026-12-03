@@ -78,7 +78,8 @@ pub fn lock_credentials(password: &str) -> (String, String) {
 /// truncated `config.toml` makes the lock stay off instead of trapping the
 /// user behind a dialog nothing satisfies.
 pub fn lock_configured(config: &Config) -> bool {
-    !config.lock_password_hash.is_empty()
+    config.lock_password_hash.len() == 64
+        && config.lock_password_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         && hex_decode(&config.lock_password_salt).is_some_and(|salt| salt.len() == 16)
 }
 
@@ -90,7 +91,7 @@ pub fn lock_accepts(config: &Config, password: &str) -> bool {
     let Some(salt) = hex_decode(&config.lock_password_salt) else {
         return false;
     };
-    lock_hash(password, &salt) == config.lock_password_hash
+    lock_hash(password, &salt).eq_ignore_ascii_case(&config.lock_password_hash)
 }
 
 /// PBKDF2-HMAC-SHA256 of `password`, as hex.
@@ -1097,11 +1098,9 @@ impl Store {
         {
             return Some(found);
         }
-        // No id match: a layout written before ids existed (empty id) or by a
-        // build that minted its own. Endpoint equality is the only thing left
-        // to recognise the bookmark by, and it is used to repair a reference,
-        // never to decide that two different bookmarks are one.
-        self.sessions.iter().find(|saved| {
+        // Old layouts can lack a matching id. The endpoint usually identifies
+        // one bookmark, but copies can share it and keep different passwords.
+        let candidates = self.sessions.iter().filter(|saved| {
             !saved.jumpserver
                 && !layout.jumpserver
                 && saved.protocol == layout.protocol
@@ -1110,7 +1109,18 @@ impl Store {
                 && saved.username == layout.username
                 && saved.private_key == layout.private_key
                 && saved.use_agent == layout.use_agent
-        })
+        });
+        let mut candidates = candidates.peekable();
+        let first = candidates.next()?;
+        if candidates.peek().is_none() {
+            return Some(first);
+        }
+        // Only adopt an identity when the layout singles out one copy.
+        let mut named = std::iter::once(first)
+            .chain(candidates)
+            .filter(|saved| saved.name == layout.name && saved.folder == layout.folder);
+        let found = named.next()?;
+        named.next().is_none().then_some(found)
     }
 
     pub fn saved_password(&self, want: &Session) -> Option<String> {
@@ -1686,6 +1696,16 @@ mod vault_tests {
         assert_ne!(salt2, config.lock_password_salt);
         assert_ne!(hash2, config.lock_password_hash);
 
+        // Hex digits in a valid digest may be uppercase after a config edit.
+        config.lock_password_hash.make_ascii_uppercase();
+        assert!(lock_accepts(&config, "hunter2"));
+        for malformed in ["ab".to_owned(), "g".repeat(64)] {
+            config.lock_password_hash = malformed;
+            assert!(!lock_configured(&config));
+            assert!(!lock_accepts(&config, "hunter2"));
+        }
+        config.lock_password_hash = stored;
+
         // A broken salt is a closed lock, not an open one - and it must not
         // count as a lock that can be opened at all, or the idle timer would
         // paint a screen nothing could ever unlock.
@@ -1870,6 +1890,44 @@ scp_direction = "download"
         let resolved = store.resolve_restored(&layout).expect("found by endpoint");
         assert_eq!(resolved.id, saved.id);
         assert_eq!(resolved.password, "secret");
+    }
+
+    #[test]
+    fn legacy_restore_uses_name_and_folder_for_a_shared_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        let mut wanted = Session::new(Protocol::Ssh);
+        wanted.host = "server.example".into();
+        wanted.name = "deploy".into();
+        wanted.folder = "Ops".into();
+        let mut other_folder = wanted.clone();
+        other_folder.id = new_session_id();
+        other_folder.folder = "Archive".into();
+        let mut other_name = wanted.clone();
+        other_name.id = new_session_id();
+        other_name.name = "maintenance".into();
+        store.sessions = vec![other_folder, other_name, wanted.clone()];
+
+        let mut layout = wanted.clone();
+        layout.id.clear();
+        assert_eq!(store.resolve_restored(&layout), Some(&wanted));
+    }
+
+    #[test]
+    fn legacy_restore_leaves_an_ambiguous_bookmark_unbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        let mut saved = Session::new(Protocol::Ssh);
+        saved.host = "server.example".into();
+        let mut copy = saved.clone();
+        copy.id = new_session_id();
+        store.sessions = vec![saved.clone(), copy];
+
+        let mut layout = saved;
+        layout.id = "foreign-id".into();
+        assert!(store.resolve_restored(&layout).is_none(), "two exact copies");
+        layout.name = "removed bookmark".into();
+        assert!(store.resolve_restored(&layout).is_none(), "neither name matches");
     }
 
     /// Resolution by endpoint must not hand one bookmark's identity to another
