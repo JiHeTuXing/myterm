@@ -32,8 +32,14 @@ jobs:
       - name: Install Xvfb
         # `x11-utils` for `xdpyinfo`: the check uses it to wait for the display,
         # and without it the wait failed immediately and looked like a broken
-        # Xvfb.
-        run: sudo apt-get update && sudo apt-get install -y xvfb x11-utils libx11-dev
+        # Xvfb. `libxkbcommon-x11-0` is what winit loads at startup on X11;
+        # without it the application panics before the measurement begins.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xvfb x11-utils libx11-dev \
+            libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
+            libgl1 libegl1
       - name: Build (release, for the round-trip check)
         run: cargo build --release -j 2
       - name: No synchronous X round trips on the frame path
