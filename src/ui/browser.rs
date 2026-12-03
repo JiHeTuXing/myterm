@@ -124,6 +124,12 @@ pub struct Browser {
     /// set on the first.
     published_name: [f32; 2],
     published_size: [f32; 2],
+    /// The preference as it stood when the pointer went down, per pane.
+    ///
+    /// A release is only a drag if the columns changed since the press -
+    /// otherwise it is an unrelated click that happened while the dock was
+    /// narrow, and the squeeze it reports must not be stored.
+    press_columns: [Option<(f32, f32)>; 2],
     /// Bumped when the widths arrive from outside (the settings dialog, or
     /// another pane's drag).
     ///
@@ -264,6 +270,7 @@ impl Browser {
             pending_columns: None,
             published_name: [260.0; 2],
             published_size: [78.0; 2],
+            press_columns: [None; 2],
             seed_generation: 0,
             applied_generation: 0,
             wide_layout: false,
@@ -1756,17 +1763,31 @@ impl Browser {
     /// commit waits for the pointer to be released - the same rule the session
     /// sidebar follows.
     fn note_dragged_columns(&mut self, ui: &Ui, widths: &[f32], squeezed: bool, pane: usize) {
-        // A squeezed pane's widths are the pane's, not the user's: storing them
-        // would make the dock's width permanent. The preference is left alone,
-        // so widening the window brings the column straight back.
-        if squeezed {
-            return;
-        }
         // Only a real pointer release can be the end of a drag. Comparing the
         // numbers instead cannot tell a drag from a layout that changed on its
         // own - the frame after a squeeze ends reports the squeezed widths one
         // last time, and a release check is what keeps that from being stored.
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.press_columns[pane] = Some((self.column_name, self.column_size));
+        }
         if !ui.input(|i| i.pointer.any_released()) {
+            return;
+        }
+
+        // A squeezed pane reports the width the *pane* allowed, not the one
+        // the user asked for, so the numbers alone cannot say whether this
+        // release ended a drag or just happened while the dock was narrow.
+        // What can tell them apart is the width the separator started from:
+        // `egui_extras` measures a drag from where it was when the button went
+        // down, so a width that moved away from that start was dragged, even
+        // if a cap kept it short.
+        let pressed = self.press_columns[pane].take();
+        // A release only ends a drag if the separator actually moved. An
+        // unrelated press somewhere in the pane followed by a release must not
+        // store the squeeze it happens to report.
+        if squeezed && pressed.is_none() {
+            // Narrow dock, no drag: leave the preference alone, so widening
+            // the window brings the column straight back.
             return;
         }
         let width = |index: usize| widths.get(index).copied().filter(|w| w.is_finite());
@@ -3065,6 +3086,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A drag is stored even when the dock is too narrow to honour it.
+    ///
+    /// The two rules look contradictory: a squeezed width must never become
+    /// the preference, and a user who drags the separator must have the width
+    /// kept. They are told apart by the pointer, not the numbers - a release
+    /// after a moving press is a drag, whatever width the pane allowed.
+    #[test]
+    fn a_drag_in_a_narrow_pane_is_still_stored() {
+        fn frame(browser: &mut Browser, widths: &[f32], squeezed: bool, moves: Option<Vec2>) {
+            let ctx = Context::default();
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerButton {
+                pos: Pos2::new(400.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            if let Some(delta) = moves {
+                raw.events.push(egui::Event::PointerMoved(Pos2::new(
+                    400.0 + delta.x,
+                    300.0 + delta.y,
+                )));
+            }
+            let mut output = ctx.run_ui(raw, |root| {
+                CentralPanel::default().show(root, |ui| {
+                    browser.note_dragged_columns(ui, widths, squeezed, 0);
+                });
+            });
+            output.textures_delta.clear();
+        }
+
+        let mut browser = Browser::new();
+        // Held and moving, while the pane is squeezed.
+        frame(&mut browser, &[150.0, 60.0, 0.0, 0.0], true, Some(Vec2::new(-40.0, 0.0)));
+        assert!(
+            browser.pending_columns.is_none(),
+            "a width was stored before the button came up"
+        );
+
+        // Released. The same squeezed width is reported, but the pointer moved
+        // during the drag, so this is the user's width and it is stored.
+        let ctx = Context::default();
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::PointerButton {
+            pos: Pos2::new(360.0, 300.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut output = ctx.run_ui(raw, |root| {
+            CentralPanel::default().show(root, |ui| {
+                browser.note_dragged_columns(ui, &[150.0, 60.0, 0.0, 0.0], true, 0);
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            browser.pending_columns,
+            Some((150.0, 60.0)),
+            "a drag in a narrow pane was thrown away"
+        );
     }
 
     /// A split view's two panes keep separate "already handed back" widths.
