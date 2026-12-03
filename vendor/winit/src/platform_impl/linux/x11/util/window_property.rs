@@ -18,12 +18,6 @@ pub enum GetPropertyError {
     X11rbError(Arc<ReplyError>),
     TypeMismatch(xproto::Atom),
     FormatMismatch(c_int),
-    /// The reply did not arrive before the deadline.
-    ///
-    /// Distinct from an X error: the request may still be answered later, but
-    /// this process stopped waiting for it so the UI thread is not parked in
-    /// libxcb's unbounded `poll`.
-    TimedOut,
 }
 
 impl GetPropertyError {
@@ -48,7 +42,6 @@ impl fmt::Display for GetPropertyError {
             GetPropertyError::X11rbError(err) => err.fmt(f),
             GetPropertyError::TypeMismatch(err) => write!(f, "type mismatch: {err}"),
             GetPropertyError::FormatMismatch(err) => write!(f, "format mismatch: {err}"),
-            GetPropertyError::TimedOut => write!(f, "no reply before the deadline"),
         }
     }
 }
@@ -155,27 +148,25 @@ impl<'a, C: Connection + 'static, T: Pod> PropIterator<'a, C, T> {
     ///
     /// Returns whether there are more windows to fetch.
     fn next_window(&mut self, data: &mut Vec<T>) -> Result<bool, GetPropertyError> {
-        // Send the request, then wait for the reply with a deadline. The plain
-        // `.reply()` blocks in libxcb's `poll(fd, -1)`, which has no timeout;
-        // an X server that stops serving this client (Xorg does that on
-        // purpose through `ClientSleep`/`IgnoreClient`) parks the UI thread
-        // there forever. A late reply becomes an error the callers already
-        // handle - `is_maximized` falls back to `false`, this iterator stops.
-        let cookie = self.conn.get_property(
-            false,
-            self.window,
-            self.property,
-            self.property_type,
-            self.offset,
-            PROPERTY_BUFFER_SIZE,
-        )?;
-        super::reply_deadline::await_reply(
-            self.conn,
-            cookie.sequence_number(),
-            super::reply_deadline::REPLY_LIMIT,
-        )
-        .map_err(|_| GetPropertyError::TimedOut)?;
-        let reply = cookie.reply()?;
+        // Send the request and wait for the reply.
+        //
+        // A deadline here was implemented and then removed: `dlsym` cannot find
+        // libxcb's symbols because x11rb opens the library with `dlopen` under
+        // `RTLD_LOCAL`, and routing the wait through x11rb's internals broke
+        // window creation on a healthy server. The watchdog plus the recovery
+        // layer cover the same failure without touching this path. See
+        // vendor/README.md.
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.window,
+                self.property,
+                self.property_type,
+                self.offset,
+                PROPERTY_BUFFER_SIZE,
+            )?
+            .reply()?;
 
         // Make sure that the reply is of the correct type.
         if reply.type_ != self.property_type {

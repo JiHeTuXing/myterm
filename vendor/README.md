@@ -85,22 +85,14 @@ back to `TranslateCoordinates` and **no longer unwraps**. The old `.unwrap()`
 panicked the process on a broken connection — during recovery that would replace
 a controlled restart with an abort.
 
-**4. Every synchronous reply has a deadline** (`util/reply_deadline.rs`).
-`await_reply` polls `xcb_poll_for_reply64` and sleeps on the connection
-descriptor for at most two seconds, then discards the reply. Without it a
-server that stops serving this client parks the UI thread in libxcb's
-`poll(fd, -1)` with no way out. Applied to `get_property`, `get_geometry` and
-`translate_coordinates` - the three round trips on eframe's frame and event
-paths. A timeout is reported as `X11Error::ReplyTimeout` /
-`GetPropertyError::TimedOut`, both of which the callers already handle by
-falling back to a default.
-
-The deadline cannot rescue a wedged connection: once the server stops reading
-this client, every later reply times out too, and `swap_buffers` is still
-blocked inside Mesa. `src/recovery.rs` is what guarantees the window comes
-back. Measured 2026-12-03 on a machine without a GPU (llvmpipe): the freeze
-under both test shims happens in Mesa's swap, so this patch never fires there;
-it needs a machine with a real driver to exercise.
+**4. A reply deadline was tried here and removed.** Two versions, both
+reverted (see CONTEXT.md 8.14 for the measurements). `dlsym` cannot find
+libxcb's symbols because x11rb opens the library with `RTLD_LOCAL`, so the
+first version silently did nothing; routing the wait through x11rb's internals
+made window creation hang on a healthy server, and turning timeouts into
+errors made winit's existing `.expect()` calls panic. The actual freeze on
+both test machines happens in Mesa's `swap_buffers`, which this layer never
+sees. `src/recovery.rs` covers the same failure without touching this path.
 
 **Removing this:** delete `vendor/winit`, drop the patch entry, rebuild — then
 expect `ci/x11-roundtrips.sh` to fail with three `GetProperty(_NET_WM_STATE)`

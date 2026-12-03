@@ -97,16 +97,7 @@ impl XConnection {
     ) -> Result<xproto::TranslateCoordinatesReply, X11Error> {
         // Bounded: see `util::reply_deadline`. A server that stops serving this
         // client must turn into an error here, not into a parked UI thread.
-        let conn = self.xcb_connection();
-        let cookie = conn.translate_coordinates(window, root, 0, 0)?;
-        match super::reply_deadline::await_reply(
-            conn,
-            cookie.sequence_number(),
-            super::reply_deadline::REPLY_LIMIT,
-        ) {
-            Ok(()) => cookie.reply().map_err(Into::into),
-            Err(_) => Err(X11Error::ReplyTimeout),
-        }
+        self.xcb_connection().translate_coordinates(window, root, 0, 0)?.reply().map_err(Into::into)
     }
 
     // This is adequate for inner_size
@@ -115,16 +106,7 @@ impl XConnection {
         window: xproto::Window,
     ) -> Result<xproto::GetGeometryReply, X11Error> {
         // Bounded: this is the per-frame `GetGeometry` eframe used to pay.
-        let conn = self.xcb_connection();
-        let cookie = conn.get_geometry(window)?;
-        match super::reply_deadline::await_reply(
-            conn,
-            cookie.sequence_number(),
-            super::reply_deadline::REPLY_LIMIT,
-        ) {
-            Ok(()) => cookie.reply().map_err(Into::into),
-            Err(_) => Err(X11Error::ReplyTimeout),
-        }
+        self.xcb_connection().get_geometry(window)?.reply().map_err(Into::into)
     }
 
     fn get_frame_extents(&self, window: xproto::Window) -> Option<FrameExtents> {

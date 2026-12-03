@@ -831,12 +831,6 @@ pub enum X11Error {
     /// Got `null` from an Xlib function without a reason.
     UnexpectedNull(&'static str),
 
-    /// The server did not answer a request before the reply deadline.
-    ///
-    /// Distinct from a connection error: the request may still be answered, but
-    /// this process stopped waiting so the UI thread is not parked in libxcb's
-    /// unbounded `poll`.
-    ReplyTimeout,
 
     /// Got an invalid activation token.
     InvalidActivationToken(Vec<u8>),
@@ -876,9 +870,7 @@ impl fmt::Display for X11Error {
             X11Error::XsettingsParse(err) => {
                 write!(f, "Failed to parse xsettings: {err:?}")
             },
-            X11Error::ReplyTimeout => {
-                write!(f, "the X server did not answer before the reply deadline")
-            },
+
         }
     }
 }

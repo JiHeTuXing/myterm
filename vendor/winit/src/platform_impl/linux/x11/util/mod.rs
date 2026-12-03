@@ -16,7 +16,6 @@ pub mod keys;
 pub(crate) mod memory;
 mod mouse;
 mod randr;
-mod reply_deadline;
 mod window_property;
 mod wm;
 mod xmodmap;
@@ -26,8 +25,6 @@ pub use self::geometry::*;
 pub use self::hint::*;
 pub use self::input::*;
 pub use self::mouse::*;
-#[allow(unused_imports)]
-pub(crate) use self::reply_deadline::{await_reply, ReplyTimeout, REPLY_LIMIT};
 pub use self::window_property::*;
 pub use self::wm::*;
 pub use self::xmodmap::ModifierKeymap;
