@@ -23,7 +23,7 @@ to ask the X server for state they already had, once per frame:
 
 | Where | Was | Now |
 |---|---|---|
-| `winit_integration::is_invisible_or_minimized` | `window.is_minimized()` — `GetProperty(_NET_WM_STATE)` | takes a `minimized: bool`; callers pass `viewport.info.minimized` (`WinitApp::window_minimized`) |
+| `winit_integration::is_invisible_or_minimized` | `window.is_minimized()` — `GetProperty(_NET_WM_STATE)` | unchanged signature; the *winit* patch below makes `is_minimized()` read a cached list instead of the server |
 | `glow_integration.rs:855/929` (paint) | `window.inner_size()` — `GetGeometry` | `egui_winit::State::physical_size()` (cached from `Resized`) |
 | `glow_integration.rs:1884` (immediate viewport) | same | same |
 | `glow_integration.rs:1653/1662` | two `inner_size()` calls for egui#4196 | `#[cfg(feature = "wayland")]` — the issue is Wayland-only, and this build has no Wayland backend |

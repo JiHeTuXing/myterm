@@ -53,6 +53,12 @@ const PROBE_LIMIT: Duration = Duration::from_secs(3);
 /// How often a fresh X connection is tried while the UI is frozen.
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long the restart path waits for its own file writes.
+///
+/// Long enough for a healthy disk (milliseconds), short enough that a hung one
+/// cannot stop the restart. See [`bounded`].
+const IO_LIMIT: Duration = Duration::from_secs(5);
+
 /// Shared between the UI thread and the watcher.
 #[derive(Default)]
 pub struct Heartbeat {
@@ -237,7 +243,11 @@ fn watch(beat: Arc<Heartbeat>) {
             }
             Decision::Report => {
                 reported = true;
-                let path = write_report(started.elapsed(), class, probe_result);
+                let uptime = started.elapsed();
+                let path = bounded(IO_LIMIT, move || {
+                    write_report(uptime, class, probe_result)
+                })
+                .flatten();
                 match path {
                     Some(path) => log::error!(
                         "the UI thread has not drawn a frame in {}s ({}); wrote {}",
@@ -282,11 +292,27 @@ fn watch(beat: Arc<Heartbeat>) {
                     "the UI thread has been waiting for the X server for {}s; restarting",
                     stalled.as_secs()
                 );
-                recovery::record_restart();
-                let path = write_report(started.elapsed(), class, probe_result);
-                if let Err(err) = recovery::write_recovery_file(path.as_deref()) {
-                    log::warn!("could not write the recovery layout: {err}");
+                // Recorded only after the files are on disk, so a failed
+                // write cannot count towards the restart limit and lock the
+                // user out of the recovery that never happened.
+                let uptime = started.elapsed();
+                let report_path = bounded(IO_LIMIT, move || {
+                    write_report(uptime, class, probe_result)
+                })
+                .flatten();
+                let report_for_file = report_path.clone();
+                let layout = bounded(IO_LIMIT, move || {
+                    recovery::write_recovery_file(report_for_file.as_deref())
+                });
+                match layout {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => log::warn!("could not write the recovery layout: {err}"),
+                    None => log::warn!(
+                        "the recovery layout did not reach the disk within {}s; restarting without it",
+                        IO_LIMIT.as_secs()
+                    ),
                 }
+                recovery::record_restart();
                 recovery::notify(
                     "myterm is restarting",
                     "The window stopped responding and is being restored. Sessions will reconnect.",
@@ -535,24 +561,68 @@ fn peer_path(fd: i32) -> Option<String> {
 /// freeze was parked in. Listing it here is what made the previous watchdog
 /// silently ignore every real freeze.
 fn is_event_loop(number: i64) -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        number == libc::SYS_epoll_wait as i64
-            || number == libc::SYS_epoll_pwait as i64
-            || number == libc::SYS_epoll_pwait2 as i64
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        number == libc::SYS_epoll_pwait as i64 || number == libc::SYS_epoll_pwait2 as i64
-    }
-    // The syscall table and `/proc/<tid>/syscall` are Linux-only; elsewhere
-    // this watchdog has nothing to classify and never reports.
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    {
-        let _ = number;
-        false
-    }
+    is_event_loop_in(ARCH, number)
 }
+
+/// Whether `number` is an event-loop wait in `table`. Separate from the table
+/// lookup so every table can be checked from one test.
+fn is_event_loop_in(table: &ArchTable, number: i64) -> bool {
+    table.event_loop.contains(&number)
+}
+
+/// The syscall numbers this build's architecture uses.
+///
+/// Plain data rather than a `cfg`-gated `match`, because **both** field bugs
+/// lived in these numbers and a test that only compiles the running machine's
+/// table cannot catch the other one:
+///
+/// * `poll` was listed as the event loop. It is not - libxcb waits for an X
+///   reply in exactly that call, so every real freeze was silent.
+/// * `epoll_pwait` was missing. A healthy minimised window parks there, so
+///   x86_64 wrote a false report every couple of seconds.
+///
+/// With the table as data, `the_event_loop_table_is_right_on_every_architecture`
+/// checks both tables on whatever machine runs the tests.
+#[derive(Clone, Copy, Debug)]
+struct ArchTable {
+    /// `epoll_wait` / `epoll_pwait` / `epoll_pwait2` for this build.
+    event_loop: &'static [i64],
+    /// The `poll`-family waits libxcb (or XIM) parks in.
+    wait_on_x: &'static [i64],
+    /// The plain `poll`, if this architecture has one.
+    plain_poll: Option<i64>,
+}
+
+/// x86_64: `poll`=7, `ppoll`=271, `epoll_wait`=232, `epoll_pwait`=281,
+/// `epoll_pwait2`=441.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+const X86_64: ArchTable = ArchTable {
+    event_loop: &[232, 281, 441],
+    wait_on_x: &[7, 271],
+    plain_poll: Some(7),
+};
+
+/// aarch64: `epoll_pwait`=22, `ppoll`=73, `epoll_pwait2`=441. No plain `poll`:
+/// glibc maps it onto `ppoll`.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+const AARCH64: ArchTable = ArchTable {
+    event_loop: &[22, 441],
+    wait_on_x: &[73],
+    plain_poll: None,
+};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ARCH: &ArchTable = &X86_64;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ARCH: &ArchTable = &AARCH64;
+/// Everywhere else `/proc/<tid>/syscall` is not read, so an empty table keeps
+/// the module compiling without claiming anything.
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+const ARCH: &ArchTable = &ArchTable {
+    event_loop: &[],
+    wait_on_x: &[],
+    plain_poll: None,
+};
 
 /// Whether a poll-family timeout argument means "wait for ever".
 ///
@@ -568,8 +638,8 @@ fn is_event_loop(number: i64) -> bool {
 /// watchdog exists to fix. Only the low 32 bits of a plain `poll` timeout are
 /// meaningful.
 ///
-/// Separate from the syscall table so both encodings can be tested on either
-/// architecture: the table is `cfg`-gated, this is not.
+/// Takes the convention as an argument rather than asking [`ARCH`], so both
+/// encodings are testable on either architecture.
 fn poll_waits_forever(plain_poll: bool, timeout: u64) -> bool {
     if plain_poll {
         (timeout as u32 as i32) == -1
@@ -581,36 +651,18 @@ fn poll_waits_forever(plain_poll: bool, timeout: u64) -> bool {
 
 /// Whether `number` is the plain `poll` syscall, whose timeout is an `int`
 /// (`-1` = forever) rather than a `timespec` pointer.
-///
-/// aarch64 has no plain `poll`: glibc maps it onto `ppoll`, so every wait there
-/// follows `ppoll`'s convention.
 fn is_plain_poll(number: i64) -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        number == libc::SYS_poll as i64
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        let _ = number;
-        false
-    }
+    ARCH.plain_poll == Some(number)
 }
 
 /// Whether `number` is a wait that could be libxcb (or XIM) on the X socket.
 fn is_wait_on_x(number: i64) -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        number == libc::SYS_poll as i64 || number == libc::SYS_ppoll as i64
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        number == libc::SYS_ppoll as i64
-    }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    {
-        let _ = number;
-        false
-    }
+    is_wait_on_x_in(ARCH, number)
+}
+
+/// Whether `number` is a poll-family wait in `table`.
+fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
+    table.wait_on_x.contains(&number)
 }
 
 /// Whether a probe is already in flight.
@@ -669,6 +721,30 @@ fn probe_x_server_inner(display: &str) -> bool {
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .is_some()
+}
+
+/// Run file work that must finish before a restart, giving up after `limit`.
+///
+/// The restart path writes two files and then `execv`s. On the disk that made
+/// the UI freeze in the first place - a failing drive, a hung network mount -
+/// a write or its `sync_all` can block for minutes, which would trade a
+/// recoverable freeze for an unrecoverable hang. The layout is a convenience:
+/// losing it costs the user their tab arrangement, while not restarting costs
+/// them every session.
+fn bounded<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+    limit: Duration,
+    work: F,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("myterm-recover-io".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    rx.recv_timeout(limit).ok()
 }
 
 fn probe_note(probe: Option<bool>) -> String {
@@ -1333,6 +1409,49 @@ mod tests {
         assert_eq!(beat.modal_count(), 0);
     }
 
+    /// Both architecture tables, checked on whatever machine runs this.
+    ///
+    /// The two watchdog bugs this project actually shipped were both table
+    /// errors, and a `cfg`-gated test can only ever see one table. These
+    /// assertions run everywhere, so a change to either entry is caught by
+    /// `cargo test` on any machine - not only on the architecture that
+    /// happens to be affected.
+    #[test]
+    fn the_event_loop_table_is_right_on_every_architecture() {
+        for (name, table, poll, ppoll) in
+            [("x86_64", &X86_64, Some(7i64), Some(271i64)), ("aarch64", &AARCH64, None, Some(73))]
+        {
+            // The event loop is the epoll family only.
+            assert!(
+                is_event_loop_in(table, 441),
+                "{name}: epoll_pwait2 must be the event loop"
+            );
+            // `poll`/`ppoll` are libxcb waiting for X, never "idle".
+            for number in [poll, ppoll].into_iter().flatten() {
+                assert!(
+                    !is_event_loop_in(table, number),
+                    "{name}: {number} is a poll-family wait, not the event loop"
+                );
+                assert!(
+                    is_wait_on_x_in(table, number),
+                    "{name}: {number} must classify as waiting on X"
+                );
+            }
+            // A minimised window parks in epoll_pwait, which must be present.
+            let epoll_pwait = if name == "x86_64" { 281 } else { 22 };
+            assert!(
+                is_event_loop_in(table, epoll_pwait),
+                "{name}: epoll_pwait must be the event loop or minimised windows alarm"
+            );
+            // The plain-`poll` convention follows the table.
+            assert_eq!(
+                table.plain_poll == Some(7) || table.plain_poll == Some(271),
+                poll.is_some(),
+                "{name}: only an architecture with plain poll can have its -1 convention"
+            );
+        }
+    }
+
     /// The event loop is the `epoll` family and nothing else.
     ///
     /// The numbers are not the same on both architectures, and getting it
@@ -1518,6 +1637,33 @@ mod tests {
             ),
             recovery::Decision::Report
         );
+    }
+
+    /// File work on the restart path is bounded.
+    ///
+    /// The disk that caused the freeze in the first place is exactly the one
+    /// whose writes can hang, and the restart happens after this returns. A
+    /// write that never finishes must not become the reason the window never
+    /// comes back.
+    #[test]
+    fn a_stuck_file_write_cannot_block_the_restart() {
+        let started = Instant::now();
+        let outcome = bounded(Duration::from_millis(200), || {
+            std::thread::sleep(Duration::from_secs(30));
+            1u8
+        });
+        let took = started.elapsed();
+        assert!(outcome.is_none(), "a write that never finishes must give up");
+        assert!(
+            took < Duration::from_secs(3),
+            "waited {took:?} for a write that never finishes"
+        );
+    }
+
+    /// A write that does finish still returns its result.
+    #[test]
+    fn a_quick_file_write_returns_its_result() {
+        assert_eq!(bounded(Duration::from_secs(2), || 7u8), Some(7));
     }
 
     /// A diagnostic command that hangs must not hold up the report.

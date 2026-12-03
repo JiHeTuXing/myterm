@@ -34,7 +34,9 @@ jobs:
       - name: Build (release, for the round-trip check)
         run: cargo build --release -j 2
       - name: No synchronous X round trips on the frame path
-        run: ci/x11-roundtrips.sh target/release/myterm
+        # `bash`, not the executable bit: a checkout on a filesystem or a merge
+        # that loses the mode should not turn this check into exit 126.
+        run: bash ci/x11-roundtrips.sh target/release/myterm
 
   windows-x64:
     name: windows-x64 (MSVC)

@@ -1447,7 +1447,7 @@ impl App {
         };
         let report = file.report.clone();
         let recoverable = file.tabs.len();
-        let live: Vec<bool> = file.tabs.iter().map(|tab| tab.live).collect();
+        let mut live: Vec<bool> = file.tabs.iter().map(|tab| tab.live).collect();
         let mut state = crate::session_state::WindowState {
             tabs: file.tabs.into_iter().map(|tab| tab.state).collect(),
             active: file.active,
@@ -1460,6 +1460,12 @@ impl App {
             // recovery having lost it.
             if let Some(saved) = crate::session_state::WindowState::load() {
                 state = saved;
+                // Those tabs were not the ones that froze, so nothing in them
+                // is known to have been connected. Sizing this to the state
+                // that is actually restored is what keeps the flags aligned
+                // with `landed`; leaving the old (empty) list here only
+                // happened to work because the loop then ran zero times.
+                live = vec![false; state.tabs.len()];
             }
         }
         let wanted_active = state.active;
