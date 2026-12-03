@@ -391,22 +391,11 @@ pub(crate) fn classify_syscall(
         // Only a single descriptor with no timeout is the libxcb / XIM shape:
         // a timeout or several descriptors means a loop with work to do.
         let nfds = args.get(1).copied().unwrap_or(0);
-        // `poll` signals "forever" as an `int` of -1; `ppoll` as a null
-        // `timespec` pointer. On aarch64 glibc implements `poll` on top of
-        // `ppoll`, so only `ppoll`'s convention appears there.
-        //
-        // The `-1` is an `int`, but the kernel prints the whole register. glibc
-        // sign-extends it, so x86_64 reports `0xffffffffffffffff` - not
-        // `0xffffffff`, and certainly not a value that parses as `i64::MIN`.
-        // Only the low 32 bits of a plain `poll` timeout are meaningful, and
-        // comparing the full register read every infinite wait as "has a
-        // timeout" - the exact misreading this watchdog exists to fix.
+        // The third argument is a `poll` timeout (`int`, -1 = forever) or a
+        // `ppoll` `timespec` pointer (null = forever) depending on which call
+        // glibc used, which in turn depends on the architecture.
         let timeout = args.get(2).copied().unwrap_or(0);
-        let no_timeout = if is_plain_poll(number) {
-            (timeout as u32 as i32) == -1
-        } else {
-            timeout == 0
-        };
+        let no_timeout = poll_waits_forever(is_plain_poll(number), timeout);
         if nfds == 1 && no_timeout {
             let fds = args.first().copied().unwrap_or(0) as usize;
             let fd = read_pollfd_fd(fds);
@@ -562,6 +551,31 @@ fn is_event_loop(number: i64) -> bool {
     {
         let _ = number;
         false
+    }
+}
+
+/// Whether a poll-family timeout argument means "wait for ever".
+///
+/// `poll` passes an `int` and -1 means forever; `ppoll` passes a `timespec`
+/// pointer and NULL means forever. The two are indistinguishable once the
+/// register is printed as a number, so which convention applies has to come
+/// from the syscall number.
+///
+/// The `-1` is an `int`, but the kernel prints the whole register and glibc
+/// sign-extends it: x86_64 reports `0xffffffffffffffff`, not `0xffffffff`.
+/// Comparing the full 64-bit value - or parsing it as `i64` - read every
+/// infinite wait as "has a timeout", which is the exact misreading this
+/// watchdog exists to fix. Only the low 32 bits of a plain `poll` timeout are
+/// meaningful.
+///
+/// Separate from the syscall table so both encodings can be tested on either
+/// architecture: the table is `cfg`-gated, this is not.
+fn poll_waits_forever(plain_poll: bool, timeout: u64) -> bool {
+    if plain_poll {
+        (timeout as u32 as i32) == -1
+    } else {
+        // A null pointer. `0` is how every printed form spells it.
+        timeout == 0
     }
 }
 
@@ -1541,23 +1555,23 @@ mod tests {
     /// spellings must classify as an infinite wait.
     #[test]
     fn the_poll_timeout_is_read_as_an_int() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        for line in [
-            // glibc's sign-extended -1
-            "7 0x1000 0x1 0xffffffffffffffff",
-            // a bare -1, as printed by kernels that do not sign-extend
-            "7 0x1000 0x1 0xffffffff",
-        ] {
-            let sample = classify_syscall(line, |_| true);
+        // Both encodings, on every architecture: this is the argument-parsing
+        // rule, not the syscall table, so it must be testable anywhere. The
+        // bug it guards was an `i64` parse of `0xffffffffffffffff`, which
+        // overflowed and fell back to 0 - "has a timeout" - on exactly the
+        // machine the freeze was reported from.
+        for forever in [0xffff_ffff_ffff_ffffu64, 0xffff_ffff] {
             assert!(
-                matches!(sample.class, Class::WaitingOnX { confirmed: true, .. }),
-                "{line} classified as {:?}",
-                sample.class
+                poll_waits_forever(true, forever),
+                "poll(-1) printed as {forever:#x} is an infinite wait"
             );
         }
-        // A real timeout, in the same register, still means "has a timeout".
-        let sample = classify_syscall("7 0x0 0x1 0xfa", |_| true);
-        assert!(matches!(sample.class, Class::Blocked { .. }), "{:?}", sample.class);
+        // A real timeout is not infinite.
+        assert!(!poll_waits_forever(true, 0xfa), "poll(250) has a timeout");
+        assert!(!poll_waits_forever(true, 0), "poll(0) returns immediately");
+        // `ppoll` passes a pointer: null means forever, anything else does not.
+        assert!(poll_waits_forever(false, 0), "ppoll(NULL) is an infinite wait");
+        assert!(!poll_waits_forever(false, 0x7ffd_1234), "ppoll(timespec) has a timeout");
     }
 
     /// A poll with several descriptors or with a timeout is a wait loop with
