@@ -30,7 +30,10 @@ jobs:
       # `GetGeometry` reads per frame looked harmless and were ~400 round trips
       # a second. This measures the bytes actually written to the X socket.
       - name: Install Xvfb
-        run: sudo apt-get update && sudo apt-get install -y xvfb libx11-dev
+        # `x11-utils` for `xdpyinfo`: the check uses it to wait for the display,
+        # and without it the wait failed immediately and looked like a broken
+        # Xvfb.
+        run: sudo apt-get update && sudo apt-get install -y xvfb x11-utils libx11-dev
       - name: Build (release, for the round-trip check)
         run: cargo build --release -j 2
       - name: No synchronous X round trips on the frame path

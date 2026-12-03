@@ -30,6 +30,13 @@ if ! command -v Xvfb >/dev/null 2>&1; then
   echo "Xvfb not installed; skipping the round-trip check" >&2
   exit 77
 fi
+# `xdpyinfo` lives in x11-utils, which is not pulled in by `xvfb`. A missing
+# probe tool read as "the display never came up", which sent three CI runs
+# chasing a server problem that did not exist.
+if ! command -v xdpyinfo >/dev/null 2>&1; then
+  echo "xdpyinfo not installed (package x11-utils); skipping the round-trip check" >&2
+  exit 77
+fi
 if ! command -v cc >/dev/null 2>&1; then
   echo "cc not installed; skipping the round-trip check" >&2
   exit 77

@@ -40,6 +40,10 @@ use super::{
 pub struct SharedState {
     pub cursor_pos: Option<(f64, f64)>,
     pub size: Option<(u32, u32)>,
+    /// A `GetGeometry` failed: do not keep asking.
+    ///
+    /// Cleared by `configure_notify`, which carries the size anyway.
+    pub size_unavailable: bool,
     pub position: Option<(i32, i32)>,
     pub inner_position: Option<(i32, i32)>,
     pub inner_position_rel_parent: Option<(i32, i32)>,
@@ -113,6 +117,7 @@ impl SharedState {
             is_decorated: window_attributes.decorations,
             cursor_pos: None,
             size: None,
+            size_unavailable: false,
             position: None,
             inner_position: None,
             inner_position_rel_parent: None,
@@ -928,9 +933,19 @@ impl UnownedWindow {
         }
     }
 
-    /// Replace the cached `_NET_WM_STATE`. Called from `property_notify`.
-    pub(crate) fn set_net_wm_state(&self, state: Vec<xproto::Atom>) {
-        self.shared_state_lock().net_wm_state = NetWmState::Known(state);
+    /// Record the result of a `_NET_WM_STATE` refresh.
+    ///
+    /// A failed refresh must **not** look like an empty property. Writing
+    /// `Known(vec![])` on an error would tell the readers "this window has no
+    /// state" for the rest of the session - the caption's maximize button
+    /// would then never match the window - and, because a `Known` value is
+    /// never re-read, the mistake would be permanent. `Unavailable` says
+    /// "could not read it" and is cleared by the next event.
+    pub(crate) fn set_net_wm_state(&self, state: Result<Vec<xproto::Atom>, ()>) {
+        self.shared_state_lock().net_wm_state = match state {
+            Ok(state) => NetWmState::Known(state),
+            Err(()) => NetWmState::Unavailable,
+        };
     }
 
     /// Refresh the API for the given monitor.
@@ -1304,15 +1319,26 @@ impl UnownedWindow {
         if let Some(size) = self.shared_state_lock().size {
             return size;
         }
+        // The same rule as `net_wm_state`: a failed read is remembered as a
+        // failure, not retried on every caller, and not cached as a size.
+        //
+        // In practice this only matters between `CreateWindow` and the first
+        // `ConfigureNotify`, because that event replaces the cache and nothing
+        // clears it afterwards. Without the flag a server that fails those
+        // first few replies would be asked again on every frame of startup.
+        if self.shared_state_lock().size_unavailable {
+            return (1, 1);
+        }
         match self.xconn.get_geometry(self.xwindow) {
             Ok(geo) => {
                 let size = (geo.width.into(), geo.height.into());
                 self.shared_state_lock().size = Some(size);
                 size
             }
-            // Do not cache a placeholder: a 1x1 window that never corrects
-            // itself would be worse than another attempt at the real answer.
-            Err(_) => (1, 1),
+            Err(_) => {
+                self.shared_state_lock().size_unavailable = true;
+                (1, 1)
+            }
         }
     }
 

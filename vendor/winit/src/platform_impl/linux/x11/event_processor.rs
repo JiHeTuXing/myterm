@@ -638,6 +638,9 @@ impl EventProcessor {
         let (mut resized, moved) = {
             let mut shared_state_lock = window.shared_state_lock();
 
+            // The event carries the size, so whatever made `GetGeometry` fail
+            // is moot now.
+            shared_state_lock.size_unavailable = false;
             let resized = util::maybe_change(&mut shared_state_lock.size, new_inner_size);
             let moved = if is_synthetic {
                 util::maybe_change(&mut shared_state_lock.inner_position, new_inner_position)
@@ -864,6 +867,9 @@ impl EventProcessor {
             let window =
                 wt.windows.borrow().get(&WindowId(xwindow as _)).and_then(|w| w.upgrade());
             if let Some(window) = window {
+                // A failed refresh is recorded as a failure, not as an empty
+                // property: `Known(vec![])` would make the readers answer "no
+                // state" for good. The next event tries again.
                 let state = wt
                     .x_connection()
                     .get_property(
@@ -871,7 +877,7 @@ impl EventProcessor {
                         atom,
                         xproto::Atom::from(xproto::AtomEnum::ATOM),
                     )
-                    .unwrap_or_default();
+                    .map_err(|_| ());
                 window.set_net_wm_state(state);
             }
         }

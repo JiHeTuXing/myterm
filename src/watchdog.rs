@@ -324,10 +324,32 @@ fn watch(beat: Arc<Heartbeat>) {
                 // startup execs the recover build. If the cut does not take -
                 // the thread was somewhere else after all - the watchdog execs
                 // by itself a few seconds later.
-                if let Class::WaitingOnX { fd: Some(fd), confirmed: true } = class {
-                    unsafe {
-                        libc::shutdown(fd, libc::SHUT_RDWR);
+                //
+                // The descriptor is re-sampled here rather than taken from the
+                // `class` above. That reading is up to two polls old (the
+                // restart branch sleeps one and the decision used the previous
+                // one), and a number is not a handle: if the UI thread closed
+                // the connection in the meantime, the same number can belong
+                // to anything by now - an SSH socket, a local shell's pty - and
+                // `shutdown` would break *that* instead. Re-reading and
+                // re-confirming the peer costs one `/proc` read and one
+                // `getpeername`, against a worst case of severing a session
+                // that had nothing to do with the freeze.
+                match fresh_x_wait() {
+                    Some(fd) => {
+                        if !is_our_x_socket(fd) {
+                            log::warn!(
+                                "fd {fd} is no longer this process's X connection; not cutting it"
+                            );
+                        } else {
+                            unsafe {
+                                libc::shutdown(fd, libc::SHUT_RDWR);
+                            }
+                        }
                     }
+                    None => log::warn!(
+                        "the UI thread is no longer parked in a one-descriptor wait; not cutting anything"
+                    ),
                 }
                 std::thread::sleep(Duration::from_secs(3));
                 recovery::restart_now();
@@ -664,6 +686,20 @@ fn is_wait_on_x(number: i64) -> bool {
 /// Whether `number` is a poll-family wait in `table`.
 fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
     table.wait_on_x.contains(&number)
+}
+
+/// The descriptor the main thread is waiting on, read fresh.
+///
+/// Separate from [`Sample`] so the restart path can verify the wait *now*
+/// instead of trusting a classification from up to two polls ago.
+fn fresh_x_wait() -> Option<i32> {
+    match sample_main_thread()?.class {
+        Class::WaitingOnX {
+            fd: Some(fd),
+            confirmed: true,
+        } => Some(fd),
+        _ => None,
+    }
 }
 
 /// Whether a probe is already in flight.
