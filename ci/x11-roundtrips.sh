@@ -41,6 +41,12 @@ if ! command -v cc >/dev/null 2>&1; then
   echo "cc not installed; skipping the round-trip check" >&2
   exit 77
 fi
+# Checked up front rather than after the first forty seconds. The repaint
+# phase is not optional: see the note where it runs.
+if ! command -v xdotool >/dev/null 2>&1; then
+  echo "xdotool not installed; cannot drive the repaint phase" >&2
+  exit 77
+fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
@@ -159,8 +165,12 @@ if command -v xdotool >/dev/null 2>&1; then
     sleep 20
   fi
 else
-  echo "note: xdotool missing; measuring the idle window only" >&2
-  sleep 20
+  # Not a degraded pass: the per-frame regression this check exists for only
+  # shows up while the window repaints, so a run without input injection would
+  # report success for the bug it was built to catch. The tool is checked
+  # before the run starts; this is the belt-and-braces branch.
+  echo "xdotool disappeared mid-run; cannot drive the repaint phase" >&2
+  exit 77
 fi
 REPAINT_MARK=$(wc -l <"$WORK/counts.txt")
 echo "counts before repaint: $IDLE_MARK lines; after: $REPAINT_MARK lines"
