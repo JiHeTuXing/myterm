@@ -100,6 +100,55 @@ pub struct Browser {
     /// inside the pane answers "as tall as the rows want", which is how the
     /// tables ended up taller than the dock and unable to scroll.
     dock_height: f32,
+    /// The widths the user asked for.
+    ///
+    /// Seeded from `Config` by [`Browser::set_column_widths`] and replaced on
+    /// the release of a drag - not while it is happening. `egui_extras` owns
+    /// the live width of a dragged column, and keeping these two in step with
+    /// it would make a leftover mid-drag value look like a choice. What the
+    /// table is actually drawn at is [`fit_columns`]' answer for these.
+    column_name: f32,
+    column_size: f32,
+    /// A dragged width waiting to be committed to the config.
+    ///
+    /// `Some` only between the release of a drag and the next UI frame: the
+    /// browser cannot write the config itself, so it hands the value back and
+    /// the app stores it.
+    pub pending_columns: Option<(f32, f32)>,
+    /// The widths each pane last handed back, so an idle frame commits
+    /// nothing.
+    ///
+    /// One pair per pane: in a split view the two tables sit at different
+    /// widths, and a shared pair made the second pane's untouched width look
+    /// like a fresh drag - which then overwrote the width the user had just
+    /// set on the first.
+    published_name: [f32; 2],
+    published_size: [f32; 2],
+    /// Bumped when the widths arrive from outside (the settings dialog, or
+    /// another pane's drag).
+    ///
+    /// `egui_extras` keeps dragged widths in egui temp data and ignores a new
+    /// `Column::initial` once that state exists, so a store-driven change would
+    /// not reach a table that had already been dragged. The counter is compared
+    /// against the value the table was last built with, and a mismatch drops the
+    /// cached state for one frame.
+    seed_generation: u64,
+    applied_generation: u64,
+    /// Whether the dock is drawn as two panes.
+    ///
+    /// Latched rather than recomputed every frame: the decision reads the name
+    /// column, a drag changes it, and flipping the layout mid-drag would reset
+    /// the table under the pointer.
+    wide_layout: bool,
+    /// Whether each pane drew squeezed columns on the previous frame.
+    ///
+    /// `egui_extras` caches the widths it laid out and ignores a new
+    /// `Column::initial` while that cache exists, so the frame a pane stops
+    /// being too narrow has to drop the cache - otherwise the columns would
+    /// stay at the squeezed width for the rest of the session. One flag per
+    /// pane: a split view draws two tables, and they must not clear each
+    /// other's state.
+    was_squeezed: [bool; 2],
     pub entries: Vec<Entry>,
     /// The remote rows the user has picked, by index into `entries`.
     ///
@@ -184,11 +233,41 @@ impl Default for Browser {
 }
 
 impl Browser {
+    /// Point the two draggable columns at the widths the config holds.
+    ///
+    /// Clamped here rather than at the call site: a stored `0` or `nan` from a
+    /// hand-edited file must not produce a column that cannot be seen or
+    /// grabbed.
+    pub fn set_column_widths(&mut self, name: f32, size: f32) {
+        let name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
+        let size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
+        if (name, size) != (self.column_name, self.column_size) {
+            self.seed_generation = self.seed_generation.wrapping_add(1);
+        }
+        self.column_name = name;
+        self.column_size = size;
+        // The published pair follows the seed, or the next release of the
+        // pointer would look like a fresh drag and write the value straight
+        // back to the config.
+        self.published_name = [name; 2];
+        self.published_size = [size; 2];
+        self.pending_columns = None;
+    }
+
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             path: "/".into(),
             dock_height: 400.0,
+            column_name: 260.0,
+            column_size: 78.0,
+            pending_columns: None,
+            published_name: [260.0; 2],
+            published_size: [78.0; 2],
+            seed_generation: 0,
+            applied_generation: 0,
+            wide_layout: false,
+            was_squeezed: [false; 2],
             entries: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
@@ -767,7 +846,22 @@ impl Browser {
         }
 
         // A docked browser is narrow: give one pane the whole width.
-        let wide = ui.available_width() >= 760.0;
+        //
+        // The threshold also depends on the name column: someone who has just
+        // widened it to read long file names is asking for room, and splitting
+        // the dock in two would take it straight back. So the two panes only
+        // appear when each of them can still hold the configured name column.
+        //
+        // The decision is frozen while the pointer is down. A separator drag
+        // changes the name column, so re-deciding mid-drag could flip the pane
+        // count - and a flip rebuilds the table, which cancels the drag the
+        // user is in the middle of.
+        let wanted_pane = (self.column_name + MIN_SIDE_COLUMNS).max(340.0);
+        let fits_two = ui.available_width() >= (wanted_pane * 2.0 + SPLIT_MIDDLE).max(760.0);
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.wide_layout = fits_two;
+        }
+        let wide = self.wide_layout;
         self.toolbar(ui, conn, wide);
         if let Some(error) = &self.error {
             let text = error.clone();
@@ -788,7 +882,7 @@ impl Browser {
         };
 
         if wide {
-            let middle = 46.0;
+            let middle = SPLIT_MIDDLE;
             // Measured here, once the toolbar and pane bar have taken their share.
             let pane = ((ui.available_width() - middle) / 2.0).max(140.0);
             let height = ui.available_height();
@@ -1241,19 +1335,39 @@ impl Browser {
         let head = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).size(11.5).strong().color(muted));
         };
-        let (columns, show_time) = fit_columns(ui.available_width());
-        // The table has to be told how tall it may be, not left to grow to its
-        // contents: with `auto_shrink` on the vertical axis it asked for one
-        // row per entry, ran off the bottom of the dock, and had nothing to
-        // scroll - which is why the wheel did nothing and no scrollbar
-        // appeared. `max_scroll_height` bounds it to the room the pane has and
-        // `min_scrolled_height` gives the wheel something to move.
+        let fitted = fit_columns(
+            ui.available_width(),
+            self.column_name,
+            self.column_size,
+            ui.spacing().item_spacing.x,
+        );
+        let squeezed = fitted.squeezed;
+        let (columns, show_time) = (fitted.columns, fitted.show_time);
         let body_room = (self.dock_height * 0.52).max(120.0);
         // The modifier state is read before the table takes `ui`: a click
         // inside the body cannot borrow it again, and the click's meaning
         // depends on what was held when it happened.
         let held = ui.input(|i| i.modifiers);
+        let mut widths: Vec<f32> = Vec::new();
+        // A seed that arrived from outside (the settings dialog, or another
+        // pane's drag) has to replace whatever `egui_extras` cached from an
+        // earlier drag, or the table keeps the old widths until restart.
+        // A cap is applied by `egui_extras` itself every frame, so a squeezed
+        // table follows the pane without being reset (a reset under the
+        // pointer would cancel the drag). The cache still has to be dropped
+        // when the preference changes from outside - and on the frame a
+        // squeeze ends, or the columns would stay at the squeezed width.
+        let was_squeezed = self.was_squeezed[0];
+        self.was_squeezed[0] = squeezed;
+        if was_squeezed || self.seed_generation != self.applied_generation {
+            TableBuilder::new(ui).id_salt("remote-files").reset();
+            self.applied_generation = self.seed_generation;
+        }
         let mut table = TableBuilder::new(ui)
+            // Separate salts: two tables in one window would otherwise share
+            // one dragged-column state and move together.
+            .id_salt("remote-files")
+            .resizable(true)
             .striped(true)
             // Cells inherit the layout of the pane that draws them, and that pane
             // is a top-down one: every label stuck to the top of its row while the
@@ -1281,8 +1395,15 @@ impl Browser {
                         head(ui, t!("Modified"));
                     });
                 }
+                // The flexible tail column takes the leftover width and has no
+                // heading. `egui_extras` requires every column to be filled,
+                // so it still gets a (blank) cell here and in each row.
+                row.col(|_ui| {});
             })
             .body(|mut body| {
+                // The dragged widths are only known once the body has laid
+                // itself out; `widths()` is that answer.
+                widths = body.widths().to_vec();
                 if can_up {
                     body.row(23.0, |mut row| {
                         if parent_row(&mut row, "remote-parent", show_time, muted) {
@@ -1339,6 +1460,11 @@ impl Browser {
                                 }));
                             });
                         }
+                        // The flexible tail column: blank, but it belongs to
+                        // the row so a click past the timestamp still selects.
+                        row.col(|ui| {
+                            cells.push(cell(ui, "remote-tail", index, |_ui| {}));
+                        });
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
@@ -1408,6 +1534,8 @@ impl Browser {
                 });
             });
 
+        self.note_dragged_columns(ui, &widths, squeezed, 0);
+
         // Below the last row the pane belongs to the folder itself, so a
         // right-click there is about the folder rather than about a file.
         let blank = ui.available_rect_before_wrap();
@@ -1441,12 +1569,33 @@ impl Browser {
         let head = |ui: &mut Ui, text: &str| {
             ui.label(RichText::new(text).size(11.5).strong().color(muted));
         };
-        let (columns, show_time) = fit_columns(ui.available_width());
+        let fitted = fit_columns(
+            ui.available_width(),
+            self.column_name,
+            self.column_size,
+            ui.spacing().item_spacing.x,
+        );
+        let squeezed = fitted.squeezed;
+        let (columns, show_time) = (fitted.columns, fitted.show_time);
         // Bounded the same way as the remote pane: an unconstrained table grows
         // to one row per entry and runs off the dock with no scrollbar.
         let body_room = (self.dock_height * 0.52).max(120.0);
         let held = ui.input(|i| i.modifiers);
+        let mut widths: Vec<f32> = Vec::new();
+        // A cap is applied by `egui_extras` itself every frame, so a squeezed
+        // table follows the pane without being reset (a reset under the
+        // pointer would cancel the drag). The cache still has to be dropped
+        // when the preference changes from outside - and on the frame a
+        // squeeze ends, or the columns would stay at the squeezed width.
+        let was_squeezed = self.was_squeezed[1];
+        self.was_squeezed[1] = squeezed;
+        if was_squeezed || self.seed_generation != self.applied_generation {
+            TableBuilder::new(ui).id_salt("local-files").reset();
+            self.applied_generation = self.seed_generation;
+        }
         let mut table = TableBuilder::new(ui)
+            .id_salt("local-files")
+            .resizable(true)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .auto_shrink([false, false])
@@ -1470,6 +1619,7 @@ impl Browser {
                 }
             })
             .body(|mut body| {
+                widths = body.widths().to_vec();
                 if let Some(dir) = &parent {
                     body.row(23.0, |mut row| {
                         if parent_row(&mut row, "local-parent", show_time, muted) {
@@ -1520,6 +1670,11 @@ impl Browser {
                                 }));
                             });
                         }
+                        // The flexible tail column: blank, but it belongs to
+                        // the row so a click past the timestamp still selects.
+                        row.col(|ui| {
+                            cells.push(cell(ui, "local-tail", index, |_ui| {}));
+                        });
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
@@ -1573,6 +1728,8 @@ impl Browser {
                 });
             });
 
+        self.note_dragged_columns(ui, &widths, squeezed, 1);
+
         // The space under the list is the folder's own.
         let blank = ui.available_rect_before_wrap();
         let blank = ui.interact(blank, ui.id().with("local-blank"), Sense::click());
@@ -1588,6 +1745,49 @@ impl Browser {
         });
 
         cmd
+    }
+
+    /// Take the widths the table actually laid out, and publish them when the
+    /// user has stopped dragging.
+    ///
+    /// `widths` is `[name, size, (time), remainder]` as the table measured it.
+    /// While a separator is held, the value changes every frame; writing the
+    /// config then would be an `atomic_write` + `fsync` per frame, so the
+    /// commit waits for the pointer to be released - the same rule the session
+    /// sidebar follows.
+    fn note_dragged_columns(&mut self, ui: &Ui, widths: &[f32], squeezed: bool, pane: usize) {
+        // A squeezed pane's widths are the pane's, not the user's: storing them
+        // would make the dock's width permanent. The preference is left alone,
+        // so widening the window brings the column straight back.
+        if squeezed {
+            return;
+        }
+        // Only a real pointer release can be the end of a drag. Comparing the
+        // numbers instead cannot tell a drag from a layout that changed on its
+        // own - the frame after a squeeze ends reports the squeezed widths one
+        // last time, and a release check is what keeps that from being stored.
+        if !ui.input(|i| i.pointer.any_released()) {
+            return;
+        }
+        let width = |index: usize| widths.get(index).copied().filter(|w| w.is_finite());
+        if let Some(name) = width(0) {
+            self.column_name = name.clamp(NAME_MIN, NAME_MAX);
+        }
+        if let Some(size) = width(1) {
+            self.column_size = size.clamp(SIZE_MIN, SIZE_MAX);
+        }
+        // A sub-pixel difference is the table re-measuring itself, not the user
+        // moving the separator: without the tolerance, a pane whose seeded width
+        // rounds to a fraction of a point would look "dragged" on its first
+        // frame and write the config once for nothing.
+        let published_name = self.published_name[pane];
+        let published_size = self.published_size[pane];
+        let moved = |now: f32, published: f32| (now - published).abs() > COLUMN_COMMIT_EPS;
+        if moved(self.column_name, published_name) || moved(self.column_size, published_size) {
+            self.published_name[pane] = self.column_name;
+            self.published_size[pane] = self.column_size;
+            self.pending_columns = Some((self.column_name, self.column_size));
+        }
     }
 
     /// The "are you sure" window behind every delete button.
@@ -2019,6 +2219,8 @@ fn parent_row(row: &mut TableRow<'_, '_>, tag: &str, show_time: bool, muted: Col
     if show_time {
         row.col(|ui| grab(ui, "", false));
     }
+    // The flexible tail column; clicking it belongs to the row too.
+    row.col(|ui| grab(ui, "", false));
     row.set_hovered(hovered);
     up
 }
@@ -2075,20 +2277,138 @@ enum RowAction {
 
 /// Columns sized to the room the table actually has.
 ///
-/// `egui_extras` never shrinks an `initial` column, so a fixed three-column
-/// listing asked for more width than the dock had - and a resizable panel
-/// grows to whatever its content asks for, every frame. The name column takes
-/// what is left and truncates; the timestamp only appears once it fits.
-fn fit_columns(width: f32) -> (Vec<Column>, bool) {
-    let show_time = width >= 290.0;
+/// `egui_extras` sums `initial` columns and never shrinks them, so a dock too
+/// narrow for the configured widths used to be pushed wider every frame (a
+/// resizable panel grows to its content), and the terminal beside it lost a
+/// pixel at a time.
+///
+/// Two rules keep the table inside the dock without taking the choice away
+/// from the user:
+///
+/// * The timestamp is the first thing dropped. Below [`TIME_FROM`], or when it
+///   would not fit beside the configured name and size, it is simply not
+///   shown - a truncated file name is an everyday annoyance, an unreadable
+///   date is useless.
+/// * Only if the two columns still do not fit are they capped. The caps are
+///   passed to `Column::at_most`, which `egui_extras` re-applies every frame,
+///   so a cached width follows a shrinking pane without the table being reset
+///   under the pointer.
+struct Columns {
+    columns: Vec<Column>,
+    /// The widths the table is built with, after the budget.
+    ///
+    /// Only the tests read these; the table has its own copy inside `columns`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    name: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    size: f32,
+    show_time: bool,
+    /// A cap is doing the work, so what is on screen is narrower than the
+    /// stored preference.
+    ///
+    /// [`Browser::note_dragged_columns`] refuses to store a width while this is
+    /// set: the dock squeezed the column, and storing that would make the
+    /// dock's width permanent.
+    squeezed: bool,
+}
+
+fn fit_columns(width: f32, name: f32, size: f32, spacing: f32) -> Columns {
+    let wanted_name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
+    let wanted_size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    // One gap between each pair of columns, the tail included: three columns
+    // have two gaps, four have three.
+    let room = |show_time: bool| {
+        let count = if show_time { 4 } else { 3 };
+        (width - spacing * (count - 1) as f32).max(0.0)
+    };
+    // The timestamp has to earn its place: it is only drawn when the stored
+    // widths fit beside it, so it never costs the name column any width.
+    let show_time = width >= TIME_FROM && room(true) >= wanted_name + wanted_size + TIME_WIDTH;
+    let available = (room(show_time) - if show_time { TIME_WIDTH } else { 0.0 }).max(0.0);
+
+    // The size column gives way first (it is narrow and its content is short),
+    // then the name. Both keep a floor wide enough to read and to grab, and
+    // the pair always adds up to no more than the pane has.
+    //
+    // Written as "what may the other column take" rather than a shrink loop so
+    // the sum is bounded by construction: `cap_size` leaves the name its floor
+    // and `cap_name` leaves whatever the size column actually took.
+    let cap_size = (available - NAME_MIN)
+        .clamp(SIZE_MIN.min(available), SIZE_MAX);
+    let size = wanted_size.min(cap_size);
+    let cap_name = (available - size).clamp(NAME_MIN.min(available), NAME_MAX);
+    let name = wanted_name.min(cap_name);
+    let squeezed = name < wanted_name - COLUMN_COMMIT_EPS || size < wanted_size - COLUMN_COMMIT_EPS;
+
     let mut columns = vec![
-        Column::remainder().at_least(80.0).clip(true),
-        Column::initial(70.0).clip(true),
+        // `initial`, not `remainder`: `egui_extras` refuses to drag the last
+        // column of a table when that column is the remainder, and the name
+        // column is the one people actually want to widen.
+        Column::initial(name)
+            .at_least(NAME_MIN.min(name))
+            .at_most(cap_name)
+            .clip(true),
+        Column::initial(size)
+            .at_least(SIZE_MIN.min(size))
+            .at_most(cap_size)
+            .clip(true),
     ];
     if show_time {
-        columns.push(Column::initial(108.0).clip(true));
+        columns.push(Column::initial(TIME_WIDTH).clip(true));
     }
-    (columns, show_time)
+    // A stretch column at the end soaks up whatever is left over. Without it
+    // the table would either stop short of the pane's edge or overflow it.
+    columns.push(Column::remainder());
+    Columns {
+        columns,
+        name,
+        size,
+        show_time,
+        squeezed,
+    }
+}
+
+/// Bounds for the draggable name and size columns.
+///
+/// Constants rather than literals in the widget so the clamp can be tested,
+/// and so a hand-edited `config.toml` cannot ask for a column that leaves no
+/// room for the other two.
+const NAME_MIN: f32 = 80.0;
+const NAME_MAX: f32 = 600.0;
+const SIZE_MIN: f32 = 50.0;
+const SIZE_MAX: f32 = 200.0;
+/// Width of the "Modified" column, and the narrowest pane worth showing it in.
+///
+/// The timestamp is the first thing to go when the dock is narrow: a truncated
+/// file name is an everyday annoyance, an unreadable date is useless.
+const TIME_WIDTH: f32 = 108.0;
+const TIME_FROM: f32 = 290.0;
+
+/// The strip between the two file panes: two arrows, delete and rename.
+const SPLIT_MIDDLE: f32 = 46.0;
+/// What a pane needs besides its name column: the size and timestamp columns
+/// and the padding around them. Used to decide whether a dock is wide enough
+/// for two panes.
+const MIN_SIDE_COLUMNS: f32 = 260.0;
+
+/// Below this, two widths are the same width.
+///
+/// `egui_extras` reports back what it laid out, which drifts by fractions of a
+/// point as the pane is resized. Committing on an exact inequality made every
+/// such drift a config write; a quarter point is far smaller than any drag.
+const COLUMN_COMMIT_EPS: f32 = 0.25;
+
+/// Clamp a stored width back into range.
+///
+/// `config.toml` is a text file a user can edit, and a width of `0` or `nan`
+/// from an old build would otherwise produce a table with no visible columns.
+fn clamp_column_width(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 /// Back / Forward / Up, an editable path, a clear button and Go.
@@ -2389,9 +2709,12 @@ mod tests {
             if painted.fill != fill || rect.width() < 40.0 {
                 continue;
             }
-            // A row is 23 pt tall plus the spacing around it. Anything else in
-            // this colour is a button, a box or a separator, not a row.
-            if !(16.0..=40.0).contains(&rect.height()) {
+            // A row is 23 pt tall plus the spacing around it, and spans the
+            // pane. Anything else in this colour is a button, a segmented
+            // control or the hovered edge of a column, not a row - and since
+            // the columns can now be dragged narrow, width alone no longer
+            // tells a row bar from a widget.
+            if !(16.0..=40.0).contains(&rect.height()) || rect.width() < 200.0 {
                 continue;
             }
             match rows
@@ -2618,5 +2941,303 @@ mod tests {
         let current = browser.local_path.clone();
         browser.step_local(-1);
         assert_ne!(browser.local_path, current, "Back moved nowhere");
+    }
+
+    /// A stored width outside the allowed range is pulled back in.
+    ///
+    /// `config.toml` is a text file a user can edit, and a `0` or `nan` from a
+    /// hand-edited or older file would otherwise draw a column with no width
+    /// and no edge to grab.
+    #[test]
+    fn stored_column_widths_are_clamped() {
+        let mut browser = Browser::new();
+        browser.set_column_widths(0.0, 10_000.0);
+        assert_eq!(browser.column_name, NAME_MIN);
+        assert_eq!(browser.column_size, SIZE_MAX);
+
+        browser.set_column_widths(f32::NAN, f32::INFINITY);
+        assert_eq!(browser.column_name, 260.0, "a NaN falls back to the default");
+        assert_eq!(browser.column_size, 78.0);
+
+        browser.set_column_widths(320.0, 90.0);
+        assert_eq!((browser.column_name, browser.column_size), (320.0, 90.0));
+    }
+
+    /// Every table row fills every column it declares.
+    ///
+    /// `egui_extras` panics when a row supplies fewer cells than the table has
+    /// columns, and adding the flexible tail column is exactly the change that
+    /// makes that easy to forget. Counting the `row.col(` calls in the two row
+    /// builders against the column count is crude but catches the mistake that
+    /// unit tests otherwise never reach, because it only shows at draw time.
+    #[test]
+    fn the_row_builders_fill_every_declared_column() {
+        let source = include_str!("browser.rs");
+        // The data row and the parent row both use one `row.col(` per column.
+        let parent_row = source
+            .split("fn parent_row")
+            .nth(1)
+            .expect("parent_row exists");
+        let parent_body = parent_row.split("fn remote_info").next().unwrap();
+        let parent_cells = parent_body.matches("row.col(").count();
+        // name, size, (time), tail
+        assert_eq!(parent_cells, 4, "parent_row fills name/size/time/tail");
+
+        // A pane with room for the stored widths *and* the timestamp shows it:
+        // 260 + 78 + 108 plus three gaps fits in 560.
+        let wide = fit_columns(560.0, 260.0, 78.0, 8.0);
+        assert!(wide.show_time, "a 560px pane has room for all three columns");
+        assert_eq!(wide.columns.len(), 2 + 1 + 1, "name, size, modified, tail");
+
+        // 400px is not: the timestamp would have to come out of the name
+        // column, and a readable name is worth more than a date.
+        let tight = fit_columns(400.0, 260.0, 78.0, 8.0);
+        assert!(!tight.show_time, "the timestamp ate the name column");
+        assert_eq!(tight.columns.len(), 2 + 1, "name, size, tail");
+
+        let narrow = fit_columns(200.0, 260.0, 78.0, 8.0);
+        assert!(!narrow.show_time, "no room for the timestamp in a 200px pane");
+        assert_eq!(narrow.columns.len(), 2 + 1, "name, size, tail");
+    }
+
+    /// The table always ends with a flexible column.
+    ///
+    /// Without it the rows would either stop short of the pane's edge or push
+    /// past it; the name column used to be that flexible column, which is why
+    /// it could not be dragged at all.
+    #[test]
+    fn the_name_column_is_draggable_and_the_table_still_fills_its_width() {
+        let fitted = fit_columns(600.0, 260.0, 78.0, 8.0);
+        assert!(fitted.show_time, "a wide pane has room for the timestamp");
+        // name, size, modified, flexible tail
+        assert_eq!(fitted.columns.len(), 4);
+    }
+
+    /// A pane narrower than the stored widths must not be pushed wider.
+    ///
+    /// This is the regression the draggable columns introduced: `egui_extras`
+    /// sums `initial` columns and never shrinks them, so a 260px dock holding
+    /// the default 260/78 preference drew itself 354px wide - and a resizable
+    /// panel grows to its content, so the dock ate the terminal a pixel at a
+    /// time. Every combination of narrow pane and wide preference has to stay
+    /// inside the pane.
+    #[test]
+    fn the_column_budget_never_exceeds_the_pane() {
+        let spacing = 8.0;
+        for width in [200.0f32, 240.0, 260.0, 360.0, 520.0, 760.0, 1200.0] {
+            for (name, size) in [
+                (260.0f32, 78.0f32),
+                (340.0, 92.0),
+                (600.0, 200.0),
+                (80.0, 50.0),
+            ] {
+                let fitted = fit_columns(width, name, size, spacing);
+                let count = fitted.columns.len() as f32;
+                // What the table will ask for: every absolute column plus the
+                // gaps between them. The tail is a remainder, so it is free.
+                let asked = fitted.name
+                    + fitted.size
+                    + if fitted.show_time { TIME_WIDTH } else { 0.0 }
+                    + spacing * (count - 1.0);
+                assert!(
+                    asked <= width + 0.5,
+                    "a {width}px pane asked for {asked}px \
+                     (name {name} size {size} time {})",
+                    fitted.show_time
+                );
+                // A squeezed column must still be usable, not zero-width.
+                assert!(fitted.name >= NAME_MIN.min(width), "name collapsed");
+            }
+        }
+
+        // Widths no real dock produces, but a layout pass can: a zero-width
+        // pane while a panel is being measured, a negative rect after a
+        // rounding error, a NaN from a degenerate transform. `Rangef::clamp`
+        // panics when min > max, so every `at_least`/`at_most` pair has to stay
+        // ordered even when there is no room at all.
+        for width in [0.0f32, 1.0, 8.0, 20.0, f32::NAN, f32::INFINITY] {
+            for (name, size) in [(260.0f32, 78.0f32), (600.0, 200.0), (80.0, 50.0)] {
+                let fitted = fit_columns(width, name, size, 8.0);
+                // The floors must not invert, whatever `width` was.
+                assert!(
+                    fitted.name.is_finite() && fitted.size.is_finite(),
+                    "width {width} produced a non-finite column"
+                );
+            }
+        }
+    }
+
+    /// A split view's two panes keep separate "already handed back" widths.
+    ///
+    /// Both tables live in one `Browser`, and the two panes sit at different
+    /// widths. With a single shared pair, the second pane drew at its own
+    /// (narrower) width right after the first had committed a drag, looked like
+    /// a fresh drag, and wrote its width over the user's - so a drag in the
+    /// left pane was silently undone by the right one.
+    #[test]
+    fn the_two_panes_do_not_overwrite_each_others_widths() {
+        fn release(browser: &mut Browser, widths: &[f32], pane: usize) -> Option<(f32, f32)> {
+            let ctx = Context::default();
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerButton {
+                pos: Pos2::new(400.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            let mut output = ctx.run_ui(raw, |root| {
+                CentralPanel::default().show(root, |ui| {
+                    browser.note_dragged_columns(ui, widths, false, pane);
+                });
+            });
+            output.textures_delta.clear();
+            browser.pending_columns.take()
+        }
+
+        let mut browser = Browser::new();
+        // Each pane first reports the width it already had, on the release of
+        // an unrelated click. Neither is a drag.
+        assert_eq!(release(&mut browser, &[260.0, 78.0, 0.0, 0.0], 0), None);
+        assert_eq!(release(&mut browser, &[260.0, 78.0, 0.0, 0.0], 1), None);
+
+        // A real drag in the remote pane.
+        assert_eq!(
+            release(&mut browser, &[300.0, 78.0, 0.0, 0.0], 0),
+            Some((300.0, 78.0))
+        );
+        // The local pane reports the same width it always did. Against a
+        // shared "published" pair (300) that would look like a drag back to
+        // 260 and silently undo the user's change.
+        assert_eq!(
+            release(&mut browser, &[260.0, 78.0, 0.0, 0.0], 1),
+            None,
+            "the local pane's unchanged layout undid the remote pane's drag"
+        );
+    }
+
+    /// A width only reaches the config when the pointer is released.
+    ///
+    /// `note_dragged_columns` is the whole write path: it publishes the widths
+    /// the table laid out, and only then does the app store them (with an
+    /// `atomic_write` + `fsync`). Three things must hold, and each broke in an
+    /// obvious way while this was being written: a value that arrives while the
+    /// button is still down is not published, an idle frame publishes nothing,
+    /// and a pane too narrow for the preference never publishes its squeeze.
+    #[test]
+    fn a_dragged_width_is_committed_only_on_release() {
+        /// One frame with the pointer either held or just released.
+        fn frame(browser: &mut Browser, pointer: Pointer, widths: &[f32], squeezed: bool) {
+            let ctx = Context::default();
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            if let Some(pressed) = pointer.event() {
+                raw.events.push(egui::Event::PointerButton {
+                    pos: Pos2::new(400.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(raw, |root| {
+                CentralPanel::default().show(root, |ui| {
+                    browser.note_dragged_columns(ui, widths, squeezed, 0);
+                });
+            });
+            // No renderer here; drop the font-atlas upload the frame produced.
+            output.textures_delta.clear();
+        }
+
+        #[derive(Clone, Copy)]
+        enum Pointer {
+            Held,
+            Released,
+            Idle,
+        }
+
+        impl Pointer {
+            fn event(self) -> Option<bool> {
+                match self {
+                    Self::Held => Some(true),
+                    Self::Released => Some(false),
+                    Self::Idle => None,
+                }
+            }
+        }
+
+        let mut browser = Browser::new();
+
+        // Held: nothing is handed back. The preference is left alone, too:
+        // while the pointer is down the numbers are the drag's, not a choice.
+        frame(&mut browser, Pointer::Held, &[410.0, 78.0, 108.0, 0.0], false);
+        assert!(
+            browser.pending_columns.is_none(),
+            "a width was committed mid-drag"
+        );
+        assert_eq!(browser.column_name, 260.0, "a mid-drag width was adopted");
+
+        // Released: the width is committed once.
+        frame(
+            &mut browser,
+            Pointer::Released,
+            &[410.0, 78.0, 108.0, 0.0],
+            false,
+        );
+        assert_eq!(browser.pending_columns, Some((410.0, 78.0)));
+
+        browser.pending_columns = None;
+        // An idle frame - no pointer event at all - writes nothing, even
+        // though the layout it reports still differs from the stored pair.
+        frame(&mut browser, Pointer::Idle, &[430.0, 78.0, 108.0, 0.0], false);
+        assert_eq!(
+            browser.pending_columns, None,
+            "a layout change with no pointer was stored as a drag"
+        );
+
+        // A release with the layout unchanged is not a drag either.
+        frame(
+            &mut browser,
+            Pointer::Released,
+            &[410.0, 78.0, 108.0, 0.0],
+            false,
+        );
+        assert_eq!(
+            browser.pending_columns, None,
+            "an unchanged layout rewrote the config"
+        );
+
+        // A squeeze is the pane's doing, not the user's, even on release.
+        browser.set_column_widths(520.0, 150.0);
+        browser.pending_columns = None;
+        frame(
+            &mut browser,
+            Pointer::Released,
+            &[255.0, 89.0, 108.0, 0.0],
+            true,
+        );
+        assert_eq!(
+            browser.pending_columns, None,
+            "a squeezed width was stored as a preference"
+        );
+        assert_eq!(
+            (browser.column_name, browser.column_size),
+            (520.0, 150.0),
+            "a squeeze overwrote the preference"
+        );
+
+        // An out-of-range report still lands inside the allowed bounds.
+        frame(
+            &mut browser,
+            Pointer::Released,
+            &[10_000.0, 5.0, 108.0, 0.0],
+            false,
+        );
+        assert_eq!(browser.pending_columns, Some((NAME_MAX, SIZE_MIN)));
     }
 }

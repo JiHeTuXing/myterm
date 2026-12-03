@@ -124,3 +124,128 @@ fn follow_mode_stays_within_the_dock() {
         }
     }
 }
+
+/// A dock narrower than the configured column widths must not push itself
+/// wider, and must not let the squeeze become the preference.
+///
+/// This is the regression the draggable columns introduced: `egui_extras` sums
+/// `initial` columns and never shrinks them, so a 260px dock holding the
+/// default 260/78 preference drew itself 354px wide - and a resizable panel
+/// grows to whatever its content asks for. The second half matters just as
+/// much: the widths the table reports back while the dock is narrow are the
+/// dock's, not the user's, and storing them would shrink the column for good.
+#[test]
+fn narrow_docks_squeeze_the_columns_without_keeping_the_squeeze() {
+    /// Draw the browser in a box of exactly `width` and report what it asked.
+    fn frame(ctx: &Context, raw: &mut RawInput, browser: &mut Browser, width: f32) -> f32 {
+        let queue = Queue::new();
+        let mut asked = 0.0;
+        let mut output = ctx.run_ui(raw.clone(), |root| {
+            CentralPanel::default().show(root, |ui| {
+                let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(width, 700.0));
+                myterm::ui::fill_rect(ui, rect, egui::Layout::top_down(egui::Align::Min), |ui| {
+                    browser.ui(ui, None, &queue);
+                    asked = ui.min_rect().width();
+                });
+            });
+        });
+        output.textures_delta.clear();
+        raw.events.clear();
+        asked
+    }
+
+    let ctx = Context::default();
+    let mut browser = Browser::new();
+    // A preference wide enough that no narrow dock can honour it.
+    browser.set_column_widths(520.0, 150.0);
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+        predicted_dt: 1.0 / 60.0,
+        ..Default::default()
+    };
+    let mut clock = 0;
+    let mut step = |browser: &mut Browser, width: f32| {
+        let mut asked = 0.0;
+        for _ in 0..8 {
+            raw.time = Some(clock as f64 / 60.0);
+            clock += 1;
+            asked = frame(&ctx, &mut raw, browser, width);
+        }
+        asked
+    };
+
+    for width in [260.0f32, 300.0, 420.0] {
+        let asked = step(&mut browser, width);
+        assert!(
+            asked <= width + 1.0,
+            "a {width}px pane drew itself {asked}px wide"
+        );
+    }
+    // Wide again: the stored preference has to come back, not the squeeze.
+    let wide = step(&mut browser, 1000.0);
+    assert!(
+        wide > 700.0,
+        "the squeeze stuck after the pane was widened again: {wide}px"
+    );
+    assert_eq!(
+        browser.pending_columns, None,
+        "a width the pane forced was stored as the user's choice"
+    );
+}
+
+/// Draw the browser in a box of exactly `width`, and report the width it asked
+/// for plus how many shapes it painted (a proxy for how many panes it drew).
+fn step(ctx: &Context, raw: &mut RawInput, browser: &mut Browser, width: f32) -> (f32, usize) {
+    let queue = Queue::new();
+    let mut asked = 0.0;
+    let mut out = ctx.run_ui(raw.clone(), |root| {
+        CentralPanel::default().show(root, |ui| {
+            let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(width, 700.0));
+            myterm::ui::fill_rect(ui, rect, egui::Layout::top_down(egui::Align::Min), |ui| {
+                browser.ui(ui, None, &queue);
+                asked = ui.min_rect().width();
+            });
+        });
+    });
+    out.textures_delta.clear();
+    raw.events.clear();
+    (asked, out.shapes.len())
+}
+
+/// A pane must settle on one layout and stay inside its own width.
+///
+/// Two things went wrong here that no unit test caught. The columns were
+/// summed without ever being shrunk, so a narrow dock was pushed wider every
+/// frame. And the two-pane decision read the name column, which the table
+/// itself reports back - so a drag could flip the pane count from frame to
+/// frame and each flip reset the table. This walks a grid of preferences and
+/// dock widths and insists the shape count is constant once it has settled.
+#[test]
+fn a_settled_pane_does_not_keep_changing_its_layout() {
+    let mut bad = Vec::new();
+    for name in [260.0f32, 340.0, 420.0, 520.0, 600.0] {
+        for width in [260.0f32, 300.0, 400.0, 560.0, 740.0, 760.0, 880.0, 1000.0] {
+            let ctx = Context::default();
+            let mut browser = Browser::new();
+            browser.set_column_widths(name, 78.0);
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            let mut counts = Vec::new();
+            let mut asked = 0.0;
+            for i in 0..8 {
+                raw.time = Some(i as f64 / 60.0);
+                let (w, s) = step(&ctx, &mut raw, &mut browser, width);
+                asked = w;
+                counts.push(s);
+            }
+            let stable = counts[3..].windows(2).all(|w| w[0] == w[1]);
+            if !stable || asked > width + 1.0 {
+                bad.push((name, width, asked, counts));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "unstable or overflowing: {bad:#?}");
+}

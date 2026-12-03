@@ -951,6 +951,36 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
         .color(muted),
     );
 
+    // Where the open-tab strip lives. A row of tabs costs a line of terminal
+    // height on every window; a column costs width instead, and suits a tall
+    // or narrow window.
+    ui.add_space(10.0);
+    ui.label(RichText::new(tl!("Tab bar")).size(11.5).color(muted));
+    let positions = [tl!("Top"), tl!("Side")];
+    let labels: Vec<&str> = positions.iter().map(String::as_str).collect();
+    let current = match config.tab_bar_position {
+        crate::config::TabBarPosition::Top => 0,
+        crate::config::TabBarPosition::Side => 1,
+    };
+    if let Some(index) = theme::segmented(ui, &labels, current) {
+        let picked = if index == 1 {
+            crate::config::TabBarPosition::Side
+        } else {
+            crate::config::TabBarPosition::Top
+        };
+        if picked != config.tab_bar_position {
+            config.tab_bar_position = picked;
+            changed = true;
+        }
+    }
+    ui.label(
+        RichText::new(tl!(
+            "Side puts the open tabs in a column beside the session list, which trades width for a line of terminal height."
+        ))
+        .size(11.0)
+        .color(muted),
+    );
+
     // The palette list is *within* a look now. The old list offered dark and
     // light schemes side by side and let a user pick one that could not be
     // drawn - and then silently swapped it for the theme's own, so "Modern +
@@ -1154,6 +1184,33 @@ fn config_page(
             "Restored tabs wait for you to connect; nothing is dialled on its own."
         ))
         .changed();
+
+    theme::section(ui, tl!("File list columns"));
+    ui.horizontal(|ui| {
+        ui.label(t!("Name width"));
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut config.browser_name_width)
+                    .range(80.0..=600.0)
+                    .speed(2.0),
+            )
+            .on_hover_text(t!("The column can also be widened by dragging its edge in the file list."))
+            .changed();
+        ui.add_space(10.0);
+        ui.label(t!("Size width"));
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut config.browser_size_width)
+                    .range(50.0..=200.0)
+                    .speed(1.0),
+            )
+            .changed();
+        if ui.button(tl!("Reset")).clicked() {
+            config.browser_name_width = 260.0;
+            config.browser_size_width = 78.0;
+            changed = true;
+        }
+    });
 
     theme::section(ui, tl!("Screen lock"));
     ui.horizontal(|ui| {

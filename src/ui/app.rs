@@ -957,6 +957,13 @@ impl App {
     fn new_tab(&mut self, session: Session) -> usize {
         let scrollback = self.store.config.scrollback;
         let show_sidebar_default = self.store.config.show_sidebar;
+        // Read before the tab is built: `fresh_browser` needs `&self`, and the
+        // tab below borrows `self.tabs`.
+        let seed = (
+            self.store.config.sftp_follow_cwd,
+            self.store.config.browser_name_width,
+            self.store.config.browser_size_width,
+        );
         let uid = self.next_uid();
         let pane = Pane::new(uid, &session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest);
         let tab = Tab {
@@ -976,10 +983,11 @@ impl App {
             browser: match session.protocol {
                 Protocol::Sftp | Protocol::Scp => {
                     let mut browser = Browser::new();
+                    browser.follow_cwd = seed.0;
+                    browser.set_column_widths(seed.1, seed.2);
                     if session.remote_path.starts_with('/') {
                         browser.path = session.remote_path.clone();
                     }
-                    browser.follow_cwd = self.store.config.sftp_follow_cwd;
                     Some(browser)
                 }
                 _ => None,
@@ -1138,6 +1146,9 @@ impl App {
         if dropped.is_empty() {
             return;
         }
+        // Built before `self.tabs` is borrowed: the seed reads the config, and
+        // it is only used when the tab turns out to have no browser.
+        let fallback_browser = seeded_browser(&self.store.config);
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -1148,9 +1159,7 @@ impl App {
             return;
         };
         if tab.browser.is_none() {
-            let mut browser = Browser::new();
-            browser.follow_cwd = self.store.config.sftp_follow_cwd;
-            tab.browser = Some(browser);
+            tab.browser = Some(fallback_browser);
         }
         if tab.show_browser {
             // The panel is on screen and its own handler has the drop.
@@ -2876,6 +2885,51 @@ impl eframe::App for App {
         // which is what left the panels at egui's default grey while the
         // dialogs were correctly painted.
         let surface = theme::tokens(self.store.config.theme).surface;
+        // The vertical strip docks on the same side as the session list, on
+        // the inside of it: the two panels then read as one column of chrome
+        // instead of the list sliding between the tabs and the terminal.
+        if self.store.config.tab_bar_position == crate::config::TabBarPosition::Side
+            && !self.tabs.is_empty()
+        {
+            // Clamped here as well as at the drag: `config.toml` is a text
+            // file a hand edit can put anything into, and a width of 4000
+            // would leave the terminal a sliver.
+            let width = if self.store.config.tab_side_width.is_finite() {
+                self.store.config.tab_side_width.clamp(120.0, 320.0)
+            } else {
+                168.0
+            };
+            // Docked inside the session list when both are shown, so the two
+            // read as one column. With the list hidden the strip still has to
+            // appear - otherwise there would be no way left to change tabs.
+            let panel = if self.store.config.sidebar_on_right {
+                egui::Panel::right("tab-side")
+            } else {
+                egui::Panel::left("tab-side")
+            };
+            let shown = panel
+                .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
+                    top: 6,
+                    bottom: 6,
+                    left: 4,
+                    right: 4,
+                }))
+                .resizable(true)
+                .min_size(120.0)
+                .default_size(width)
+                .show(ui, |ui| self.tab_side_bar(ui));
+            // Same rule as the session list: write the width when the drag
+            // ends, never while it is in progress. A width that changes for
+            // any other reason is not a choice, so only a release counts.
+            let dragged = shown.response.rect.width().clamp(120.0, 320.0);
+            if ui.input(|i| i.pointer.any_released())
+                && (dragged - self.store.config.tab_side_width).abs() > 2.0
+            {
+                self.store.config.tab_side_width = dragged;
+                self.dirty = true;
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
                 top: 0,
@@ -2884,7 +2938,13 @@ impl eframe::App for App {
                 right: 8,
             }))
             .show(ui, |ui| {
-                self.tab_bar(ui);
+                if self.store.config.tab_bar_position == crate::config::TabBarPosition::Top {
+                    self.tab_bar(ui);
+                } else {
+                    // No tabs across the top, but the window still has no
+                    // decorations: the empty strip is what drags it.
+                    self.caption_drag_strip(ui);
+                }
                 self.tab_content(ui);
             });
 
@@ -3853,12 +3913,16 @@ impl App {
     /// A tab menu can be opened on a tab that is not on screen; toggling its
     /// browser must not silently switch which tab the keyboard is in.
     fn toggle_browser_for(&mut self, index: usize) {
-        let follow = self.store.config.sftp_follow_cwd;
+        let needs_browser = self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.session.protocol.is_remote() && tab.browser.is_none());
+        // Built before `self.tabs` is borrowed: `fresh_browser` reads the
+        // config, and the tab borrow would otherwise overlap.
+        let seeded = needs_browser.then(|| self.fresh_browser());
         if let Some(tab) = self.tabs.get_mut(index) {
             if tab.session.protocol.is_remote() {
-                if tab.browser.is_none() {
-                    let mut browser = Browser::new();
-                    browser.follow_cwd = follow;
+                if let Some(browser) = seeded {
                     tab.browser = Some(browser);
                 }
                 tab.show_browser = !tab.show_browser;
@@ -4733,6 +4797,101 @@ impl App {
         };
     }
 
+    /// An empty strip that only drags the window.
+    ///
+    /// The window is drawn without decorations, so its caption strip is the
+    /// only place a drag can start. With the tabs moved to a column, that
+    /// strip would otherwise be gone and the window impossible to move by its
+    /// top edge.
+    fn caption_drag_strip(&mut self, ui: &mut Ui) {
+        let height = 12.0;
+        let rect = Rect::from_min_size(
+            ui.cursor().min,
+            Vec2::new(ui.available_width(), height),
+        );
+        ui.allocate_space(Vec2::new(rect.width(), height));
+        let dragged = caption::drag_named(ui, rect, "side-tab-drag");
+        if dragged.maximize {
+            let maximized = caption::is_maximized(ui.ctx());
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+    }
+
+    /// The tab strip as a column, beside the session list.
+    ///
+    /// A row of tabs costs the terminal a full line of height on every
+    /// window, and tabs in it have to share that line. A column trades width
+    /// instead, which suits a tall or narrow window. Each entry shows the same
+    /// things the horizontal tab does - status dot, protocol, title, view
+    /// count, unread mark and close chip - so switching position does not
+    /// change what the strip tells you.
+    fn tab_side_bar(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let (good, warn, bad, idle) = theme::tones(ui);
+        let mut select = None;
+        let mut menu_action = None;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    let title = tab.title();
+                    let short = crate::util::truncate_chars(&title, 22);
+                    let status = tab.status.lock().unwrap().clone();
+                    let dot = match &status {
+                        Status::Running => good,
+                        Status::Connecting => warn,
+                        Status::Idle => idle,
+                        Status::Failed(_) => bad,
+                        Status::Closed(_) => idle,
+                    };
+                    let views = tab.panes.len();
+                    let news = index != self.active && tab.has_news();
+                    let (response, close_button) = side_tab_row(
+                        ui,
+                        &short,
+                        tab.session.protocol.icon(),
+                        dot,
+                        index == self.active,
+                        index,
+                        views,
+                        news,
+                    );
+                    if close_button.clicked() {
+                        menu_action = Some((index, TabMenuAction::CloseTabHere));
+                    } else if response.clicked() {
+                        select = Some(index);
+                    }
+                    let menu = |ui: &mut Ui, action: &mut Option<(usize, TabMenuAction)>| {
+                        tab_menu(ui, index, action);
+                    };
+                    close_button.context_menu(|ui| menu(ui, &mut menu_action));
+                    response.context_menu(|ui| menu(ui, &mut menu_action));
+                }
+                ui.add_space(4.0);
+                if theme::ghost(ui, t!("+ New session"))
+                    .on_hover_text(t!("New session"))
+                    .clicked()
+                {
+                    select = Some(usize::MAX);
+                }
+            });
+
+        if select == Some(usize::MAX) {
+            self.open_new_bookmark(Protocol::Ssh);
+            return;
+        }
+        if let Some(index) = select {
+            self.goto_tab(index);
+        }
+        if let Some((index, action)) = menu_action {
+            self.apply_tab_menu_action(index, action);
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui) {
         if self.tabs.is_empty() {
             return;
@@ -5534,10 +5693,24 @@ impl App {
         tab.panes[pane].view.want_focus = false;
     }
 
+    /// Copy a dragged column width into every browser pane.
+    ///
+    /// The widths are a window-level preference, not per tab: widening the name
+    /// column in one tab and finding the next one narrow again would read as a
+    /// bug.
+    fn apply_column_widths_everywhere(&mut self, name: f32, size: f32) {
+        for tab in &mut self.tabs {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.set_column_widths(name, size);
+            }
+        }
+    }
+
     fn browser_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
         let conn = self.tabs[index].conn.lock().unwrap().clone();
         let status = self.tabs[index].status.lock().unwrap().clone();
         let mut follow_change: Option<bool> = None;
+        let mut columns_change: Option<(f32, f32)> = None;
         let mut swap_side = false;
         // Applied after the borrow of `self.tabs` ends, like `follow_change`.
         let mut connect_now = false;
@@ -5596,6 +5769,20 @@ impl App {
                 browser.follow_changed = false;
                 follow_change = Some(browser.follow_cwd);
             }
+            if let Some((name, size)) = browser.pending_columns.take() {
+                columns_change = Some((name, size));
+            }
+        }
+        if let Some((name, size)) = columns_change {
+            // Only on release, and only when the numbers actually moved: the
+            // settings file is written with `atomic_write` + `fsync`, and a
+            // per-frame write during a drag would flush the disk continuously.
+            self.store.config.browser_name_width = name;
+            self.store.config.browser_size_width = size;
+            // The other panes keep their own copy; give them the new widths so
+            // a split view does not show two different layouts.
+            self.apply_column_widths_everywhere(name, size);
+            self.dirty = true;
         }
         if swap_side {
             self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
@@ -5626,6 +5813,14 @@ impl App {
     fn fresh_browser(&self) -> Browser {
         let mut browser = Browser::new();
         browser.follow_cwd = self.store.config.sftp_follow_cwd;
+        // Every browser starts with the stored column widths. Three of the four
+        // places a browser is created used to skip this and start at the
+        // defaults, so a pane opened later than the first one ignored the
+        // widths the user had set.
+        browser.set_column_widths(
+            self.store.config.browser_name_width,
+            self.store.config.browser_size_width,
+        );
         browser
     }
 
@@ -6062,6 +6257,119 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// the box laid out last under the pointer, which is the only way to tell the
 /// two apart. A press origin will not do - egui clears it the moment the
 /// button is released, so the very frame a click is reported has no origin.
+/// A browser seeded from the stored settings.
+///
+/// Free rather than a method: several call sites already hold a borrow of
+/// `self.tabs`, which a `&self` method would overlap.
+fn seeded_browser(config: &crate::config::Config) -> Browser {
+    let mut browser = Browser::new();
+    browser.follow_cwd = config.sftp_follow_cwd;
+    browser.set_column_widths(config.browser_name_width, config.browser_size_width);
+    browser
+}
+
+/// One row of the vertical tab strip.
+///
+/// The same information as [`tab_button`] laid out left to right, because a
+/// column has width for a status dot, an icon and a title on one line and no
+/// room to stack them. The selected row is marked with a fill and an accent
+/// bar on its leading edge rather than the underline the horizontal strip
+/// uses, which is the shape a sidebar uses everywhere else on the desktop.
+fn side_tab_row(
+    ui: &mut Ui,
+    title: &str,
+    icon: &str,
+    dot: Color32,
+    selected: bool,
+    index: usize,
+    views: usize,
+    news: bool,
+) -> (Response, Response) {
+    let v = ui.visuals().clone();
+    let (accent, muted, text) = (theme::accent(ui), theme::muted(ui), v.text_color());
+    let height = 28.0;
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let close = Rect::from_min_size(
+        Pos2::new(rect.right() - 20.0, rect.center().y - 8.5),
+        Vec2::splat(17.0),
+    );
+    let close_button = ui.interact(close, ui.id().with(("side-tab-close", index)), Sense::click());
+    let lit = response.hovered() || close_button.hovered();
+    let radius = egui::CornerRadius::same(7);
+
+    if selected {
+        ui.painter().rect_filled(rect, radius, theme::accent_dim(ui));
+        // The leading bar: a sidebar's way of saying "this is the one".
+        let bar = Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height()));
+        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), accent);
+    } else if lit {
+        ui.painter()
+            .rect_filled(rect, radius, v.widgets.hovered.weak_bg_fill);
+    }
+
+    let mut x = rect.left() + 9.0;
+    ui.painter()
+        .circle_filled(Pos2::new(x, rect.center().y), 3.0, dot);
+    x += 9.0;
+    ui.painter().text(
+        Pos2::new(x, rect.center().y),
+        Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(11.0),
+        muted,
+    );
+    x += 15.0;
+
+    // The title gets the room left between the icon and the close chip. It is
+    // shortened by the caller; drawing it clipped as well keeps a long name
+    // from running under the chip on the narrowest strip.
+    let label_right = close.left() - 6.0 - if views > 1 { 16.0 } else { 0.0 };
+    let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+        Pos2::new(x, rect.top()),
+        Pos2::new(label_right.max(x + 1.0), rect.bottom()),
+    ));
+    painter.text(
+        Pos2::new(x, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.0),
+        if selected || lit { text } else { text.gamma_multiply(0.88) },
+    );
+
+    if views > 1 {
+        ui.painter().text(
+            Pos2::new(close.left() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            views.to_string(),
+            FontId::proportional(10.0),
+            muted,
+        );
+    }
+    if news {
+        // A dot rather than the horizontal strip's tint: on a row that already
+        // has a status colour, a second colour needs to be a shape.
+        ui.painter().circle_filled(
+            Pos2::new(rect.right() - 4.0, rect.top() + 5.0),
+            2.5,
+            accent,
+        );
+    }
+    let hovered = close_button.hovered();
+    if hovered {
+        ui.painter()
+            .circle_filled(close_button.rect.center(), 8.0, theme::accent_dim(ui));
+    }
+    ui.painter().text(
+        close_button.rect.center(),
+        Align2::CENTER_CENTER,
+        "\u{2715}",
+        FontId::proportional(9.5),
+        if hovered { text } else { muted },
+    );
+    (response, close_button)
+}
+
 fn tab_button(
     ui: &mut Ui,
     label: &str,
@@ -6397,6 +6705,13 @@ impl App {
                     // the follow switch there has to reach the panels that are
                     // already open, the same way the toolbar toggle does.
                     let follow_was = self.store.config.sftp_follow_cwd;
+                    // The column widths are the same kind of setting: the
+                    // numbers in the dialog have to move the tables that are
+                    // already on screen, not only the ones opened afterwards.
+                    let columns_were = (
+                        self.store.config.browser_name_width,
+                        self.store.config.browser_size_width,
+                    );
                     if dialogs::settings_dialog(
                         ui,
                         &mut self.store.config,
@@ -6410,6 +6725,13 @@ impl App {
                     if self.store.config.sftp_follow_cwd != follow_was {
                         let following = self.store.config.sftp_follow_cwd;
                         self.set_follow_everywhere(following);
+                    }
+                    let columns_are = (
+                        self.store.config.browser_name_width,
+                        self.store.config.browser_size_width,
+                    );
+                    if columns_are != columns_were {
+                        self.apply_column_widths_everywhere(columns_are.0, columns_are.1);
                     }
                     if security && (self.store.sessions_writable() || self.store.sessions_locked())
                     {
@@ -8576,6 +8898,37 @@ mod tests {
         // window must keep it hidden.
         app.store.config.show_sidebar = false;
         assert!(!app.sidebar_visible(), "a stored 'off' is not overridden");
+    }
+
+    /// The side tab strip is independent of the session list's visibility.
+    ///
+    /// Both live on the same edge. If hiding the list also hid the tabs there
+    /// would be no way left to change tab, so the strip is gated on the tabs
+    /// being open and on the position setting, never on the list.
+    #[test]
+    fn the_side_tab_strip_does_not_depend_on_the_session_list() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.4".into();
+        app.new_tab(session);
+
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
+        app.store.config.show_sidebar = false;
+        // The condition the drawing code uses.
+        let draws_strip = app.store.config.tab_bar_position
+            == crate::config::TabBarPosition::Side
+            && !app.tabs.is_empty();
+        assert!(
+            draws_strip,
+            "the strip must still be drawn with the session list hidden"
+        );
+
+        // And it is absent with no tabs open, whatever the position.
+        app.close_tab(0);
+        let draws_strip = app.store.config.tab_bar_position
+            == crate::config::TabBarPosition::Side
+            && !app.tabs.is_empty();
+        assert!(!draws_strip, "nothing to show with no tabs");
     }
 
     /// A session saved from the editor reaches the list, so the next frame

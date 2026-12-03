@@ -194,6 +194,17 @@ pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
 fn zh(key: &'static str) -> &'static str {
     match key {
         "Session file encryption" => "会话文件加密",
+        "Tab bar" => "标签栏",
+        "Top" => "顶部",
+        "Side" => "侧边",
+        "Side puts the open tabs in a column beside the session list, which trades width for a line of terminal height." =>
+            "侧边会把打开的标签排在会话列表旁边的一列里，用一点宽度换回一行终端高度。",
+        "File list columns" => "文件列表列宽",
+        "Name width" => "名称列宽",
+        "Size width" => "大小列宽",
+        "The column can also be widened by dragging its edge in the file list." =>
+            "也可以在文件列表里直接拖动列边缘加宽。",
+        "+ New session" => "+ 新建会话",
         "Unlock your saved sessions" => "解锁后即可访问已保存的会话",
         "Protect your sessions and connection passwords" => "为会话与连接密码添加保护",
         "Enable session encryption" => "启用会话加密",

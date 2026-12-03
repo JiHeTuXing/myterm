@@ -828,6 +828,35 @@ fn default_sftp_width() -> f32 {
     380.0
 }
 
+fn default_browser_name_width() -> f32 {
+    260.0
+}
+
+fn default_browser_size_width() -> f32 {
+    78.0
+}
+
+fn default_tab_side_width() -> f32 {
+    168.0
+}
+
+/// Where the open-tab strip lives.
+///
+/// A horizontal strip costs one full row of terminal height on every window,
+/// and its tabs have to share that row. A vertical strip trades width for
+/// height instead, which suits a tall window or a narrow screen.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TabBarPosition {
+    /// Across the top, under the caption - the original layout.
+    #[default]
+    #[serde(alias = "Top", alias = "TOP", alias = "above", alias = "horizontal")]
+    Top,
+    /// A column of tab rows beside the session list.
+    #[serde(alias = "Side", alias = "SIDE", alias = "vertical", alias = "left")]
+    Side,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -898,6 +927,17 @@ pub struct Config {
     /// Live server statistics in the status bar.
     pub show_server_monitor: bool,
     pub sidebar_width: f32,
+    /// Where the open-tab strip is drawn.
+    pub tab_bar_position: TabBarPosition,
+    /// Width of the vertical tab strip, when `tab_bar_position` is `Side`.
+    #[serde(default = "default_tab_side_width")]
+    pub tab_side_width: f32,
+    /// Width of the name column in the file browser.
+    #[serde(default = "default_browser_name_width")]
+    pub browser_name_width: f32,
+    /// Width of the size column in the file browser.
+    #[serde(default = "default_browser_size_width")]
+    pub browser_size_width: f32,
     /// Width of the file browser docked to the right of a terminal.
     /// `sftp_height` is the old name from when the panel sat at the bottom.
     #[serde(alias = "sftp_height", default = "default_sftp_width")]
@@ -968,6 +1008,10 @@ impl Default for Config {
             show_statusbar: true,
             show_server_monitor: true,
             sidebar_width: 250.0,
+            tab_bar_position: TabBarPosition::default(),
+            tab_side_width: default_tab_side_width(),
+            browser_name_width: default_browser_name_width(),
+            browser_size_width: default_browser_size_width(),
             sftp_width: default_sftp_width(),
             confirm_close: true,
             restore_tabs: true,
@@ -1565,6 +1609,63 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod vault_tests {
     use super::*;
+
+    /// The new layout settings default to today's behaviour.
+    ///
+    /// A `config.toml` written before these fields existed must come back as
+    /// "tabs on top, name column 260, size column 78" rather than as zeroes -
+    /// a zeroed column would have no width and no edge to grab.
+    #[test]
+    fn layout_defaults_survive_a_config_without_them() {
+        let config: Config = toml::from_str("theme = \"paper\"\n").unwrap();
+        assert_eq!(config.tab_bar_position, TabBarPosition::Top);
+        assert_eq!(config.tab_side_width, 168.0);
+        assert_eq!(config.browser_name_width, 260.0);
+        assert_eq!(config.browser_size_width, 78.0);
+
+        let defaults = Config::default();
+        assert_eq!(defaults.tab_bar_position, TabBarPosition::Top);
+        assert_eq!(defaults.browser_name_width, 260.0);
+    }
+
+    /// The side position round-trips through the file as `"side"`.
+    #[test]
+    fn the_tab_bar_position_round_trips() {
+        let mut config = Config::default();
+        config.tab_bar_position = TabBarPosition::Side;
+        config.tab_side_width = 190.0;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("tab_bar_position = \"side\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.tab_bar_position, TabBarPosition::Side);
+        assert_eq!(back.tab_side_width, 190.0);
+    }
+
+    /// A hand-written position is understood, not silently discarded.
+    ///
+    /// `config.toml` is a text file people edit. A capitalised value used to be
+    /// an unknown variant, and an unknown variant anywhere in the file makes
+    /// `read_toml` fall back to `Config::default()` - losing the theme, the
+    /// language and every other setting along with it. The obvious spellings
+    /// are aliases for that reason.
+    #[test]
+    fn a_hand_written_tab_bar_position_is_accepted() {
+        for (written, expected) in [
+            ("\"side\"", TabBarPosition::Side),
+            ("\"Side\"", TabBarPosition::Side),
+            ("\"vertical\"", TabBarPosition::Side),
+            ("\"top\"", TabBarPosition::Top),
+            ("\"Top\"", TabBarPosition::Top),
+            ("\"horizontal\"", TabBarPosition::Top),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("tab_bar_position = {written}\n")).unwrap();
+            assert_eq!(config.tab_bar_position, expected, "{written}");
+            // And the rest of the file still loads with its defaults rather
+            // than the whole config being thrown away.
+            assert_eq!(config.browser_name_width, 260.0);
+        }
+    }
 
     /// The default look is Paper, and its palette is a light one.
     ///
