@@ -25,6 +25,36 @@ pub struct Clipboard {
 
     /// Fallback manual clipboard.
     clipboard: String,
+
+    /// A read that is still running past its deadline, with the backend handle
+    /// it borrowed.
+    ///
+    /// The handle lives on the helper thread while the read is in flight, so it
+    /// cannot simply be dropped when the deadline passes: losing it would leave
+    /// `arboard`/`smithay` at `None`, and every later copy would go to the
+    /// in-process fallback and never reach the desktop clipboard. The receiver
+    /// is kept instead, and the next call collects the handle without waiting.
+    #[cfg(all(
+        any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ),
+        feature = "smithay-clipboard"
+    ))]
+    pending_smithay: Option<
+        std::sync::mpsc::Receiver<(smithay_clipboard::Clipboard, Result<String, String>)>,
+    >,
+
+    #[cfg(all(
+        not(any(target_os = "android", target_os = "ios")),
+        feature = "arboard",
+    ))]
+    pending_arboard: Option<
+        std::sync::mpsc::Receiver<(arboard::Clipboard, Result<String, arboard::Error>)>,
+    >,
 }
 
 impl Clipboard {
@@ -50,6 +80,24 @@ impl Clipboard {
             smithay: init_smithay_clipboard(_raw_display_handle),
 
             clipboard: Default::default(),
+
+            #[cfg(all(
+                any(
+                    target_os = "linux",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd"
+                ),
+                feature = "smithay-clipboard"
+            ))]
+            pending_smithay: None,
+
+            #[cfg(all(
+                not(any(target_os = "android", target_os = "ios")),
+                feature = "arboard",
+            ))]
+            pending_arboard: None,
         }
     }
 
@@ -83,28 +131,56 @@ impl Clipboard {
             ),
             feature = "smithay-clipboard"
         ))]
-        if let Some(clipboard) = self.smithay.take() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("myterm-clipboard".into())
-                .spawn(move || {
-                    let loaded = clipboard.load();
-                    // Hand the handle back so the next paste does not pay for a
-                    // fresh connection; a send error means the caller gave up,
-                    // and dropping it here is fine.
-                    let _ = tx.send((clipboard, loaded));
-                })
-                .is_ok()
-            {
-                if let Ok((back, loaded)) = rx.recv_timeout(DEADLINE) {
-                    self.smithay = Some(back);
-                    match loaded {
-                        Ok(text) => return Some(text),
-                        Err(err) => log::error!("smithay paste error: {err}"),
+        {
+            // A read from an earlier paste that outlived its deadline: collect
+            // the handle if it has finished, otherwise do not start another and
+            // do not wait. The clipboard is wedged; blocking again would only
+            // repeat the freeze.
+            if let Some(pending) = self.pending_smithay.take() {
+                match pending.try_recv() {
+                    Ok((back, loaded)) => {
+                        self.smithay = Some(back);
+                        match loaded {
+                            Ok(text) => return Some(text),
+                            Err(err) => log::error!("smithay paste error: {err}"),
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.pending_smithay = Some(pending);
+                        return None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+
+            if let Some(clipboard) = self.smithay.take() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name("myterm-clipboard".into())
+                    .spawn(move || {
+                        let loaded = clipboard.load().map_err(|err| err.to_string());
+                        // The handle always travels back, even when the read
+                        // failed, so a single bad paste does not disable the
+                        // clipboard for the rest of the session.
+                        let _ = tx.send((clipboard, loaded));
+                    });
+                if spawned.is_ok() {
+                    match rx.recv_timeout(DEADLINE) {
+                        Ok((back, loaded)) => {
+                            self.smithay = Some(back);
+                            match loaded {
+                                Ok(text) => return Some(text),
+                                Err(err) => log::error!("smithay paste error: {err}"),
+                            }
+                        }
+                        Err(_) => {
+                            log::warn!("the clipboard did not answer within {DEADLINE:?}");
+                            self.pending_smithay = Some(rx);
+                            return None;
+                        }
                     }
                 } else {
-                    log::warn!("the clipboard did not answer within {DEADLINE:?}");
-                    return None;
+                    log::error!("could not start a clipboard reader");
                 }
             }
         }
@@ -113,25 +189,49 @@ impl Clipboard {
             not(any(target_os = "android", target_os = "ios")),
             feature = "arboard",
         ))]
-        if let Some(mut clipboard) = self.arboard.take() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("myterm-clipboard".into())
-                .spawn(move || {
-                    let text = clipboard.get_text();
-                    let _ = tx.send((clipboard, text));
-                })
-                .is_ok()
-            {
-                if let Ok((back, text)) = rx.recv_timeout(DEADLINE) {
-                    self.arboard = Some(back);
-                    match text {
-                        Ok(text) => return Some(text),
-                        Err(err) => log::error!("arboard paste error: {err}"),
+        {
+            if let Some(pending) = self.pending_arboard.take() {
+                match pending.try_recv() {
+                    Ok((back, text)) => {
+                        self.arboard = Some(back);
+                        match text {
+                            Ok(text) => return Some(text),
+                            Err(err) => log::error!("arboard paste error: {err}"),
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.pending_arboard = Some(pending);
+                        return None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+
+            if let Some(mut clipboard) = self.arboard.take() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name("myterm-clipboard".into())
+                    .spawn(move || {
+                        let text = clipboard.get_text();
+                        let _ = tx.send((clipboard, text));
+                    });
+                if spawned.is_ok() {
+                    match rx.recv_timeout(DEADLINE) {
+                        Ok((back, text)) => {
+                            self.arboard = Some(back);
+                            match text {
+                                Ok(text) => return Some(text),
+                                Err(err) => log::error!("arboard paste error: {err}"),
+                            }
+                        }
+                        Err(_) => {
+                            log::warn!("the clipboard did not answer within {DEADLINE:?}");
+                            self.pending_arboard = Some(rx);
+                            return None;
+                        }
                     }
                 } else {
-                    log::warn!("the clipboard did not answer within {DEADLINE:?}");
-                    return None;
+                    log::error!("could not start a clipboard reader");
                 }
             }
         }
