@@ -2888,9 +2888,7 @@ impl eframe::App for App {
         // The vertical strip docks on the same side as the session list, on
         // the inside of it: the two panels then read as one column of chrome
         // instead of the list sliding between the tabs and the terminal.
-        if self.store.config.tab_bar_position == crate::config::TabBarPosition::Side
-            && !self.tabs.is_empty()
-        {
+        if self.side_strip_visible() {
             // Clamped here as well as at the drag: `config.toml` is a text
             // file a hand edit can put anything into, and a width of 4000
             // would leave the terminal a sliver.
@@ -3639,6 +3637,16 @@ impl App {
             Some(tab) => tab.show_sidebar,
             None => self.store.config.show_sidebar,
         }
+    }
+
+    /// Whether the vertical tab strip belongs on screen.
+    ///
+    /// Gated on the position setting and on there being a tab to show, and
+    /// deliberately not on `show_sidebar`: hiding the session list must not
+    /// take away the only thing left that can switch tabs.
+    fn side_strip_visible(&self) -> bool {
+        self.store.config.tab_bar_position == crate::config::TabBarPosition::Side
+            && !self.tabs.is_empty()
     }
 
     /// Show or hide the session list for the tab in front.
@@ -8914,21 +8922,24 @@ mod tests {
 
         app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
         app.store.config.show_sidebar = false;
-        // The condition the drawing code uses.
-        let draws_strip = app.store.config.tab_bar_position
-            == crate::config::TabBarPosition::Side
-            && !app.tabs.is_empty();
+        // The predicate the drawing code itself calls, not a restatement of it.
         assert!(
-            draws_strip,
+            app.side_strip_visible(),
             "the strip must still be drawn with the session list hidden"
         );
 
-        // And it is absent with no tabs open, whatever the position.
+        // The session list being shown changes nothing.
+        app.store.config.show_sidebar = true;
+        assert!(app.side_strip_visible());
+
+        // The position setting still controls it.
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Top;
+        assert!(!app.side_strip_visible(), "the strip belongs to Side only");
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
+
+        // And it is absent with no tabs open.
         app.close_tab(0);
-        let draws_strip = app.store.config.tab_bar_position
-            == crate::config::TabBarPosition::Side
-            && !app.tabs.is_empty();
-        assert!(!draws_strip, "nothing to show with no tabs");
+        assert!(!app.side_strip_visible(), "nothing to show with no tabs");
     }
 
     /// A session saved from the editor reaches the list, so the next frame

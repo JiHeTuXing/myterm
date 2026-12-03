@@ -124,11 +124,13 @@ pub struct Browser {
     /// set on the first.
     published_name: [f32; 2],
     published_size: [f32; 2],
-    /// The preference as it stood when the pointer went down, per pane.
+    /// The widths each pane reported when the pointer went down.
     ///
-    /// A release is only a drag if the columns changed since the press -
-    /// otherwise it is an unrelated click that happened while the dock was
-    /// narrow, and the squeeze it reports must not be stored.
+    /// A release is only a drag in a pane whose own numbers changed since the
+    /// press. Storing the press-time *preference* instead cannot tell the two
+    /// panes apart: a narrow dock caps both of them, so both would look
+    /// dragged. The reported widths are the layout, and only the pane under
+    /// the separator has a different layout by the time the button comes up.
     press_columns: [Option<(f32, f32)>; 2],
     /// Bumped when the widths arrive from outside (the settings dialog, or
     /// another pane's drag).
@@ -139,7 +141,12 @@ pub struct Browser {
     /// against the value the table was last built with, and a mismatch drops the
     /// cached state for one frame.
     seed_generation: u64,
-    applied_generation: u64,
+    /// The generation each pane last rebuilt its table for.
+    ///
+    /// One per pane: the remote table runs first and would consume the shared
+    /// value, leaving the local table to keep a cache of widths from before
+    /// the change - the two panes would then disagree about the columns.
+    applied_generation: [u64; 2],
     /// Whether the dock is drawn as two panes.
     ///
     /// Latched rather than recomputed every frame: the decision reads the name
@@ -272,7 +279,7 @@ impl Browser {
             published_size: [78.0; 2],
             press_columns: [None; 2],
             seed_generation: 0,
-            applied_generation: 0,
+            applied_generation: [0; 2],
             wide_layout: false,
             was_squeezed: [false; 2],
             entries: Vec::new(),
@@ -863,7 +870,14 @@ impl Browser {
         // changes the name column, so re-deciding mid-drag could flip the pane
         // count - and a flip rebuilds the table, which cancels the drag the
         // user is in the middle of.
-        let wanted_pane = (self.column_name + MIN_SIDE_COLUMNS).max(340.0);
+        // Per pane: the name column people asked for, capped at the point
+        // where a split stops being worth it, plus room for the size and
+        // timestamp columns. A 260px name gives 340px panes - the original
+        // 760px dock still splits in two - while a name dragged past 420 asks
+        // for the whole dock instead. `fit_columns` squeezes the name as far as
+        // the pane needs, so the preference must not be counted at full size
+        // twice: that demanded 1086px and no ordinary window ever split.
+        let wanted_pane = self.column_name.clamp(260.0, 420.0) + MIN_SIDE_COLUMNS;
         let fits_two = ui.available_width() >= (wanted_pane * 2.0 + SPLIT_MIDDLE).max(760.0);
         if !ui.input(|i| i.pointer.any_down()) {
             self.wide_layout = fits_two;
@@ -1366,9 +1380,9 @@ impl Browser {
         // squeeze ends, or the columns would stay at the squeezed width.
         let was_squeezed = self.was_squeezed[0];
         self.was_squeezed[0] = squeezed;
-        if was_squeezed || self.seed_generation != self.applied_generation {
+        if was_squeezed || self.seed_generation != self.applied_generation[0] {
             TableBuilder::new(ui).id_salt("remote-files").reset();
-            self.applied_generation = self.seed_generation;
+            self.applied_generation[0] = self.seed_generation;
         }
         let mut table = TableBuilder::new(ui)
             // Separate salts: two tables in one window would otherwise share
@@ -1596,9 +1610,9 @@ impl Browser {
         // squeeze ends, or the columns would stay at the squeezed width.
         let was_squeezed = self.was_squeezed[1];
         self.was_squeezed[1] = squeezed;
-        if was_squeezed || self.seed_generation != self.applied_generation {
+        if was_squeezed || self.seed_generation != self.applied_generation[1] {
             TableBuilder::new(ui).id_salt("local-files").reset();
-            self.applied_generation = self.seed_generation;
+            self.applied_generation[1] = self.seed_generation;
         }
         let mut table = TableBuilder::new(ui)
             .id_salt("local-files")
@@ -1768,7 +1782,12 @@ impl Browser {
         // own - the frame after a squeeze ends reports the squeezed widths one
         // last time, and a release check is what keeps that from being stored.
         if ui.input(|i| i.pointer.any_pressed()) {
-            self.press_columns[pane] = Some((self.column_name, self.column_size));
+            // What this pane is laid out at, not what the config prefers: the
+            // cap is part of the layout and must not read as movement.
+            self.press_columns[pane] = Some((
+                widths.first().copied().unwrap_or(self.column_name),
+                widths.get(1).copied().unwrap_or(self.column_size),
+            ));
         }
         if !ui.input(|i| i.pointer.any_released()) {
             return;
@@ -1782,15 +1801,23 @@ impl Browser {
         // down, so a width that moved away from that start was dragged, even
         // if a cap kept it short.
         let pressed = self.press_columns[pane].take();
-        // A release only ends a drag if the separator actually moved. An
-        // unrelated press somewhere in the pane followed by a release must not
-        // store the squeeze it happens to report.
-        if squeezed && pressed.is_none() {
+        // A release only ends a drag if the separator in *this* pane moved.
+        // A press somewhere in the pane - and in a split view the other pane
+        // sees the same press - must not store the squeeze it happens to
+        // report, or one pane's drag would also write the other's narrow
+        // layout to the config.
+        let width = |index: usize| widths.get(index).copied().filter(|w| w.is_finite());
+        let dragged_here = pressed.is_some_and(|(name, size)| {
+            let moved = |now: Option<f32>, was: f32| {
+                now.is_some_and(|now| (now - was).abs() > COLUMN_COMMIT_EPS)
+            };
+            moved(width(0), name) || moved(width(1), size)
+        });
+        if squeezed && !dragged_here {
             // Narrow dock, no drag: leave the preference alone, so widening
             // the window brings the column straight back.
             return;
         }
-        let width = |index: usize| widths.get(index).copied().filter(|w| w.is_finite());
         if let Some(name) = width(0) {
             self.column_name = name.clamp(NAME_MIN, NAME_MAX);
         }
@@ -2411,7 +2438,7 @@ const SPLIT_MIDDLE: f32 = 46.0;
 /// What a pane needs besides its name column: the size and timestamp columns
 /// and the padding around them. Used to decide whether a dock is wide enough
 /// for two panes.
-const MIN_SIDE_COLUMNS: f32 = 260.0;
+const MIN_SIDE_COLUMNS: f32 = 80.0;
 
 /// Below this, two widths are the same width.
 ///
@@ -3124,8 +3151,10 @@ mod tests {
         }
 
         let mut browser = Browser::new();
-        // Held and moving, while the pane is squeezed.
-        frame(&mut browser, &[150.0, 60.0, 0.0, 0.0], true, Some(Vec2::new(-40.0, 0.0)));
+        // Held and moving, while the pane is squeezed. The press records the
+        // squeezed layout; the release reports a different one, which is what a
+        // separator drag produces.
+        frame(&mut browser, &[190.0, 60.0, 0.0, 0.0], true, Some(Vec2::new(-40.0, 0.0)));
         assert!(
             browser.pending_columns.is_none(),
             "a width was stored before the button came up"
@@ -3155,6 +3184,72 @@ mod tests {
             browser.pending_columns,
             Some((150.0, 60.0)),
             "a drag in a narrow pane was thrown away"
+        );
+    }
+
+    /// One pane's drag must not also store the other pane's squeeze.
+    ///
+    /// In a split view both tables run on the same frame, so both see the
+    /// press and the release. The left pane's drag moves the left width; the
+    /// right pane reports the same width it always had, but a narrow dock has
+    /// it capped, and that cap must not be written as if the user had chosen
+    /// it in the right pane too.
+    #[test]
+    fn one_panes_drag_does_not_store_the_other_panes_squeeze() {
+        fn press_at(browser: &mut Browser, pane: usize, widths: &[f32]) {
+            let ctx = Context::default();
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerButton {
+                pos: Pos2::new(400.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            let mut output = ctx.run_ui(raw, |root| {
+                CentralPanel::default().show(root, |ui| {
+                    browser.note_dragged_columns(ui, widths, false, pane);
+                });
+            });
+            output.textures_delta.clear();
+        }
+
+        let mut browser = Browser::new();
+        // The press is seen by both panes, as it is on a real frame. Each
+        // records the layout it is actually drawn at, caps included.
+        press_at(&mut browser, 0, &[260.0, 78.0, 0.0, 0.0]);
+        press_at(&mut browser, 1, &[180.0, 78.0, 0.0, 0.0]);
+
+        // The left pane really moved; the right one is merely capped by the
+        // narrow dock.
+        let ctx = Context::default();
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::PointerButton {
+            pos: Pos2::new(360.0, 300.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut output = ctx.run_ui(raw, |root| {
+            CentralPanel::default().show(root, |ui| {
+                // Left pane at the width it was dragged to.
+                browser.note_dragged_columns(ui, &[300.0, 78.0, 0.0, 0.0], false, 0);
+                browser.pending_columns = None;
+                // Right pane unchanged, but capped to 180 by the dock.
+                browser.note_dragged_columns(ui, &[180.0, 78.0, 0.0, 0.0], true, 1);
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            browser.pending_columns, None,
+            "the right pane's cap was stored after the left pane's drag"
         );
     }
 
