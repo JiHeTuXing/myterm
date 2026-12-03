@@ -69,9 +69,27 @@ pub struct SharedState {
     /// `GetProperty` on every call, and eframe calls both once per frame.
     /// That is an unbounded wait on the UI thread for information the server
     /// already pushes: the window asks for `PROPERTY_CHANGE`, so every change
-    /// to this property arrives as an event. `None` means "never read"; the
-    /// readers fill it on first use so the very first frame still works.
-    pub net_wm_state: Option<Vec<xproto::Atom>>,
+    /// to this property arrives as an event. The first reader fills it in.
+    pub net_wm_state: NetWmState,
+}
+
+/// The cached `_NET_WM_STATE`, including "we tried and could not read it".
+///
+/// The three states matter. A `None` that also means "unread" would make a
+/// failed read look like a cache miss and retry on every frame - measured at
+/// roughly one synchronous `GetProperty` per frame on a display without a
+/// window manager, which is exactly the cost this cache exists to remove. A
+/// failure is remembered until a `PropertyNotify` says the value changed.
+#[derive(Clone, Debug, Default)]
+pub enum NetWmState {
+    /// Never asked the server.
+    #[default]
+    Unread,
+    /// The last successful read.
+    Known(Vec<xproto::Atom>),
+    /// Asked and the read failed (no window manager, a broken reply). Treated
+    /// as "no state" for the readers, but not retried until an event arrives.
+    Unavailable,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -110,7 +128,7 @@ impl SharedState {
             base_size: None,
             has_focus: false,
             cursor_hittest: None,
-            net_wm_state: None,
+            net_wm_state: NetWmState::Unread,
         })
     }
 }
@@ -884,8 +902,10 @@ impl UnownedWindow {
     /// The one-off read is bounded by the fact that it happens at most once
     /// per window; the property arrives as an event immediately after anyway.
     pub(crate) fn net_wm_state(&self) -> Vec<xproto::Atom> {
-        if let Some(state) = self.shared_state_lock().net_wm_state.clone() {
-            return state;
+        match self.shared_state_lock().net_wm_state.clone() {
+            NetWmState::Known(state) => return state,
+            NetWmState::Unavailable => return Vec::new(),
+            NetWmState::Unread => {}
         }
         let atoms = self.xconn.atoms();
         let state_atom = atoms[_NET_WM_STATE];
@@ -895,24 +915,22 @@ impl UnownedWindow {
             xproto::Atom::from(xproto::AtomEnum::ATOM),
         ) {
             Ok(state) => {
-                // Only a real answer is cached. Caching a failed read as
-                // "no state" would make `is_minimized` answer `false` for
-                // ever - the caption's maximize/restore button would then
-                // never match the window again - and the next `PropertyNotify`
-                // is what will fill this in properly anyway.
-                self.shared_state_lock().net_wm_state = Some(state.clone());
+                self.shared_state_lock().net_wm_state = NetWmState::Known(state.clone());
                 state
             }
-            // A failed read is not evidence that the window has no state.
-            // Report "unknown" as an empty list *without* caching it, so the
-            // next call tries again, and let the property event correct it.
-            Err(_) => Vec::new(),
+            Err(_) => {
+                // Remember the failure, or every frame would ask again. A
+                // `PropertyNotify` clears it, so a window manager that appears
+                // later still gets picked up.
+                self.shared_state_lock().net_wm_state = NetWmState::Unavailable;
+                Vec::new()
+            }
         }
     }
 
     /// Replace the cached `_NET_WM_STATE`. Called from `property_notify`.
     pub(crate) fn set_net_wm_state(&self, state: Vec<xproto::Atom>) {
-        self.shared_state_lock().net_wm_state = Some(state);
+        self.shared_state_lock().net_wm_state = NetWmState::Known(state);
     }
 
     /// Refresh the API for the given monitor.

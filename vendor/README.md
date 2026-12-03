@@ -70,10 +70,18 @@ compile everywhere; the clipboard text change is a comment.
 
 ## `winit` 0.30.13
 
-**1. `_NET_WM_STATE` is cached.** `SharedState.net_wm_state` is filled once on
-first use and refreshed from `property_notify` (the window already subscribes
-to `PROPERTY_CHANGE`). `is_minimized` and `is_maximized` read it instead of
+**1. `_NET_WM_STATE` is cached.** `SharedState.net_wm_state` is filled on first
+use and refreshed from `property_notify` (the window already subscribes to
+`PROPERTY_CHANGE`). `is_minimized` and `is_maximized` read it instead of
 issuing `GetProperty` — which eframe did twice per frame.
+
+The cache is three-state (`NetWmState::{Unread, Known, Unavailable}`) because a
+failure must be remembered too. Caching only successful reads made a display
+without a window manager retry on every frame: measured by
+`ci/x11-roundtrips.sh` at 1490 `GetProperty(_NET_WM_STATE)` in forty seconds,
+about one per frame — the exact cost this cache exists to remove. `Unavailable`
+is cleared by the next `PropertyNotify`, so a window manager that appears later
+still gets picked up.
 
 **2. `inner_size_physical()` reads `SharedState.size`.** That field is
 maintained by `configure_notify`; the only time it is empty is between

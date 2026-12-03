@@ -79,10 +79,19 @@ for _ in $(seq 1 240); do
 done
 if ! xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then
   echo "Xvfb did not come up on $DISPLAY_NUM" >&2
-  echo "--- xvfb.log ---" >&2
+  echo "--- xvfb.log ($(wc -c <"$WORK/xvfb.log" 2>/dev/null || echo 0) bytes) ---" >&2
   cat "$WORK/xvfb.log" >&2 || true
   echo "--- /tmp/.X*-lock ---" >&2
   ls -l /tmp/.X*-lock 2>/dev/null >&2 || true
+  echo "--- xvfb process ---" >&2
+  ps -o pid,stat,args -p "$XVFB_PID" 2>/dev/null >&2 || echo "gone" >&2
+  echo "--- binaries ---" >&2
+  command -v Xvfb xdpyinfo xvfb-run >&2 2>&1 || true
+  echo "--- direct start attempt on :77 ---" >&2
+  timeout 10 Xvfb :77 -screen 0 640x480x24 -nolisten tcp >&2 2>&1 &
+  sleep 2
+  xdpyinfo -display :77 >/dev/null 2>&1 && echo ":77 works" >&2 || echo ":77 also fails" >&2
+  pkill -f "Xvfb :77" 2>/dev/null || true
   exit 1
 fi
 

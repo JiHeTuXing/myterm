@@ -244,8 +244,9 @@ fn watch(beat: Arc<Heartbeat>) {
             Decision::Report => {
                 reported = true;
                 let uptime = started.elapsed();
+                let refused = recovery::loop_guard();
                 let path = bounded(IO_LIMIT, move || {
-                    write_report(uptime, class, probe_result)
+                    write_report_with(uptime, class, probe_result, refused)
                 })
                 .flatten();
                 match path {
@@ -297,7 +298,7 @@ fn watch(beat: Arc<Heartbeat>) {
                 // user out of the recovery that never happened.
                 let uptime = started.elapsed();
                 let report_path = bounded(IO_LIMIT, move || {
-                    write_report(uptime, class, probe_result)
+                    write_report_with(uptime, class, probe_result, false)
                 })
                 .flatten();
                 let report_for_file = report_path.clone();
@@ -777,10 +778,17 @@ pub(crate) fn report_dir() -> std::path::PathBuf {
 ///
 /// Every section is best-effort: `/proc` entries can vanish between listing and
 /// reading, and a permission problem on one file must not lose the others.
-fn write_report(
+/// The report, with the restart decision spelled out.
+///
+/// `loop_guard` matters to whoever reads this: when a restart was refused
+/// because too many have already happened, the window will stay frozen, and
+/// the report is the only place that can say so - the UI it belongs to is the
+/// thing that is not drawing.
+fn write_report_with(
     uptime: Duration,
     class: Class,
     probe: Option<bool>,
+    loop_guard: bool,
 ) -> Option<std::path::PathBuf> {
     let dir = report_dir();
     std::fs::create_dir_all(&dir).ok()?;
@@ -821,6 +829,16 @@ fn write_report(
             None => "not tried",
         },
     );
+    if loop_guard {
+        let _ = writeln!(
+            file,
+            "\nA restart was NOT attempted: {} automatic restarts have already happened in\n\
+             the last {} minutes, so the limit is reached. The window will stay frozen\n\
+             until you close it by hand. Send this report and the one before it.\n",
+            recovery::RESTART_LIMIT,
+            recovery::RESTART_WINDOW.as_secs() / 60,
+        );
+    }
 
     // Which thread is the UI one. On Linux the main thread is the process id.
     let _ = writeln!(file, "\n== threads ==");
@@ -1777,6 +1795,32 @@ mod tests {
         assert_eq!(classify_syscall("???", |_| false).class, Class::Unknown);
     }
 
+    /// A refusal is explained in the report, because the window cannot be.
+    ///
+    /// When the restart limit is reached the window stays frozen; the report
+    /// is the only place that can say why nothing happened.
+    #[test]
+    fn a_refused_restart_is_explained_in_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: this test owns the variable for its duration.
+        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        let report = write_report_with(
+            Duration::from_secs(30),
+            Class::WaitingOnX { fd: Some(3), confirmed: true },
+            Some(true),
+            true,
+        )
+        .expect("a report");
+        unsafe { std::env::remove_var("MYTERM_HOME") };
+
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            text.contains("A restart was NOT attempted"),
+            "a refused restart must be explained: {text}"
+        );
+        assert!(text.contains("close it by hand"));
+    }
+
     /// The report lands under `MYTERM_HOME` when the environment names one, so
     /// a test run does not write into the user's data directory.
     #[test]
@@ -1785,10 +1829,11 @@ mod tests {
         // SAFETY: this test is the only one touching this variable, and the
         // default test harness runs it on its own thread.
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
-        let report = write_report(
+        let report = write_report_with(
             Duration::from_secs(11),
             Class::WaitingOnX { fd: Some(3), confirmed: false },
             Some(false),
+            false,
         )
         .expect("a report");
         unsafe { std::env::remove_var("MYTERM_HOME") };

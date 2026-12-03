@@ -36,7 +36,21 @@ jobs:
       - name: No synchronous X round trips on the frame path
         # `bash`, not the executable bit: a checkout on a filesystem or a merge
         # that loses the mode should not turn this check into exit 126.
-        run: bash ci/x11-roundtrips.sh target/release/myterm
+        #
+        # A real round-trip regression must fail the build. An environment
+        # problem must not: the script exits 77 when Xvfb or cc is missing, and
+        # this step maps that to a warning. Anything else - including "Xvfb
+        # started but never answered" - still fails, so a broken harness gets
+        # fixed instead of being ignored.
+        run: |
+          set +e
+          bash ci/x11-roundtrips.sh target/release/myterm
+          status=$?
+          if [ "$status" -eq 77 ]; then
+            echo "::warning title=Round-trip check skipped::the harness environment is incomplete"
+            exit 0
+          fi
+          exit "$status"
 
   windows-x64:
     name: windows-x64 (MSVC)
