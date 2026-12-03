@@ -37,7 +37,24 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
-DISPLAY_NUM=":${XVFB_DISPLAY_NUM:-98}"
+# Pick a display nothing is using. A runner can have leftovers in /tmp, and a
+# fixed number then fails with "server is already active" long before the
+# application is involved.
+pick_display() {
+  for candidate in ${XVFB_DISPLAY_NUM:-} 98 99 97 96 95 94 93 92 91 90; do
+    [ -n "$candidate" ] || continue
+    case "$candidate" in :*) num="$candidate" ;; *) num=":$candidate" ;; esac
+    if [ ! -e "/tmp/.X${num#:}-lock" ] && ! xdpyinfo -display "$num" >/dev/null 2>&1; then
+      echo "$num"
+      return 0
+    fi
+  done
+  return 1
+}
+DISPLAY_NUM="$(pick_display)" || {
+  echo "no free X display for the round-trip check" >&2
+  exit 1
+}
 XVFB_PID=""
 APP_PID=""
 
@@ -53,13 +70,19 @@ cc -O1 -shared -fPIC -o "$WORK/xcount.so" "$HERE/xcount.c" -ldl -lpthread
 # A private, isolated display: never the user's desktop.
 Xvfb "$DISPLAY_NUM" -screen 0 1280x800x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
 XVFB_PID=$!
-for _ in $(seq 1 50); do
+# 0.25 s x 240 = a minute. A cold GitHub runner took longer than the ten
+# seconds this used to allow, and the check read that as "Xvfb is broken".
+for _ in $(seq 1 240); do
   if xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then break; fi
-  sleep 0.2
+  if ! kill -0 "$XVFB_PID" 2>/dev/null; then break; fi
+  sleep 0.25
 done
 if ! xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1; then
   echo "Xvfb did not come up on $DISPLAY_NUM" >&2
+  echo "--- xvfb.log ---" >&2
   cat "$WORK/xvfb.log" >&2 || true
+  echo "--- /tmp/.X*-lock ---" >&2
+  ls -l /tmp/.X*-lock 2>/dev/null >&2 || true
   exit 1
 fi
 

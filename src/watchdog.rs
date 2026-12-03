@@ -28,7 +28,7 @@
 //! that would lose the session for a stall that may finish on its own.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -691,7 +691,11 @@ pub(crate) fn probe_x_server() -> bool {
     let spawned = std::thread::Builder::new()
         .name("myterm-x-probe".into())
         .spawn(move || {
-            let result = probe_x_server_inner(&display);
+            // The flag is cleared even if the probe panics. Leaving it set
+            // would make every later probe answer "did not answer" without
+            // trying, which reads as a permanent server-wide stall.
+            let result = std::panic::catch_unwind(|| probe_x_server_inner(&display))
+                .unwrap_or(false);
             PROBE_RUNNING.store(false, Ordering::SeqCst);
             let _ = tx.send(result);
         });
@@ -782,7 +786,12 @@ fn write_report(
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = file_stamp();
     let path = dir.join(format!("stall-{stamp}.txt"));
-    let mut file = std::fs::File::create(&path).ok()?;
+    // Written beside the target and renamed into place. The report is produced
+    // on a deadline-bounded helper thread, so a restart can outlive this write;
+    // a reader must then find either the whole file or nothing, never half of
+    // one that looks complete.
+    let staged = dir.join(format!(".stall-{stamp}.part"));
+    let mut file = std::fs::File::create(&staged).ok()?;
 
     let pid = std::process::id();
     let _ = writeln!(
@@ -988,6 +997,8 @@ fn write_report(
          it maps the stack above to file and line.\n"
     );
     file.flush().ok()?;
+    drop(file);
+    std::fs::rename(&staged, &path).ok()?;
     Some(path)
 }
 
@@ -1293,7 +1304,13 @@ const STACK_DEPTH: usize = 64;
 /// fine in practice but the result is copied here, and the signal handler
 /// only ever writes into these.
 #[cfg(target_os = "linux")]
-static mut STACK_PC: [usize; STACK_DEPTH] = [0; STACK_DEPTH];
+/// Frames written by the signal handler.
+///
+/// Atomics rather than `static mut`: the writer runs in a signal handler on
+/// another thread while the watchdog reads this, which is exactly the sharing
+/// `static mut` cannot express. `STACK_LEN` is published last, so a non-zero
+/// length always means a complete frame list.
+static STACK_PC: [AtomicUsize; STACK_DEPTH] = [const { AtomicUsize::new(0) }; STACK_DEPTH];
 #[cfg(target_os = "linux")]
 static STACK_LEN: AtomicU64 = AtomicU64::new(0);
 static STACK_READY: AtomicBool = AtomicBool::new(false);
@@ -1328,13 +1345,22 @@ pub fn install_stack_probe() {
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" fn stack_signal(_signal: libc::c_int) {
+    // `backtrace` is not strictly async-signal-safe: the first call in a
+    // process loads the unwinder and may allocate. `install_stack_probe` calls
+    // it once at startup for exactly that reason, so the one in this handler
+    // reuses an already-loaded unwinder. That is a deliberate, documented
+    // trade: the alternative is having no userspace stack at all in the one
+    // report that matters. It runs in a thread that is already parked, and a
+    // second fault here would only lose the stack, not the process.
     let mut frames = [std::ptr::null_mut::<libc::c_void>(); STACK_DEPTH];
     let count = libc::backtrace(frames.as_mut_ptr(), STACK_DEPTH as libc::c_int);
     let count = count.max(0) as usize;
     for (index, frame) in frames.iter().take(count).enumerate() {
-        core::ptr::write_volatile(&raw mut STACK_PC[index], *frame as usize);
+        STACK_PC[index].store(*frame as usize, Ordering::Release);
     }
-    STACK_LEN.store(count as u64, Ordering::SeqCst);
+    // Release: every frame above must be visible before the length that
+    // announces them. The reader pairs with an acquire load.
+    STACK_LEN.store(count as u64, Ordering::Release);
 }
 
 /// Ask the main thread for its stack and return the raw return addresses.
@@ -1353,14 +1379,18 @@ fn capture_main_thread_stack() -> Option<Vec<usize>> {
         // The handler runs in the parked thread the moment it is scheduled;
         // a second is far more than enough for a thread that is runnable.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while STACK_LEN.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        while STACK_LEN.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let count = STACK_LEN.load(Ordering::SeqCst) as usize;
+        let count = STACK_LEN.load(Ordering::Acquire) as usize;
         if count == 0 {
             return None;
         }
-        Some((0..count).map(|index| STACK_PC[index]).collect())
+        Some(
+            (0..count.min(STACK_DEPTH))
+                .map(|index| STACK_PC[index].load(Ordering::Acquire))
+                .collect(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
