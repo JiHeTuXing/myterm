@@ -88,12 +88,16 @@ fn watch(beat: Arc<Heartbeat>) {
     let mut seen = beat.frames();
     let mut since = Instant::now();
     let mut reported = false;
+    // The main thread's last observed syscall, so a thread parked in one place
+    // can be told from one that is merely between frames.
+    let mut last_syscall: Option<i64> = None;
     loop {
         std::thread::sleep(POLL);
         let now = beat.frames();
         if now != seen {
             seen = now;
             since = Instant::now();
+            last_syscall = None;
             // The UI came back. If it had stalled before, say so once: a hang
             // that recovers on its own is still a bug worth knowing about.
             if reported {
@@ -109,7 +113,7 @@ fn watch(beat: Arc<Heartbeat>) {
         // that is not a stall: the UI thread is sitting in its event loop
         // waiting for input, exactly as it should be. Only report when the main
         // thread is stuck somewhere it cannot come back from.
-        if !looks_stuck() {
+        if !looks_stuck(&mut last_syscall) {
             since = Instant::now();
             continue;
         }
@@ -148,7 +152,23 @@ fn watch(beat: Arc<Heartbeat>) {
 /// difference is that the event loop is woken by input while a lost X reply is
 /// not. Anything else, or a thread that is not in a syscall at all, means the
 /// UI is doing work it has not finished, which after ten seconds is a stall.
-fn looks_stuck() -> bool {
+/// Whether the main thread looks frozen rather than merely idle.
+///
+/// Two conditions, both required:
+///
+/// 1. It is in the same syscall it was in on the previous check. A thread
+///    cycling through frames enters and leaves syscalls constantly, so an
+///    unchanged number over the whole window means it is parked.
+/// 2. That syscall is not the event loop's.
+///
+/// The second test is the important one and it is deliberately *not* an
+/// allow-list of "good" syscalls: a healthy thread also sits in `futex` behind
+/// a contended mutex, in `clock_nanosleep`, in `read` on the X socket while a
+/// reply is in flight, and so on. What separates a freeze from all of those is
+/// that a freeze never comes back. So the check compares against the previous
+/// observation - a thread stuck in a blocking `read` on the X socket stays
+/// there, while a thread that is merely waiting moves on.
+fn looks_stuck(previous: &mut Option<i64>) -> bool {
     let Ok(line) = std::fs::read_to_string("/proc/self/syscall") else {
         // No procfs: fall back to reporting, since a silent hang is the thing
         // worth catching and a false report costs only a file.
@@ -160,22 +180,27 @@ fn looks_stuck() -> bool {
     let Ok(number) = number.parse::<i64>() else {
         return true;
     };
-    !is_event_loop(number)
+    let unchanged = *previous == Some(number);
+    *previous = Some(number);
+    // Parked in the same place, and not where a healthy idle window sits.
+    unchanged && !is_event_loop(number)
 }
 
-/// Whether `number` is the syscall a healthy UI thread sits in.
+/// Whether `number` is a syscall a healthy UI thread waits in.
 ///
 /// The numbers differ by architecture, and this program ships on both:
-///   x86_64:  `epoll_wait` = 232, `poll` = 7
-///   aarch64: `epoll_pwait` = 22, `ppoll` = 72
-/// (aarch64 has no plain `poll`; glibc maps it onto `ppoll`.) Any other
-/// architecture answers "not the event loop", which errs towards writing a
-/// report rather than towards silence.
+///   x86_64:  `poll` = 7, `epoll_wait` = 232
+///   aarch64: `epoll_pwait` = 22, `ppoll` = 73, `pselect6` = 72
+/// (aarch64 has no plain `poll`; glibc maps it onto `ppoll`.)
+///
+/// `epoll_pwait2` (441 on both) is included because a 5.11+ kernel uses it when
+/// the timeout does not fit a `c_int`. Any other architecture answers "not the
+/// event loop", which errs towards writing a report rather than towards silence.
 fn is_event_loop(number: i64) -> bool {
     #[cfg(target_arch = "x86_64")]
-    return matches!(number, 7 | 232);
+    return matches!(number, 7 | 232 | 441);
     #[cfg(target_arch = "aarch64")]
-    return matches!(number, 22 | 72);
+    return matches!(number, 22 | 72 | 73 | 441);
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     false
 }
@@ -326,29 +351,52 @@ mod tests {
     }
 
     /// The event loop's syscall numbers are recognised on both architectures
-    /// this ships on, and anything else counts as stuck.
+    /// this ships on, and a blocking read is not one of them.
     ///
-    /// The numbers are not the same: aarch64 has `epoll_pwait` = 22 and
-    /// `ppoll` = 72, while x86_64 has `epoll_wait` = 232 and `poll` = 7. A
-    /// whitelist written for one architecture read a healthy idle window as a
-    /// hang on the other, which would have written a report every two minutes
-    /// on the target machines.
+    /// The numbers are not the same, and getting them wrong is silent: a
+    /// whitelist written for one architecture reads a healthy idle window as a
+    /// hang on the other, which would write a report every two seconds forever.
+    ///
+    /// aarch64: `epoll_pwait` = 22, `pselect6` = 72, `ppoll` = **73**. The
+    /// first version of this table said `ppoll` = 72, which is `pselect6` -
+    /// verified against `asm-generic/unistd.h:228-231`.
     #[test]
     fn the_event_loop_syscall_is_architecture_aware() {
+        // Both architectures share these two, so they can be asserted anywhere.
+        assert!(is_event_loop(441), "epoll_pwait2 is the event loop on a Linux 5.11+ kernel");
+
         #[cfg(target_arch = "x86_64")]
         for number in [7i64, 232] {
             assert!(is_event_loop(number), "{number} is the event loop on x86_64");
         }
         #[cfg(target_arch = "aarch64")]
-        for number in [22i64, 72] {
-            assert!(is_event_loop(number), "{number} is the event loop on aarch64");
+        for number in [22i64, 72, 73] {
+            assert!(is_event_loop(number), "{number} is an event-loop wait on aarch64");
         }
-        // A blocking read on a socket or a lost X reply is not the event loop.
-        for number in [0i64, 1, 61, 202] {
+        // `read` on a socket, `futex`, `clock_nanosleep`: healthy too, but not
+        // the event loop - the unchanged-syscall test is what clears those.
+        for number in [0i64, 1, 61, 63, 98, 115, 202] {
             assert!(!is_event_loop(number), "{number} is not the event loop");
         }
-        // And this test thread, whatever it is doing, is not the UI's loop.
-        assert!(looks_stuck());
+    }
+
+    /// A thread that stays in one non-event-loop syscall is stuck; one that
+    /// moves on is not.
+    ///
+    /// The previous-syscall comparison is what makes a `read` on the X socket
+    /// reportable while the same call made mid-frame is not.
+    #[test]
+    fn a_parked_thread_is_told_from_a_busy_one() {
+        let mut previous = None;
+        // First observation establishes a baseline and never reports.
+        let first = looks_stuck(&mut previous);
+        assert!(!first, "one observation cannot prove a thread is parked");
+        // The same syscall again, and it is not the event loop: stuck.
+        let second = looks_stuck(&mut previous);
+        assert!(second, "the same non-event-loop syscall twice means parked");
+        // A fresh baseline after the heartbeat moved starts over.
+        previous = None;
+        assert!(!looks_stuck(&mut previous));
     }
 
     /// The report lands under `MYTERM_HOME` when the environment names one, so

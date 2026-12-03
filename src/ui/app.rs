@@ -5715,15 +5715,25 @@ fn timestamp_for_filename() -> String {
 fn local_offset_seconds() -> i64 {
     #[cfg(unix)]
     {
-        if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let text = text.trim();
-            if text.len() == 5 {
-                let sign = if text.starts_with('-') { -1 } else { 1 };
-                let hours: i64 = text[1..3].parse().unwrap_or(0);
-                let minutes: i64 = text[3..5].parse().unwrap_or(0);
-                return sign * (hours * 3600 + minutes * 60);
-            }
+        // `localtime_r` instead of spawning `date`: this runs on the UI thread
+        // (the export names its file after the clock), and a fork+exec in a
+        // process with a render thread and a tokio runtime can stall on a lock
+        // the child inherits. glibc already carries the timezone data, so the
+        // C call is both cheaper and free of that hazard.
+        //
+        // The struct only fills the fields glibc declares before `tm_gmtoff`,
+        // so a zeroed buffer of the right size is enough - the platform's own
+        // definition is larger, and writing past our copy would be the bug.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: `now` is a valid time_t and `tm` is a live, aligned `libc::tm`
+        // for the duration of the call, which is what `localtime_r` requires.
+        let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
+        if ok {
+            return tm.tm_gmtoff as i64;
         }
         0
     }
