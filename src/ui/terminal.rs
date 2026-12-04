@@ -75,6 +75,12 @@ pub struct State {
     /// Ask the grid for the keyboard as soon as it is drawn again, used to
     /// hand focus back after the right-click menu ate the click.
     pub want_focus: bool,
+    /// Fractional wheel points waiting to become a zoom notch.
+    ///
+    /// `Line` events are already notches; `Point` events from a touchpad are
+    /// many small deltas, and treating each one as a full notch made Ctrl+wheel
+    /// race from 14 to 35 points in one flick.
+    wheel_points: f32,
     /// Focus once the shell, rather than just authentication, is ready.
     connected_focus: bool,
     /// The id the grid's own response was given on the last frame, so the
@@ -145,6 +151,7 @@ impl Default for State {
             reported_button: None,
             last_cell: None,
             want_focus: false,
+            wheel_points: 0.0,
             connected_focus: false,
             focused_id: None,
             ime: Composition::default(),
@@ -162,6 +169,22 @@ impl Default for State {
             show_marks: false,
         }
     }
+}
+
+/// A physical wheel notch in egui's `Point` units.
+///
+/// `Line` events are one notch each; touchpads send many small `Point` deltas
+/// for one gesture. Accumulating them keeps Ctrl+wheel from racing.
+const WHEEL_POINTS_PER_NOTCH: f32 = 50.0;
+
+/// Turn accumulated wheel points into whole zoom notches.
+fn wheel_notches(accumulator: &mut f32, points: f32) -> i32 {
+    *accumulator += points;
+    let notches = (*accumulator / WHEEL_POINTS_PER_NOTCH).trunc() as i32;
+    if notches != 0 {
+        *accumulator -= notches as f32 * WHEEL_POINTS_PER_NOTCH;
+    }
+    notches
 }
 
 /// Colours and metrics for one frame.
@@ -1324,14 +1347,20 @@ pub fn show(
         // scroll delta is exactly zero, and a terminal asking for it saw nothing
         // at all. Ctrl+wheel was reported dead for that reason. The raw events
         // are still in `i.events`, so the notches are counted there.
-        let (notches, ctrl) = ui.input(|i| {
-            let mut notches = 0i32;
+        let (line_notches, points, ctrl) = ui.input(|i| {
+            let mut line_notches = 0i32;
+            let mut points = 0.0f32;
             for event in &i.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    notches += delta.y.signum() as i32;
+                if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                    match unit {
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                            line_notches += delta.y.signum() as i32;
+                        }
+                        egui::MouseWheelUnit::Point => points += delta.y,
+                    }
                 }
             }
-            (notches, i.modifiers.ctrl)
+            (line_notches, points, i.modifiers.ctrl)
         });
         let scroll = ui.input(|i| i.smooth_scroll_delta).y;
         // Ctrl turns the wheel into a font size control, the gesture every
@@ -1340,9 +1369,10 @@ pub fn show(
         // program in the terminal - vim, tmux and less all bind it - while
         // Ctrl+wheel is already the zoom key everywhere else on the desktop.
         if ctrl {
-            // One point per notch. Inertia would otherwise feed this branch for
-            // several frames and take the font from 14 to 35 points in a flick.
-            out.zoom += notches;
+            // A mouse reports `Line` notches; a touchpad reports many small
+            // `Point` deltas. Count whole notches from the accumulated points
+            // so a flick cannot take the font from 14 to 35 in one gesture.
+            out.zoom += line_notches + wheel_notches(&mut st.wheel_points, points);
         } else if scroll.abs() > 1.0 {
             let lines = (scroll / style.grid.cell.y).trunc() as isize;
             if lines != 0 {
@@ -3988,5 +4018,21 @@ mod tests {
         }
         assert_eq!(bars, 2, "the two rows of blocks were not both painted");
         assert_eq!(words, 1, "the row of letters was not painted");
+    }
+
+    /// A touchpad sends many small point deltas; they must not each become a
+    /// whole font-size step.
+    #[test]
+    fn wheel_points_accumulate_into_whole_notches() {
+        let mut accumulator = 0.0;
+        let mut total = 0;
+        for _ in 0..4 {
+            total += wheel_notches(&mut accumulator, 10.0);
+        }
+        assert_eq!(total, 0, "four tenths of a notch must not zoom at all");
+        total += wheel_notches(&mut accumulator, 10.0);
+        assert_eq!(total, 1, "exactly one notch after fifty points");
+        assert_eq!(wheel_notches(&mut accumulator, 120.0), 2);
+        assert!((accumulator - 20.0).abs() < 0.01, "the remainder was lost");
     }
 }

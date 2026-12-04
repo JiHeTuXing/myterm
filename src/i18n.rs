@@ -353,6 +353,10 @@ fn zh(key: &'static str) -> &'static str {
         "Restored tabs wait for you to connect; nothing is dialled on its own." =>
             "恢复的标签页会等你点击连接，不会自动拨号。",
         "Restarted after the window stopped responding" => "窗口无响应后已重启",
+        "Running without the desktop input method" => "正在不使用桌面输入法的情况下运行",
+        "Input method disabled for this launch" => "本次启动已临时禁用输入法",
+        "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again." =>
+            "输入法没有响应，本次启动已临时禁用它。修复输入法后重启 myterm 即可恢复中文输入。",
         "Reconnect attempts started: {0}" => "已发起重连：{0} 个",
         "No saved password: {0}" => "未保存密码：{0} 个",
         "Tabs not restored: {0}" => "未恢复的标签页：{0} 个",
@@ -578,6 +582,9 @@ fn zh(key: &'static str) -> &'static str {
         "upload failed: {0}" => "上传失败：{0}",
         "download failed: {0}" => "下载失败：{0}",
         "create folder failed: {0}" => "新建文件夹失败：{0}",
+        "rename failed: {0}" => "重命名失败：{0}",
+        "The terminal buffer is unavailable" => "终端缓冲区不可用",
+        "Could not read the terminal buffer: {0}" => "无法读取终端缓冲区：{0}",
         "+{0} more" => "还有 {0} 项",
         "Follow terminal" => "跟随终端",
         "Make the file browser follow the terminal's working directory" => {
@@ -899,6 +906,12 @@ mod tests {
             "Make the file browser follow the terminal's working directory",
             "Dismiss",
             "Restarted after the window stopped responding",
+            "Running without the desktop input method",
+            "Input method disabled for this launch",
+            "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again.",
+            "The terminal buffer is unavailable",
+            "Could not read the terminal buffer: {0}",
+            "rename failed: {0}",
             "Reconnect attempts started: {0}",
             "No saved password: {0}",
             "Tabs not restored: {0}",

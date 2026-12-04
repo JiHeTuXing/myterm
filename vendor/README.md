@@ -93,14 +93,22 @@ back to `TranslateCoordinates` and **no longer unwraps**. The old `.unwrap()`
 panicked the process on a broken connection — during recovery that would replace
 a controlled restart with an abort.
 
-**4. A reply deadline was tried here and removed.** Two versions, both
+**4. `get_xim_servers` was removed.** It was a synchronous
+`GetProperty(_XIM_SERVERS)` on the main connection during `PotentialInputMethods::new`,
+and its result was stored in a field that nothing ever read. `XOpenIM` itself is
+still the XIM call with no deadline; `main` probes it in a child process before
+winit reads `XMODIFIERS`, and the startup guard plus `recovery.rs` cover a
+server that wedges after the probe.
+
+**5. A reply deadline was tried here and removed.** Two versions, both
 reverted (see CONTEXT.md 8.14 for the measurements). `dlsym` cannot find
 libxcb's symbols because x11rb opens the library with `RTLD_LOCAL`, so the
 first version silently did nothing; routing the wait through x11rb's internals
 made window creation hang on a healthy server, and turning timeouts into
 errors made winit's existing `.expect()` calls panic. The actual freeze on
 both test machines happens in Mesa's `swap_buffers`, which this layer never
-sees. `src/recovery.rs` covers the same failure without touching this path.
+sees. `src/recovery.rs` now covers the same failure without touching this path,
+and `ci/x11-sync-calls.sh` prevents a new unguarded call from appearing.
 
 **Removing this:** delete `vendor/winit`, drop the patch entry, rebuild — then
 expect `ci/x11-roundtrips.sh` to fail with three `GetProperty(_NET_WM_STATE)`

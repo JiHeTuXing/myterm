@@ -1,11 +1,10 @@
-use std::ffi::{CStr, CString, IntoStringError};
-use std::os::raw::{c_char, c_ulong, c_ushort};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_ulong, c_ushort};
 use std::sync::{Arc, Mutex};
 use std::{env, fmt, ptr};
 
 use super::super::atoms::*;
-use super::{ffi, util, XConnection, XError};
-use x11rb::protocol::xproto;
+use super::{ffi, XConnection};
 
 static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -143,84 +142,6 @@ impl InputMethodResult {
     }
 }
 
-#[derive(Debug, Clone)]
-enum GetXimServersError {
-    XError(#[allow(dead_code)] XError),
-    GetPropertyError(#[allow(dead_code)] util::GetPropertyError),
-    InvalidUtf8(#[allow(dead_code)] IntoStringError),
-}
-
-impl From<util::GetPropertyError> for GetXimServersError {
-    fn from(error: util::GetPropertyError) -> Self {
-        GetXimServersError::GetPropertyError(error)
-    }
-}
-
-// The root window has a property named XIM_SERVERS, which contains a list of atoms representing
-// the available XIM servers. For instance, if you're using ibus, it would contain an atom named
-// "@server=ibus". It's possible for this property to contain multiple atoms, though presumably
-// rare. Note that we replace "@server=" with "@im=" in order to match the format of locale
-// modifiers, since we don't want a user who's looking at logs to ask "am I supposed to set
-// XMODIFIERS to `@server=ibus`?!?"
-unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXimServersError> {
-    let atoms = xconn.atoms();
-    let servers_atom = atoms[XIM_SERVERS];
-
-    let root = unsafe { (xconn.xlib.XDefaultRootWindow)(xconn.display) };
-
-    let mut atoms: Vec<ffi::Atom> = xconn
-        .get_property::<xproto::Atom>(
-            root as xproto::Window,
-            servers_atom,
-            xproto::Atom::from(xproto::AtomEnum::ATOM),
-        )
-        .map_err(GetXimServersError::GetPropertyError)?
-        .into_iter()
-        .map(|atom| atom as _)
-        .collect::<Vec<_>>();
-
-    // One null slot per atom: `XGetAtomNames` writes exactly that many.
-    //
-    // The status it returns is the part that matters. On failure it leaves the
-    // slots as they were - null - and `CStr::from_ptr(null)` below is then
-    // undefined behaviour, not an error. Reading a null is what turned "this
-    // desktop has no XIM servers" into a crash inside the input-method setup,
-    // at the exact moment the input method was not there.
-    let mut names: Vec<*const c_char> = vec![std::ptr::null(); atoms.len()];
-    let ok = unsafe {
-        (xconn.xlib.XGetAtomNames)(
-            xconn.display,
-            atoms.as_mut_ptr(),
-            atoms.len() as _,
-            names.as_mut_ptr() as _,
-        )
-    };
-    if ok == 0 || names.iter().any(|name| name.is_null()) {
-        // A failed `XGetAtomNames` leaves null slots; draining what was
-        // allocated and reporting "no XIM servers" is the honest answer.
-        unsafe { names.set_len(0) };
-        return Err(GetXimServersError::XError(XError {
-            description: "XGetAtomNames failed".into(),
-            error_code: 0,
-            request_code: 0,
-            minor_code: 0,
-        }));
-    }
-    unsafe { names.set_len(atoms.len()) };
-
-    let mut formatted_names = Vec::with_capacity(names.len());
-    for name in names {
-        let string = unsafe { CStr::from_ptr(name) }
-            .to_owned()
-            .into_string()
-            .map_err(GetXimServersError::InvalidUtf8)?;
-        unsafe { (xconn.xlib.XFree)(name as _) };
-        formatted_names.push(string.replace("@server=", "@im="));
-    }
-    xconn.check_errors().map_err(GetXimServersError::XError)?;
-    Ok(formatted_names)
-}
-
 #[derive(Clone)]
 struct InputMethodName {
     c_string: CString,
@@ -286,13 +207,10 @@ pub(crate) struct PotentialInputMethods {
     // Logging features should be added in the future to allow both audiences to be effectively
     // served.
     fallbacks: [PotentialInputMethod; 2],
-    // For diagnostic purposes, we include the list of XIM servers that the server reports as
-    // being available.
-    _xim_servers: Result<Vec<String>, GetXimServersError>,
 }
 
 impl PotentialInputMethods {
-    pub fn new(xconn: &Arc<XConnection>) -> Self {
+    pub fn new(_xconn: &Arc<XConnection>) -> Self {
         let xmodifiers = env::var("XMODIFIERS").ok().map(PotentialInputMethod::from_string);
         PotentialInputMethods {
             // Since passing "" to XSetLocaleModifiers results in it defaulting to the value of
@@ -312,12 +230,6 @@ impl PotentialInputMethods {
                 // that seems to be equivalent to just using the local input method.
                 PotentialInputMethod::from_str("@im="),
             ],
-            // The XIM_SERVERS property can have surprising values. For instance, when I exited
-            // ibus to run fcitx, it retained the value denoting ibus. Even more surprising is
-            // that the fcitx input method could only be successfully opened using "@im=ibus".
-            // Presumably due to this quirk, it's actually possible to alternate between ibus and
-            // fcitx in a running application.
-            _xim_servers: unsafe { get_xim_servers(xconn) },
         }
     }
 

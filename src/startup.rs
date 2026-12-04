@@ -20,6 +20,13 @@ pub struct Startup {
     /// `recover.toml`; the ordinary args are ignored, because whatever the
     /// frozen window was showing is what has to come back.
     pub recover: bool,
+    /// This launch is the safe-mode retry after the first window did not
+    /// appear. It turns XIM off for this run and tells the user so.
+    pub safe_mode: bool,
+    /// The desktop input method was disabled for this launch: either by the
+    /// setting, by safe mode, or because the startup probe could not get an
+    /// answer from it.
+    pub ime_disabled: bool,
 }
 
 #[derive(Parser, Serialize, Deserialize)]
@@ -65,6 +72,26 @@ pub struct Args {
     /// consumes a file the user did not write.
     #[arg(long, hide = true)]
     recover: bool,
+    /// Retry the window without XIM after the first attempt drew no frame.
+    ///
+    /// Set by the startup guard, never by a user.
+    #[serde(default)]
+    #[arg(long, hide = true)]
+    safe_mode: bool,
+    /// Send SIGUSR1 to a running myterm so its watchdog writes a state dump.
+    ///
+    /// `myterm --dump-state` uses the pid recorded by the single-instance
+    /// lock; `myterm --dump-state 1234` names one explicitly. Hidden from
+    /// `--help` because it is a diagnostic tool, not a way to start a window.
+    #[serde(default)]
+    #[arg(
+        long,
+        hide = true,
+        value_name = "PID",
+        num_args = 0..=1,
+        default_missing_value = "0"
+    )]
+    dump_state: Option<u32>,
 }
 
 impl Args {
@@ -81,6 +108,100 @@ impl Args {
     /// refused.
     pub fn asks_to_connect(&self) -> bool {
         self.session.is_some() || self.host.is_some() || self.hostname.is_some()
+    }
+
+    /// Whether the startup guard asked for a second, XIM-free attempt.
+    pub fn is_safe_mode(&self) -> bool {
+        self.safe_mode
+    }
+
+    /// Whether this launch is a watchdog recovery.
+    pub fn is_recover(&self) -> bool {
+        self.recover
+    }
+
+    /// The pid a `--dump-state` request should signal, if this launch is one.
+    pub fn dump_state_target(&self) -> Option<u32> {
+        self.dump_state
+    }
+
+    /// Ask the desktop input method whether it can open, without putting the
+    /// UI thread's Xlib connection at risk.
+    ///
+    /// `XOpenIM` is the one call on the startup path that can wait for ever:
+    /// when fcitx (or another XIM server) is wedged it parks the caller in
+    /// `ppoll` with no timeout. Doing that on the main connection is exactly
+    /// the 12-04 freeze. The probe therefore runs in a forked child with its
+    /// own `Display`; the parent waits a couple of seconds and kills it. A
+    /// child that cannot finish in time means "do not use XIM this run", and
+    /// `main` clears `XMODIFIERS` before winit ever reads it.
+    ///
+    /// A missing `XMODIFIERS` means no external input method was configured:
+    /// the answer is `true` and there is nothing to disable.
+    #[cfg(target_os = "linux")]
+    pub fn input_method_answers(limit: std::time::Duration) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Instant;
+
+        let Some(modifiers) = std::env::var_os("XMODIFIERS") else {
+            return true;
+        };
+        if modifiers.is_empty() {
+            return true;
+        }
+        let Ok(modifiers) = CString::new(modifiers.as_bytes()) else {
+            return false;
+        };
+        let display = std::env::var_os("DISPLAY").unwrap_or_default();
+        let Ok(display) = CString::new(display.as_bytes()) else {
+            return false;
+        };
+
+        // SAFETY: this runs from `main` before eframe has created a thread.
+        // The child only talks to its own Xlib connection and then `_exit`s;
+        // it never returns into the post-fork image of a threaded program.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            // A probe that cannot be started must not disable a working IME.
+            return true;
+        }
+        if pid == 0 {
+            let code = input_method_probe_child(&display, &modifiers);
+            unsafe { libc::_exit(code) };
+        }
+
+        let deadline = Instant::now() + limit;
+        loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if waited == pid {
+                // Exit code 0: XOpenIM returned and was closed cleanly.
+                return status == 0;
+            }
+            if waited < 0 {
+                // EINTR or a vanished child: try once more on the next tick
+                // unless the deadline has passed.
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                // The child is stuck in XOpenIM or in the X connection.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn input_method_answers(_limit: std::time::Duration) -> bool {
+        true
     }
 
     pub fn into_startup(self, config: &Config) -> Startup {
@@ -147,7 +268,40 @@ impl Args {
             host: None,
             connection,
             recover: self.recover,
+            safe_mode: self.safe_mode,
+            ime_disabled: false,
         }
+    }
+}
+
+/// The child half of [`Args::input_method_answers`].
+///
+/// Runs after `fork`, with its own Xlib display. A return value other than 0
+/// is only diagnostic; the parent treats any non-zero exit as "not usable".
+#[cfg(target_os = "linux")]
+fn input_method_probe_child(display: &std::ffi::CStr, modifiers: &std::ffi::CStr) -> i32 {
+    use std::ptr;
+
+    // SAFETY: the fork happened before eframe created any threads; this
+    // function uses only its own display and exits without unwinding.
+    unsafe {
+        let Ok(xlib) = x11_dl::xlib::Xlib::open() else {
+            return 2;
+        };
+        let display = (xlib.XOpenDisplay)(display.as_ptr());
+        if display.is_null() {
+            return 3;
+        }
+        (xlib.XSetLocaleModifiers)(modifiers.as_ptr());
+        let im = (xlib.XOpenIM)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let code = if im.is_null() {
+            4
+        } else {
+            (xlib.XCloseIM)(im);
+            0
+        };
+        (xlib.XCloseDisplay)(display);
+        code
     }
 }
 
@@ -261,5 +415,22 @@ mod tests {
         ] {
             assert!(Args::try_parse_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn the_safe_retry_and_dump_switches_parse_without_opening_a_window() {
+        let args = Args::try_parse_from(["myterm", "--safe-mode"]).unwrap();
+        assert!(args.is_safe_mode());
+        assert_eq!(args.dump_state_target(), None);
+
+        let args = Args::try_parse_from(["myterm", "--dump-state"]).unwrap();
+        assert_eq!(
+            args.dump_state_target(),
+            Some(0),
+            "a bare --dump-state must mean the pid in the instance lock"
+        );
+
+        let args = Args::try_parse_from(["myterm", "--dump-state", "4321"]).unwrap();
+        assert_eq!(args.dump_state_target(), Some(4321));
     }
 }

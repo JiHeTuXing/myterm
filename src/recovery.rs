@@ -42,6 +42,15 @@ use crate::session_state::{TabState, WindowState};
 /// thing the watchdog does.
 pub const RESTART_AFTER: Duration = Duration::from_secs(20);
 
+/// How long a thread parked in a non-X syscall is given before one restart.
+///
+/// `Blocked` covers Mesa's `swap_buffers` waiting on a fence or a lock,
+/// `futex`, a dead pipe and a stuck syscall. The X connection is not the thing
+/// in the way, so cutting the socket cannot help; the only way out is to
+/// replace the process. Thirty seconds is well past a slow disk or a locked
+/// screen, and the restart is still bounded by [`RESTART_LIMIT`].
+pub const BLOCKED_RESTART_AFTER: Duration = Duration::from_secs(30);
+
 /// At most this many restarts in [`RESTART_WINDOW`]; the next one is refused.
 ///
 /// Without a ceiling a persistent local fault (a bad driver, a display that is
@@ -69,9 +78,10 @@ pub enum Class {
     /// Reports, never restarts - a long paste or a font rebuild looks the same
     /// from outside and killing it would lose the session for nothing.
     Busy,
-    /// Parked in some other syscall (`futex`, `read`, `wait4`, ...). Reports,
-    /// never restarts: this is a lock, a portal call or a dead peer, and the
-    /// X connection is not necessarily the thing in the way.
+    /// Parked in some other syscall (`futex`, `read`, `wait4`, ...). Report
+    /// first; after [`BLOCKED_RESTART_AFTER`] the process gets one restart,
+    /// because a Mesa fence or a lock is just as permanent as an X wait and
+    /// cutting the X socket cannot help it.
     Blocked { syscall: i64 },
     /// `/proc` could not be read, or the thread is between syscalls. Nothing
     /// is concluded.
@@ -145,11 +155,19 @@ pub fn decide(
                 Decision::Report
             }
         }
-        // Waiting on something that is not the X connection: cutting it would
-        // fix nothing, so this is a report only.
-        Class::WaitingOnX { .. } | Class::Busy | Class::Blocked { .. } | Class::Unknown => {
-            Decision::Report
+        // Waiting on something that is not the X connection: cutting the
+        // socket would fix nothing. A short block is a lock, a portal call or
+        // a dead peer and may still finish; one that has lasted past the
+        // longer grace period gets one process restart, because otherwise a
+        // Mesa fence or a futex is a permanent freeze too.
+        Class::Blocked { .. } => {
+            if auto && stalled >= BLOCKED_RESTART_AFTER && !loop_guard {
+                Decision::Restart
+            } else {
+                Decision::Report
+            }
         }
+        Class::WaitingOnX { .. } | Class::Busy | Class::Unknown => Decision::Report,
         Class::EventLoop => Decision::Nothing,
     }
 }
@@ -176,6 +194,11 @@ pub struct RecoveryFile {
     pub at: u64,
     /// The stall report the user can read and send.
     pub report: Option<String>,
+    /// Start the replacement without XIM. An X wait can be the input method,
+    /// and the replacement must not park in `XOpenIM` before it has a window
+    /// (or a watchdog) again.
+    #[serde(default)]
+    pub safe_mode: bool,
     pub active: usize,
     pub tabs: Vec<RecoveryTab>,
 }
@@ -217,6 +240,18 @@ pub fn has_recover_file() -> bool {
     recover_path().is_file()
 }
 
+/// Whether the pending recovery file asks for an XIM-free start.
+///
+/// `main` needs this before eframe exists, while the file itself has to stay
+/// on disk for `App::recover` to consume after the window is created. Reading
+/// it here is a peek, not a take: a corrupt or absent file means "no".
+pub fn requests_safe_mode() -> bool {
+    let Ok(data) = std::fs::read(recover_path()) else {
+        return false;
+    };
+    toml::from_slice::<RecoveryFile>(&data).is_ok_and(|file| file.safe_mode)
+}
+
 /// Write the snapshot for the next process to find. Best effort: a restart
 /// without the file is still better than a frozen window.
 pub fn write_recovery_file(report: Option<&std::path::Path>) -> std::io::Result<()> {
@@ -243,6 +278,7 @@ pub fn write_recovery_file(report: Option<&std::path::Path>) -> std::io::Result<
     let file = RecoveryFile {
         at,
         report: report.map(|path| path.display().to_string()),
+        safe_mode: true,
         active: snapshot.state.active,
         tabs,
     };
@@ -675,17 +711,55 @@ mod tests {
         );
     }
 
-    /// Busy user-space work and other blocking syscalls are reported, never
-    /// killed: a long paste and a dead portal look the same from outside.
+    /// Busy user-space work is only reported: a long paste and a font rebuild
+    /// look the same from outside. A short blocked syscall is also just a
+    /// report; one that outlasts the longer grace period gets a restart.
     #[test]
-    fn busy_and_blocked_are_only_reported() {
-        for class in [Class::Busy, Class::Blocked { syscall: 202 }] {
-            assert_eq!(
-                decide(Duration::from_secs(600), class, false, None, true, false),
-                Decision::Report,
-                "{class:?}"
-            );
-        }
+    fn busy_is_report_only_and_blocked_gets_a_late_restart() {
+        assert_eq!(
+            decide(Duration::from_secs(600), Class::Busy, false, None, true, false),
+            Decision::Report
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(20),
+                Class::Blocked { syscall: 202 },
+                false,
+                None,
+                true,
+                false
+            ),
+            Decision::Report,
+            "a block shorter than the grace period is not a proven freeze"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(31),
+                Class::Blocked { syscall: 202 },
+                false,
+                None,
+                true,
+                false
+            ),
+            Decision::Restart,
+            "a long futex/Mesa wait is just as permanent as an X wait"
+        );
+    }
+
+    /// A blocked wait past the grace period still honours the restart ceiling.
+    #[test]
+    fn a_long_blocked_wait_is_not_restarted_after_the_loop_guard() {
+        assert_eq!(
+            decide(
+                Duration::from_secs(600),
+                Class::Blocked { syscall: 202 },
+                false,
+                None,
+                true,
+                true
+            ),
+            Decision::Report
+        );
     }
 
     /// The loop guard turns a restart into a report even when everything else
@@ -742,6 +816,10 @@ mod tests {
         publish(state, vec![true]);
         write_recovery_file(Some(std::path::Path::new("/tmp/stall-1.txt"))).unwrap();
         assert!(has_recover_file());
+        assert!(
+            requests_safe_mode(),
+            "the replacement must be told to start without XIM"
+        );
 
         let file = take_recovery_file().expect("a recovery file");
         assert_eq!(file.active, 0);
@@ -749,6 +827,7 @@ mod tests {
         assert!(file.tabs[0].live, "the connected tab must reconnect");
         assert_eq!(file.tabs[0].state.session.host, "example.test");
         assert_eq!(file.report.as_deref(), Some("/tmp/stall-1.txt"));
+        assert!(file.safe_mode, "an automatic restart must not park in XOpenIM again");
         assert!(!has_recover_file(), "consumed files must not replay");
 
         unsafe { std::env::remove_var("MYTERM_HOME") };

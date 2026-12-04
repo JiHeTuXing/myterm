@@ -16,6 +16,41 @@ fn main() -> eframe::Result {
     env_logger::init();
     let cli = Args::parse();
 
+    // `myterm --dump-state [PID]` is a diagnostic command, not a window: ask a
+    // running instance's watchdog to write the same report a stall would.
+    // This is the external trigger for the one situation where the UI cannot
+    // be used to ask for anything.
+    if let Some(pid) = cli.dump_state_target() {
+        #[cfg(unix)]
+        {
+            let pid = if pid == 0 {
+                myterm::single_instance::SingleInstance::owner_pid().unwrap_or(0)
+            } else {
+                pid
+            };
+            if pid == 0 {
+                eprintln!(
+                    "[myterm] no running instance was found in this settings directory; \
+                     pass a pid: myterm --dump-state <pid>"
+                );
+            } else {
+                // SAFETY: `kill` only needs a pid and a signal number.
+                let sent = unsafe { libc::kill(pid as i32, libc::SIGUSR1) } == 0;
+                if sent {
+                    eprintln!("[myterm] asked pid {pid} for a state dump");
+                } else {
+                    eprintln!(
+                        "[myterm] could not signal pid {pid}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        eprintln!("[myterm] --dump-state is only supported on Unix");
+        return Ok(());
+    }
+
     // Everything a restart needs, before the window can freeze: the command
     // line to exec, the X IO-error handler that runs it when the watchdog cuts
     // the connection, and the signal handler that lets a stall report carry the
@@ -40,30 +75,38 @@ fn main() -> eframe::Result {
 
     let config = Config::load();
 
-    // `use_input_method = false` means "do not talk to the desktop input
-    // method". winit still makes the built-in local input method available,
-    // which speaks to Xlib only, so fcitx (or whatever is wedged) is never
-    // contacted.
+    // Two independent reasons to turn XIM off before winit reads it:
     //
-    // XIM is the only part of the X stack that can park this process with no
-    // timeout and no cancellation: `XOpenIM` at startup and `XSetICValues` on
-    // every cursor move both block until the input method answers. When fcitx
-    // wedges, so does myterm - and so does every other application talking to
-    // that input method, which is why one application's hang reads as "the
-    // laptop's keyboard died". There is no reliable way to detect a wedged XIM
-    // server from inside the process (a stopped server still owns its
-    // selection, which is all the protocol exposes), so the honest control is
-    // this switch plus the environment override below.
+    // * the setting, or a safe-mode retry;
+    // * the startup probe below, when the desktop input method does not
+    //   answer within its deadline.
     //
-    // Done before the window exists: winit reads XMODIFIERS once, while
-    // building its event loop.
-    if !config.use_input_method && std::env::var_os("MYTERM_KEEP_XIM").is_none() {
+    // `XOpenIM` is the one call on the startup path that can park the process
+    // for ever: when fcitx (or another XIM server) is wedged it waits in
+    // `ppoll` with no timeout. The 12-04 field report ended exactly there.
+    // The probe runs in a child process with its own Xlib display, so a
+    // wedged server costs two seconds and an automatic fallback instead of a
+    // window that never appears. The built-in local input method remains
+    // available; only the external XIM server is skipped.
+    let recovery_safe = cli.is_recover() && myterm::recovery::requests_safe_mode();
+    let safe_mode = cli.is_safe_mode() || recovery_safe;
+    // Safe mode outranks the debugging override: a retry that still talks to
+    // the same wedged server would be pointless.
+    let keep_xim = !safe_mode && std::env::var_os("MYTERM_KEEP_XIM").is_some();
+    let ime_disabled = safe_mode || !config.use_input_method;
+    let mut ime_notice = safe_mode;
+
+    if ime_disabled && !keep_xim {
         // SAFETY: the main thread, before any other thread exists and before
         // winit reads the environment.
         unsafe { std::env::remove_var("XMODIFIERS") };
-        // Said out loud because the effect is invisible: the process simply
-        // behaves as if the desktop had no input method.
-        eprintln!("[myterm] input method disabled by settings; running without XIM");
+        if safe_mode {
+            eprintln!("[myterm] safe mode: running this launch without XIM");
+        } else {
+            // Said out loud because the effect is invisible: the process
+            // simply behaves as if the desktop had no input method.
+            eprintln!("[myterm] input method disabled by settings; running without XIM");
+        }
     }
 
     // One window per settings directory on Unix.
@@ -120,6 +163,34 @@ fn main() -> eframe::Result {
             }
         }
     };
+
+    // A probe that cannot answer must not become a window that never appears.
+    // It is deliberately after the single-instance lock: a second click must
+    // not start a second probe and a second window.
+    if !ime_disabled
+        && !keep_xim
+        && std::env::var_os("XMODIFIERS").is_some()
+        && !myterm::startup::Args::input_method_answers(std::time::Duration::from_secs(2))
+    {
+        // SAFETY: still the only thread; eframe has not been entered.
+        unsafe { std::env::remove_var("XMODIFIERS") };
+        ime_notice = true;
+        eprintln!(
+            "[myterm] the desktop input method did not answer; running without XIM"
+        );
+    }
+
+    // The watchdog inside `App` starts with the first frame. Everything
+    // before that - the X connection, `XOpenIM`, GL context creation - has no
+    // heartbeat, so a hang there was invisible. This guard covers that gap:
+    // after the deadline it writes the same report, then retries once with
+    // XIM off. A safe-mode retry that still cannot draw aborts (leaving a
+    // core) instead of sitting there for ever.
+    myterm::watchdog::arm_startup_guard(safe_mode);
+    let mut startup = cli.into_startup(&config);
+    startup.safe_mode = safe_mode;
+    startup.ime_disabled = ime_notice;
+
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([config.window_width, config.window_height])
         .with_min_inner_size([760.0, 420.0])
@@ -139,8 +210,6 @@ fn main() -> eframe::Result {
         // out - so say so.
         .with_transparent(false)
         .with_icon(app_icon());
-
-    let startup = cli.into_startup(&config);
 
     // glow draws through plain OpenGL, which is what the target machines can
     // actually run. The wgpu backend is not built in: Kylin V10 ships Mesa 20,

@@ -625,7 +625,7 @@ pub struct App {
     deferred_startup: Option<Startup>,
     /// An export waiting for the user to choose a file, holding the text so it
     /// is captured at the moment the menu was used.
-    saving_log: Option<(String, crate::ui::file_dialog::Pending)>,
+    saving_log: Option<SavingLog>,
     storage_error: Option<String>,
     show_transfers: bool,
     /// The send-to-terminals bar, while it is open.
@@ -855,6 +855,22 @@ impl App {
         // consumed here so a later restart cannot replay it.
         if startup.recover {
             app.recover();
+        }
+        // The startup guard can retry without XIM, and the startup probe can
+        // disable it after a wedged input method. Neither is a silent change:
+        // this banner says the launch is safe-mode so the user knows why
+        // Chinese input stopped working.
+        if startup.safe_mode || startup.ime_disabled {
+            if let Some(notice) = app.recovery_notice.as_mut() {
+                notice.safe_mode |= startup.ime_disabled;
+                notice.restarted |= startup.safe_mode;
+            } else {
+                app.recovery_notice = Some(RecoveryNotice {
+                    restarted: startup.safe_mode,
+                    safe_mode: startup.ime_disabled,
+                    ..Default::default()
+                });
+            }
         }
         // A session named on the command line is a request for that session,
         // not for yesterday's window: only an unexplained launch restores.
@@ -1478,6 +1494,8 @@ impl App {
     fn restore_recovery(&mut self, file: crate::recovery::RecoveryFile) {
         let mut notice = RecoveryNotice {
             report: file.report,
+            restarted: true,
+            safe_mode: file.safe_mode,
             ..Default::default()
         };
         let mut live: Vec<bool> = file.tabs.iter().map(|tab| tab.live).collect();
@@ -3042,6 +3060,11 @@ struct RecoveryNotice {
     unrestored: usize,
     not_started: usize,
     report: Option<String>,
+    /// This launch was restarted after a stall (rather than merely started
+    /// without the input method).
+    restarted: bool,
+    /// The desktop input method was disabled for this launch.
+    safe_mode: bool,
 }
 
 impl RecoveryNotice {
@@ -3060,19 +3083,38 @@ impl RecoveryNotice {
                         let dismiss = ui.add(egui::Button::new(tl!("Dismiss")).small());
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             let accent = theme::accent(ui);
-                            ui.add(egui::Label::new(RichText::new(tl!(
-                                "Restarted after the window stopped responding"
-                            )).strong().color(accent)).wrap().selectable(false));
-                            let mut summary = t!("Reconnect attempts started: {0}", self.attempted);
-                            for item in [
-                                (self.no_password > 0).then(|| t!("No saved password: {0}", self.no_password)),
-                                (self.unrestored > 0).then(|| t!("Tabs not restored: {0}", self.unrestored)),
-                                (self.not_started > 0).then(|| t!("Reconnect attempts not started: {0}", self.not_started)),
-                            ].into_iter().flatten() {
-                                summary.push_str(" · ");
-                                summary.push_str(&item);
+                            let title = if self.restarted {
+                                tl!("Restarted after the window stopped responding")
+                            } else {
+                                tl!("Running without the desktop input method")
+                            };
+                            ui.add(egui::Label::new(RichText::new(title).strong().color(accent)).wrap().selectable(false));
+                            if self.safe_mode && self.restarted {
+                                ui.add(egui::Label::new(
+                                    RichText::new(t!("Input method disabled for this launch"))
+                                        .small()
+                                        .color(theme::muted(ui)),
+                                ).wrap().selectable(false));
                             }
-                            ui.add(egui::Label::new(RichText::new(summary).small()).wrap().selectable(false));
+                            if self.restarted {
+                                let mut summary = t!("Reconnect attempts started: {0}", self.attempted);
+                                for item in [
+                                    (self.no_password > 0).then(|| t!("No saved password: {0}", self.no_password)),
+                                    (self.unrestored > 0).then(|| t!("Tabs not restored: {0}", self.unrestored)),
+                                    (self.not_started > 0).then(|| t!("Reconnect attempts not started: {0}", self.not_started)),
+                                ].into_iter().flatten() {
+                                    summary.push_str(" · ");
+                                    summary.push_str(&item);
+                                }
+                                ui.add(egui::Label::new(RichText::new(summary).small()).wrap().selectable(false));
+                            } else {
+                                ui.add(egui::Label::new(
+                                    RichText::new(t!(
+                                        "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again."
+                                    ))
+                                    .small(),
+                                ).wrap().selectable(false));
+                            }
                         });
                         dismiss
                     })
@@ -3091,6 +3133,18 @@ impl RecoveryNotice {
             })
             .inner
     }
+}
+
+/// The text of a log export, captured on a worker while the save dialog is up.
+///
+/// `all_text_stamped` walks the whole scrollback and mutates the vt100
+/// scrollback offset as it goes; doing that on the UI thread held the emulator
+/// lock for hundreds of milliseconds (a second at the maximum history size)
+/// and stopped the SSH reader at the same time.
+struct SavingLog {
+    body: Option<Result<String, String>>,
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    pending: crate::ui::file_dialog::Pending,
 }
 
 /// The screen-lock prompt: what has been typed, and whether it was refused.
@@ -3924,26 +3978,76 @@ impl App {
             sanitize_for_filename(&session_name),
             timestamp_for_filename(),
         );
-        // The dialog runs on a worker thread: on this one it froze the window
-        // until the user answered, and forever on a desktop whose portal was
-        // not answering.
-        self.saving_log = Some((
-            pane.emu.lock().unwrap().all_text_stamped(),
-            crate::ui::file_dialog::Pending::start(crate::ui::file_dialog::Request::Save {
-                title: t!("Export the terminal buffer").to_string(),
-                file_name: name,
-                extension: "log",
-            }),
-        ));
+        // The buffer walk and the dialog both run on workers. `all_text_stamped`
+        // mutates the vt100 scrollback while it reads it; on the UI thread it
+        // held `emu` for the whole walk, stopping the SSH reader as well. The
+        // text is captured at click time, as before.
+        let emu = std::sync::Arc::clone(&pane.emu);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-export".into())
+            .spawn(move || {
+                let body = match emu.lock() {
+                    Ok(mut emu) => Ok(emu.all_text_stamped()),
+                    Err(_) => Err(t!("The terminal buffer is unavailable").to_string()),
+                };
+                let _ = tx.send(body);
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not start the export worker: {err}");
+            self.notice = Some((
+                t!("Could not read the terminal buffer: {0}", err.to_string()).to_string(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        self.saving_log = Some(SavingLog {
+            body: None,
+            rx,
+            pending: crate::ui::file_dialog::Pending::start(
+                crate::ui::file_dialog::Request::Save {
+                    title: t!("Export the terminal buffer").to_string(),
+                    file_name: name,
+                    extension: "log",
+                },
+            ),
+        });
     }
 
-    /// Write the buffer once the export dialog has answered.
+    /// Write the buffer once both the worker and the export dialog have
+    /// answered. Neither is allowed to block the frame.
     fn poll_export_dialog(&mut self) {
-        let Some((body, mut pending)) = self.saving_log.take() else {
+        let Some(mut saving) = self.saving_log.take() else {
             return;
         };
-        match pending.poll() {
-            None => self.saving_log = Some((body, pending)),
+        if saving.body.is_none() {
+            match saving.rx.try_recv() {
+                Ok(body) => saving.body = Some(body),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.saving_log = Some(saving);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    saving.body = Some(Err(t!("The terminal buffer is unavailable").to_string()));
+                }
+            }
+        }
+        let Some(result) = saving.body.take() else {
+            self.saving_log = Some(saving);
+            return;
+        };
+        let body = match result {
+            Ok(body) => body,
+            Err(err) => {
+                self.notice = Some((err, std::time::Instant::now()));
+                return;
+            }
+        };
+        match saving.pending.poll() {
+            None => {
+                saving.body = Some(Ok(body));
+                self.saving_log = Some(saving);
+            }
             Some(crate::ui::file_dialog::Answer::Save(path)) => {
                 match std::fs::write(&path, body.as_bytes()) {
                     Ok(()) => {
@@ -4510,7 +4614,13 @@ impl App {
                     ui.separator();
                     if ui.button(tl!("Open settings folder")).clicked() {
                         let dir = crate::config::store_dir();
-                        let _ = std::fs::create_dir_all(&dir);
+                        let create = dir.clone();
+                        // A config directory is usually local and fast, but a
+                        // home on a hung network mount must not freeze the
+                        // menu that asked for it.
+                        std::thread::spawn(move || {
+                            let _ = std::fs::create_dir_all(&create);
+                        });
                         open_in_file_manager(&dir);
                         ui.close();
                     }

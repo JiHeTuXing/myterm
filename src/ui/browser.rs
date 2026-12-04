@@ -203,6 +203,17 @@ enum Loaded {
         generation: u64,
         entries: Vec<LocalEntry>,
     },
+    /// A path typed into the local address bar, checked off-thread.
+    LocalDir { path: PathBuf, is_dir: bool },
+    /// A local filesystem action failed on its worker.
+    LocalError(String),
+    /// A dropped path and the answer to "is this a folder?".
+    DropUpload {
+        conn: Connection,
+        queue: Queue,
+        path: PathBuf,
+        is_dir: bool,
+    },
     /// A delete, a rename or a folder created out of sight: read it again.
     Changed,
 }
@@ -711,6 +722,24 @@ impl Browser {
         self.refresh_local();
     }
 
+    /// Check a typed local path on a worker before walking into it.
+    fn check_local_path(&mut self, path: PathBuf) {
+        let tx = self.tx.clone();
+        let answer = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-local-path".into())
+            .spawn(move || {
+                let is_dir = answer.is_dir();
+                let _ = tx.send(Loaded::LocalDir {
+                    path: answer,
+                    is_dir,
+                });
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not check the local path: {err}");
+        }
+    }
+
     /// Walk the local history; `-1` is Back, `1` is Forward.
     fn step_local(&mut self, delta: isize) {
         let Some(next) = self.local_history_pos.checked_add_signed(delta) else {
@@ -722,6 +751,65 @@ impl Browser {
         self.local_history_pos = next;
         self.local_path = self.local_history[next].clone();
         self.refresh_local();
+    }
+
+    /// Create a folder on a worker and re-read the pane when it lands.
+    fn create_local_folder(&mut self, name: String) {
+        self.local_generation = self.local_generation.wrapping_add(1);
+        let generation = self.local_generation;
+        let path = self.local_path.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-local-mkdir".into())
+            .spawn(move || {
+                let result = std::fs::create_dir(path.join(&name));
+                let message = match result {
+                    Ok(()) => Loaded::Local {
+                        path: path.clone(),
+                        generation,
+                        entries: read_dir(&path),
+                    },
+                    Err(err) => Loaded::LocalError(
+                        t!("create folder failed: {0}", err.to_string()).to_string(),
+                    ),
+                };
+                let _ = tx.send(message);
+            });
+        if let Err(err) = spawned {
+            self.error = Some(t!("create folder failed: {0}", err.to_string()).to_string());
+        }
+    }
+
+    /// Rename a local entry on a worker and re-read the pane when it lands.
+    fn rename_local(&mut self, from: String, name: String) {
+        let from = PathBuf::from(from);
+        let Some(parent) = from.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let target = parent.join(&name);
+        self.local_generation = self.local_generation.wrapping_add(1);
+        let generation = self.local_generation;
+        let path = self.local_path.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-local-rename".into())
+            .spawn(move || {
+                let result = std::fs::rename(&from, &target);
+                let message = match result {
+                    Ok(()) => Loaded::Local {
+                        path: path.clone(),
+                        generation,
+                        entries: read_dir(&path),
+                    },
+                    Err(err) => Loaded::LocalError(
+                        t!("rename failed: {0}", err.to_string()).to_string(),
+                    ),
+                };
+                let _ = tx.send(message);
+            });
+        if let Err(err) = spawned {
+            self.error = Some(t!("rename failed: {0}", err.to_string()).to_string());
+        }
     }
 
     /// Re-read the local pane.
@@ -817,6 +905,21 @@ impl Browser {
                         self.local = entries;
                     }
                 }
+                Loaded::LocalDir { path, is_dir } => {
+                    if is_dir {
+                        self.open_local(path);
+                    } else {
+                        self.error = Some(t!("not a folder: {0}", path.display().to_string()));
+                        self.local_buffer = self.local_path.to_string_lossy().into_owned();
+                    }
+                }
+                Loaded::LocalError(err) => self.error = Some(err),
+                Loaded::DropUpload {
+                    conn,
+                    queue,
+                    path,
+                    is_dir,
+                } => self.upload_path(&conn, &queue, path, is_dir),
                 Loaded::Changed => self.dirty_remote = true,
             }
         }
@@ -887,12 +990,30 @@ impl Browser {
     /// it, and dropping it silently because the browser happened to be closed
     /// is the kind of thing that makes a program feel broken.
     pub fn upload_dropped(&mut self, conn: &Connection, queue: &Queue, path: PathBuf) {
-        self.upload_path(conn, queue, path);
+        // `is_dir` is a filesystem call and can block on a dead NFS mount. The
+        // answer comes back as `Loaded::DropUpload` on a later frame.
+        let conn = conn.clone();
+        let queue = queue.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-drop-check".into())
+            .spawn(move || {
+                let is_dir = path.is_dir();
+                let _ = tx.send(Loaded::DropUpload {
+                    conn,
+                    queue,
+                    path,
+                    is_dir,
+                });
+            });
+        if let Err(err) = spawned {
+            log::warn!("could not check the dropped path: {err}");
+        }
     }
 
-    fn upload_path(&mut self, conn: &Connection, queue: &Queue, path: PathBuf) {
+    fn upload_path(&mut self, conn: &Connection, queue: &Queue, path: PathBuf, is_dir: bool) {
         let into = self.path.clone();
-        if path.is_dir() {
+        if is_dir {
             for job in queue.upload_files(conn.clone(), path, into, true) {
                 self.track(job);
             }
@@ -1040,7 +1161,7 @@ impl Browser {
         if let Some((conn, mut pending)) = self.uploading.take() {
             match pending.poll() {
                 None => self.uploading = Some((conn, pending)),
-                Some(Answer::File(path)) => self.upload_path(&conn, queue, path),
+                Some(Answer::File(path)) => self.upload_path(&conn, queue, path, false),
                 Some(_) => {}
             }
         }
@@ -1525,7 +1646,7 @@ impl Browser {
         if local.upload {
             if let Some(conn) = conn {
                 for entry in self.selected_local_entries() {
-                    self.upload_path(conn, queue, entry.path);
+                    self.upload_path(conn, queue, entry.path, entry.is_dir);
                 }
             }
         }
@@ -1558,7 +1679,7 @@ impl Browser {
         if !dropped.is_empty() {
             if let Some(conn) = conn {
                 for path in dropped {
-                    self.upload_path(conn, queue, path);
+                    self.upload_dropped(conn, queue, path);
                 }
             }
         }
@@ -1742,13 +1863,13 @@ impl Browser {
                 }
                 RowAction::Go => {
                     let raw = self.local_buffer.trim().to_string();
-                    let candidate = PathBuf::from(&raw);
-                    if candidate.is_dir() {
-                        self.open_local(candidate);
-                    } else if raw.is_empty() {
+                    if raw.is_empty() {
                         self.local_buffer = self.local_path.to_string_lossy().into_owned();
                     } else {
-                        self.error = Some(t!("not a folder: {0}", raw));
+                        // `is_dir` is a filesystem call; a dead NFS mount must
+                        // not park the frame. The answer arrives as
+                        // `Loaded::LocalDir`.
+                        self.check_local_path(PathBuf::from(&raw));
                     }
                 }
                 RowAction::None => {}
@@ -2539,10 +2660,7 @@ impl Browser {
         match prompt {
             Prompt::NewFolder { local } => {
                 if local {
-                    if let Err(err) = std::fs::create_dir(self.local_path.join(&name)) {
-                        self.error = Some(t!("create folder failed: {0}", err.to_string()));
-                    }
-                    self.refresh_local();
+                    self.create_local_folder(name);
                 } else if let Some(conn) = conn {
                     let base = self.path.clone();
                     let conn = conn.clone();
@@ -2565,11 +2683,7 @@ impl Browser {
             }
             Prompt::Rename { path, local } => {
                 if local {
-                    let from = PathBuf::from(&path);
-                    if let Some(parent) = from.parent() {
-                        let _ = std::fs::rename(&from, parent.join(&name));
-                        self.refresh_local();
-                    }
+                    self.rename_local(path, name);
                 } else if let Some(conn) = conn {
                     let target = remote_join(&crate::util::remote_parent(&path), &name);
                     let conn = conn.clone();
