@@ -634,6 +634,8 @@ impl Connection {
     /// not following at all.
     pub async fn probe_cwd(&self) -> Option<String> {
         let user = self.username.replace('"', "").replace('\\', "");
+        // `\0` is spelled out through `{:?}` style escaping below: the script
+        // runs under `sh`, where a literal NUL cannot appear in a string.
         let script = format!(
             r#"u="{user}"; me=$$; myppid=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
 best=""; best_t=0
@@ -641,24 +643,22 @@ for d in /proc/[0-9]*; do
   pid=${{d#/proc/}}
   [ "$pid" = "$me" ] && continue
   [ "$pid" = "$myppid" ] && continue
-  cmd=$(tr ' ' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null) || continue
   case "$cmd" in *"sshd: $u@"*) ;; *) continue;; esac
-  # A shell running below that session. The session process itself is `sshd`
-  # and its `cwd` never changes, which is what returned `/` before.
+  # Any live process under that session: while a command runs the shell itself
+  # is gone and the command carries the folder. `sshd`'s own `cwd` never moves,
+  # so the session process is never the answer.
   for s in /proc/[0-9]*; do
     sp=${{s#/proc/}}
     pp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
     [ "$pp" = "$pid" ] || continue
-    sc=$(tr ' ' ' ' < "$s/cmdline" 2>/dev/null) || continue
-    case "$sc" in *sh*) ;; *) continue;; esac
     cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
     case "$cwd" in /*) ;; *) continue;; esac
     t=$(stat -c %Y "$s" 2>/dev/null) || t=0
     if [ "$t" -gt "$best_t" ]; then best_t=$t; best=$cwd; fi
   done
 done
-[ -n "$best" ] && printf '%s
-' "$best"
+[ -n "$best" ] && printf '%s\n' "$best"
 true"#
         );
         let result = self.exec(&script).await.ok()?;
