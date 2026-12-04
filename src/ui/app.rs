@@ -1868,7 +1868,7 @@ impl App {
                 self.runtime.spawn(async move { conn.close().await });
             }
         }
-        self.tabs.remove(index);
+        let closed = self.tabs.remove(index);
         // The confirmation holds an index into `tabs`, and every tab after the
         // one just closed has shifted down. Keeping the old index would close
         // whichever tab is in that slot now, so it is dropped with the tab it
@@ -1893,6 +1893,20 @@ impl App {
             .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.view.want_focus = true;
+        }
+        // Closing the last restorable tab explicitly clears the saved layout.
+        // The timer and exit paths still preserve it during an empty startup.
+        if self.store.config.restore_tabs
+            && Self::is_saved_tab(&closed)
+            && !self.tabs.iter().any(Self::is_saved_tab)
+        {
+            match self.window_state().save_to(self.store.directory()) {
+                Ok(()) => {
+                    self.layout_signature = self.layout_now();
+                    self.layout_saved = Some(std::time::Instant::now());
+                }
+                Err(err) => log::warn!("saving the empty window layout: {err}"),
+            }
         }
     }
 
@@ -2975,7 +2989,7 @@ impl eframe::App for App {
         if self.store.config.restore_tabs {
             let state = self.window_state();
             if !state.tabs.is_empty() {
-                if let Err(err) = state.save() {
+                if let Err(err) = state.save_to(self.store.directory()) {
                     log::warn!("saving the window layout: {err}");
                 }
             }
@@ -4909,7 +4923,6 @@ impl App {
         let mut select = None;
         let mut menu_action = None;
         let mut tab_drag_maximize = false;
-        let mut sidebar_toggle = false;
         egui::Frame::new()
             .fill(surface)
             .inner_margin(Margin {
@@ -4926,22 +4939,14 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            // The session list's own switch: three rules, the
-                            // shape every desktop uses for a sidebar. It acts
-                            // on the tab in front, so a wide session and a
-                            // narrow one can sit side by side.
-                            //
-                            // Only while the list is hidden. When it is open it
-                            // carries the same switch in its own header, where
-                            // the panel it hides is, and a second one in the tab
-                            // strip sat on the wrong side of the window for a
-                            // list docked on the right - the user's complaint.
-                            if !self.sidebar_visible() && theme::ghost(ui, "\u{2261}")
-                                .on_hover_text(t!("Show the session list"))
-                                .clicked()
-                            {
-                                sidebar_toggle = true;
-                            }
+                            // No session-list switch here. It used to appear at
+                            // the start of this row whenever the list was
+                            // hidden, which put it at the far left even for a
+                            // list docked on the right - the user's complaint
+                            // about the rules jumping across the window. The
+                            // switch now lives in the tab's own row, at a fixed
+                            // place next to the dock's, whether either panel is
+                            // open or not.
                             for (index, tab) in self.tabs.iter().enumerate() {
                                 let title = tab.title();
                                 let short = crate::util::truncate_chars(&title, 24);
@@ -5011,9 +5016,6 @@ impl App {
                 theme::hairline(ui);
             });
 
-        if sidebar_toggle {
-            self.toggle_sidebar();
-        }
         if tab_drag_maximize {
             let maximized = caption::is_maximized(ui.ctx());
             ui.ctx()
@@ -5125,6 +5127,66 @@ impl App {
             self.active = 0;
         }
         let index = self.active;
+        // The dock's switch belongs outside the dock.
+        //
+        // It used to be the first button of the browser's own toolbar, so
+        // hiding the dock took the only control that could bring it back: the
+        // panel stayed gone until the next launch. Drawn here, in the tab's
+        // own row, it is on screen whether the dock is open or closed.
+        let dock_kind = self.tabs[index].kind;
+        let has_browser = self.tabs[index].browser.is_some();
+        let dock_shown = self.tabs[index].show_browser;
+        let mut toggle_dock = false;
+        // One row, above every panel, holding the switches for the panels.
+        //
+        // Both used to live inside the panel they hid, so hiding either one
+        // removed the only way back and the panel stayed gone until the next
+        // launch. This row is drawn before the panels and is never hidden.
+        ui.horizontal(|ui| {
+            // The session list's switch, in every layout: a side tab strip,
+            // a hidden list, the welcome screen with no tabs at all.
+            let sessions = self.sidebar_visible();
+            if theme::ghost(ui, "\u{2261}")
+                .on_hover_text(if sessions {
+                    t!("Hide the session list")
+                } else {
+                    t!("Show the session list")
+                })
+                .clicked()
+            {
+                self.toggle_sidebar();
+            }
+            // The dock is the tab itself on an SFTP session - there is no panel
+            // to show or hide - and a local shell has no server to browse, so
+            // the switch only appears on a remote tab that can really open one.
+            // On a local tab it used to draw, press and do nothing.
+            if dock_kind != TabKind::Sftp && self.tabs[index].session.protocol.is_remote() {
+                let (icon, tip) = if dock_shown {
+                    ("\u{2630}", t!("Hide the file browser"))
+                } else {
+                    ("\u{1f4c1}", t!("Show the file browser"))
+                };
+                if theme::ghost(ui, icon)
+                    .on_hover_text(tip)
+                    .on_hover_text(t!("Toggle SFTP browser\tCtrl+Shift+B"))
+                    .clicked()
+                {
+                    toggle_dock = true;
+                }
+                if has_browser && dock_shown
+                    && theme::ghost(ui, "\u{21c4}")
+                        .on_hover_text(t!("Move this panel to the other side"))
+                        .clicked()
+                {
+                    // Where it docks is the other half of the same decision.
+                    self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
+                    self.dirty = true;
+                }
+            }
+        });
+        if toggle_dock {
+            self.toggle_browser_for(index);
+        }
         let show_browser = self.tabs[index].show_browser;
         let kind = self.tabs[index].kind;
         let workspace_conn = self.tabs[index].conn.lock().unwrap().as_ref().cloned();
@@ -5722,8 +5784,6 @@ impl App {
         let mut swap_side = false;
         // Applied after the borrow of `self.tabs` ends, like `follow_change`.
         let mut connect_now = false;
-        // The dock's own collapse button, handled once the borrow has ended.
-        let mut hide_browser = false;
         if let Some(browser) = self.ensure_browser(index) {
             if conn.is_none() {
                 let (muted, accent) = (theme::muted(ui), theme::accent(ui));
@@ -5766,10 +5826,6 @@ impl App {
                 browser.swap_side = false;
                 swap_side = true;
             }
-            if browser.hide_requested {
-                browser.hide_requested = false;
-                hide_browser = true;
-            }
             // Turning follow mode on means "always follow", so it is recorded
             // rather than kept in this pane: the next tab and the next run both
             // start following.
@@ -5795,11 +5851,6 @@ impl App {
         if swap_side {
             self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
             self.dirty = true;
-        }
-        if hide_browser {
-            // `toggle_browser_for` also records the preference, so the panel
-            // does not spring back open on the next frame.
-            self.toggle_browser_for(index);
         }
         if let Some(following) = follow_change {
             // Tabs already open follow along, so the switch means the same
@@ -6981,16 +7032,6 @@ impl App {
     /// session. Five seconds bounds what a hard kill can lose to the last few
     /// seconds of arrangement, which is far less than "everything".
     fn autosave_layout(&mut self, ctx: &Context) {
-        let dir = crate::config::store_dir();
-        self.autosave_layout_into(ctx, &dir);
-    }
-
-    /// The autosave itself, against an explicit directory.
-    ///
-    /// Split from [`Self::autosave_layout`] so a test can drive it without
-    /// touching the user's real layout file, and without setting a
-    /// process-wide environment variable that other tests would see.
-    fn autosave_layout_into(&mut self, ctx: &Context, dir: &std::path::Path) {
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
         if !self.store.config.restore_tabs {
             return;
@@ -7038,7 +7079,7 @@ impl App {
             self.layout_saved = Some(now);
             return;
         }
-        match state.save_to(dir) {
+        match state.save_to(self.store.directory()) {
             Ok(()) => {
                 self.layout_signature = signature;
                 self.layout_saved = Some(now);
@@ -9982,14 +10023,14 @@ mod tests {
         let path = dir.path().join("window.toml");
         // The first call has nothing saved yet, so it writes.
         app.layout_saved = None;
-        app.autosave_layout_into(&ctx, dir.path());
+        app.autosave_layout(&ctx);
         assert!(path.exists(), "the first autosave did not write a layout");
         let first = std::fs::read(&path).unwrap();
 
         // The same window, called again immediately: the interval has not
         // elapsed, so nothing is written - and nothing is *changed*, which is
         // what would be visible to the user.
-        app.autosave_layout_into(&ctx, dir.path());
+        app.autosave_layout(&ctx);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             first,
@@ -10002,12 +10043,137 @@ mod tests {
         seeded.host = "10.0.0.1".into();
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-        app.autosave_layout_into(&ctx, dir.path());
+        app.autosave_layout(&ctx);
         assert_ne!(
             std::fs::read(&path).unwrap(),
             first,
             "a new tab did not reach the layout file"
         );
+    }
+
+    /// The panel switches must not live inside the panels they hide.
+    ///
+    /// Both used to: the dock's switch was the first button of the browser's
+    /// own toolbar, and the session list's was in its own header. Hiding either
+    /// panel therefore removed the only control that could bring it back - the
+    /// dock stayed gone until the next launch, and the list could not be
+    /// reopened once the tab strip stopped drawing its spare switch.
+    ///
+    /// The switches are drawn by `tab_content` before the panels, so the thing
+    /// worth pinning down is that the actions they trigger really work in the
+    /// states a user gets stuck in: a hidden list, a closed dock, and a session
+    /// that never had a dock at all.
+    #[test]
+    fn the_panel_switches_reopen_what_they_hid() {
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
+
+        let draw = |app: &mut super::App| {
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        // The list goes away and comes back through the same action the switch
+        // fires, in every tab-bar position.
+        for position in [
+            crate::config::TabBarPosition::Top,
+            crate::config::TabBarPosition::Side,
+        ] {
+            app.store.config.tab_bar_position = position;
+            app.store.config.show_sidebar = true;
+            app.tabs[0].show_sidebar = true;
+            drag_frames(&mut app, &ctx);
+
+            app.toggle_sidebar();
+            app.tabs[0].show_sidebar = false;
+            drag_frames(&mut app, &ctx);
+            assert!(!app.sidebar_visible(), "the list did not hide");
+
+            // The switch is still there to press: nothing in the drawing code
+            // gates it on the list, and pressing it brings the list back.
+            app.toggle_sidebar();
+            drag_frames(&mut app, &ctx);
+            assert!(app.sidebar_visible(), "the list never came back");
+        }
+
+        // The dock has the same round trip, including from "never opened".
+        app.tabs[0].show_browser = false;
+        app.tabs[0].browser = None;
+        app.toggle_browser();
+        assert!(
+            app.tabs[0].show_browser && app.tabs[0].browser.is_some(),
+            "the dock did not open from nothing"
+        );
+        app.toggle_browser();
+        assert!(!app.tabs[0].show_browser, "the dock did not close");
+        app.toggle_browser();
+        assert!(app.tabs[0].show_browser, "the dock never came back");
+
+        // And drawing with both panels hidden must not panic or flip them.
+        app.tabs[0].show_sidebar = false;
+        app.tabs[0].show_browser = false;
+        draw(&mut app);
+        assert!(!app.tabs[0].show_sidebar && !app.tabs[0].show_browser);
+
+        fn drag_frames(app: &mut super::App, ctx: &egui::Context) {
+            let mut frame = eframe::Frame::_new_kittest();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 760.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.logic(ui.ctx(), &mut frame);
+                        app.ui(ui, &mut frame);
+                    },
+                );
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn closing_the_last_restored_tab_clears_the_saved_layout() {
+        use super::*;
+        let (mut app, dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "test.example".into();
+        app.new_tab(session);
+        app.autosave_layout(&ctx);
+        let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
+        assert_eq!(saved.tabs.len(), 1);
+
+        let (mut reopened, _other_dir) = test_app();
+        reopened.store = Store::load_from(dir.path(), false);
+        reopened.restore(saved);
+        assert_eq!(reopened.tabs.len(), 1);
+        reopened.close_tab(0);
+
+        let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
+        assert!(saved.tabs.is_empty(), "the closed tab would reopen again");
     }
 
     /// A launch that has not restored its tabs yet must not record "no tabs":
@@ -10025,7 +10191,7 @@ mod tests {
 
         app.tabs.clear();
         app.layout_saved = None;
-        app.autosave_layout_into(&ctx, dir.path());
+        app.autosave_layout(&ctx);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             before,
@@ -10038,7 +10204,7 @@ mod tests {
         seeded.host = "10.0.0.1".into();
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-        app.autosave_layout_into(&ctx, dir.path());
+        app.autosave_layout(&ctx);
         assert_ne!(
             std::fs::read(&path).unwrap(),
             before,

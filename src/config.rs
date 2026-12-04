@@ -1105,6 +1105,10 @@ impl Store {
         Self::load_from(&store_dir(), true)
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        self.config_path.parent().expect("config path has a parent")
+    }
+
     /// Fill in the saved password for a session that has none.
     ///
     /// The window layout is plain text on disk, so it never carries a

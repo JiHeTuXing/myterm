@@ -233,8 +233,6 @@ pub struct Browser {
     /// Set when the user asked for the dock on the other side; the app
     /// reads and clears it each frame.
     pub swap_side: bool,
-    /// Set by the toolbar's own switch; the app reads and clears it.
-    pub hide_requested: bool,
     rx: mpsc::UnboundedReceiver<Loaded>,
     tx: mpsc::UnboundedSender<Loaded>,
 }
@@ -313,7 +311,6 @@ impl Browser {
             follow_changed: false,
             followed: None,
             swap_side: false,
-            hide_requested: false,
             rx,
             tx,
         }
@@ -1215,15 +1212,9 @@ impl Browser {
     /// Navigation buttons and an editable path box for each visible pane.
     fn toolbar(&mut self, ui: &mut Ui, conn: Option<&Connection>, wide: bool) {
         ui.horizontal_wrapped(|ui| {
-            // The dock's own switch, beside the dock it hides: the terminal's
-            // tab strip is at the top of the window and the panel may be
-            // anywhere, so the control belongs with the panel.
-            if theme::ghost(ui, "\u{2630}")
-                .on_hover_text(t!("Hide the file browser"))
-                .clicked()
-            {
-                self.hide_requested = true;
-            }
+            // No hide switch here: this toolbar goes away with the dock, and a
+            // switch that hides itself is no way back. The tab's own row draws
+            // it now, above the panels.
             if theme::ghost(ui, t!("\u{21bb}"))
                 .on_hover_text(t!("Refresh"))
                 .clicked()
