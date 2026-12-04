@@ -14,6 +14,7 @@ pub mod bookmarks;
 pub mod browser;
 pub mod caption;
 pub mod dialogs;
+pub mod file_dialog;
 pub mod history_ui;
 pub mod properties;
 mod security;

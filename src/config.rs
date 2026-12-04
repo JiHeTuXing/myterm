@@ -939,6 +939,19 @@ pub struct Config {
     /// lived inside the list - hiding the list took the control away and the
     /// strip could not be moved at all.
     pub tab_side_on_right: bool,
+    /// Which column each file pane is ordered by, as `"name"`, `"size"` or
+    /// `"modified"`, and whether that order is descending.
+    ///
+    /// Two separate strings rather than an enum in the file: a hand-edited
+    /// value that does not parse must not throw the whole config away.
+    #[serde(default)]
+    pub browser_sort_remote: String,
+    #[serde(default)]
+    pub browser_sort_local: String,
+    #[serde(default)]
+    pub browser_sort_remote_desc: bool,
+    #[serde(default)]
+    pub browser_sort_local_desc: bool,
     /// Width of the name column in the file browser.
     #[serde(default = "default_browser_name_width")]
     pub browser_name_width: f32,
@@ -1018,6 +1031,10 @@ impl Default for Config {
             tab_bar_position: TabBarPosition::default(),
             tab_side_width: default_tab_side_width(),
             tab_side_on_right: false,
+            browser_sort_remote: String::new(),
+            browser_sort_local: String::new(),
+            browser_sort_remote_desc: false,
+            browser_sort_local_desc: false,
             browser_name_width: default_browser_name_width(),
             browser_size_width: default_browser_size_width(),
             sftp_width: default_sftp_width(),

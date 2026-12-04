@@ -623,6 +623,9 @@ pub struct App {
     show_settings: bool,
     security: Option<super::security::SecurityDialog>,
     deferred_startup: Option<Startup>,
+    /// An export waiting for the user to choose a file, holding the text so it
+    /// is captured at the moment the menu was used.
+    saving_log: Option<(String, crate::ui::file_dialog::Pending)>,
     storage_error: Option<String>,
     show_transfers: bool,
     /// The send-to-terminals bar, while it is open.
@@ -801,6 +804,7 @@ impl App {
             show_settings: false,
             security,
             deferred_startup,
+            saving_log: None,
             storage_error,
             show_transfers: false,
             send_bar: None,
@@ -2776,6 +2780,7 @@ impl eframe::App for App {
             self.store.config.font_size,
         ));
 
+        self.poll_export_dialog();
         self.sync_config(&ctx);
         self.record_window_size(&ctx);
         self.tick_blink(&ctx);
@@ -3887,41 +3892,51 @@ impl App {
             sanitize_for_filename(&session_name),
             timestamp_for_filename(),
         );
-        let _dialog = crate::watchdog::modal();
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&name)
-            // One extension only: GTK appends the first one it is given when
-            // the name already ends in something else, which produced
-            // `session.log.txt` with two of them.
-            .add_filter("Log", &["log"])
-            .save_file()
-        else {
+        // The dialog runs on a worker thread: on this one it froze the window
+        // until the user answered, and forever on a desktop whose portal was
+        // not answering.
+        self.saving_log = Some((
+            pane.emu.lock().unwrap().all_text_stamped(),
+            crate::ui::file_dialog::Pending::start(crate::ui::file_dialog::Request::Save {
+                title: t!("Export the terminal buffer").to_string(),
+                file_name: name,
+                extension: "log",
+            }),
+        ));
+    }
+
+    /// Write the buffer once the export dialog has answered.
+    fn poll_export_dialog(&mut self) {
+        let Some((body, mut pending)) = self.saving_log.take() else {
             return;
         };
-        // The export always carries the times: a log without them cannot answer
-        // "when did this happen", which is most of why anyone keeps one. The
-        // on-screen gutter is a separate choice.
-        let body = pane.emu.lock().unwrap().all_text_stamped();
-        match std::fs::write(&path, body.as_bytes()) {
-            Ok(()) => {
-                // Said on the status bar rather than in a dialog: the user
-                // asked for a file and it is there, so an OK button to dismiss
-                // would be one more click for nothing.
-                self.notice = Some((
-                    t!("Exported {0} to {1}", human_size(body.len() as u64), path.display())
-                        .to_string(),
-                    std::time::Instant::now(),
-                ));
+        match pending.poll() {
+            None => self.saving_log = Some((body, pending)),
+            Some(crate::ui::file_dialog::Answer::Save(path)) => {
+                match std::fs::write(&path, body.as_bytes()) {
+                    Ok(()) => {
+                        self.notice = Some((
+                            t!("Saved {0}", path.display().to_string()).to_string(),
+                            std::time::Instant::now(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.notice = Some((
+                            t!("Could not write {0}: {1}", path.display().to_string(), err.to_string())
+                                .to_string(),
+                            std::time::Instant::now(),
+                        ));
+                    }
+                }
             }
-            Err(err) => {
-                self.storage_error = Some(format!(
-                    "{}: {err}",
-                    t!("Could not write {0}", path.display())
-                ));
-            }
+            Some(_) => {}
         }
     }
 
+    /// Show or hide one tab's SFTP dock, without moving the user to that tab.
+    ///
+    /// A tab menu can be opened on a tab that is not on screen; toggling its
+    /// browser must not silently switch which tab the keyboard is in.
     fn toggle_marks(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let pane = tab.pane_mut();
@@ -3933,10 +3948,6 @@ impl App {
         self.toggle_browser_for(self.active);
     }
 
-    /// Show or hide one tab's SFTP dock, without moving the user to that tab.
-    ///
-    /// A tab menu can be opened on a tab that is not on screen; toggling its
-    /// browser must not silently switch which tab the keyboard is in.
     fn toggle_browser_for(&mut self, index: usize) {
         let needs_browser = self
             .tabs
@@ -5791,6 +5802,7 @@ impl App {
         let status = self.tabs[index].status.lock().unwrap().clone();
         let mut follow_change: Option<bool> = None;
         let mut columns_change: Option<(f32, f32)> = None;
+        let mut sort_change: Option<(crate::ui::browser::Sort, crate::ui::browser::Sort)> = None;
         let mut swap_side = false;
         // Applied after the borrow of `self.tabs` ends, like `follow_change`.
         let mut connect_now = false;
@@ -5846,6 +5858,9 @@ impl App {
             if let Some((name, size)) = browser.pending_columns.take() {
                 columns_change = Some((name, size));
             }
+            if let Some(sorts) = browser.pending_sort.take() {
+                sort_change = Some(sorts);
+            }
         }
         if let Some((name, size)) = columns_change {
             // Only on release, and only when the numbers actually moved: the
@@ -5856,6 +5871,20 @@ impl App {
             // The other panes keep their own copy; give them the new widths so
             // a split view does not show two different layouts.
             self.apply_column_widths_everywhere(name, size);
+            self.dirty = true;
+        }
+        if let Some((remote, local)) = sort_change {
+            // The order the user picked is a preference, like the column
+            // widths: written once when it changes, restored on the next launch.
+            self.store.config.browser_sort_remote = remote.key.as_config().to_string();
+            self.store.config.browser_sort_remote_desc = remote.descending;
+            self.store.config.browser_sort_local = local.key.as_config().to_string();
+            self.store.config.browser_sort_local_desc = local.descending;
+            for tab in &mut self.tabs {
+                if let Some(browser) = tab.browser.as_mut() {
+                    browser.set_sorts(remote, local);
+                }
+            }
             self.dirty = true;
         }
         if swap_side {
@@ -5889,6 +5918,16 @@ impl App {
         browser.set_column_widths(
             self.store.config.browser_name_width,
             self.store.config.browser_size_width,
+        );
+        browser.set_sorts(
+            crate::ui::browser::Sort::from_config(
+                &self.store.config.browser_sort_remote,
+                self.store.config.browser_sort_remote_desc,
+            ),
+            crate::ui::browser::Sort::from_config(
+                &self.store.config.browser_sort_local,
+                self.store.config.browser_sort_local_desc,
+            ),
         );
         browser
     }
@@ -8324,6 +8363,7 @@ mod tests {
             show_settings: false,
             security: None,
             deferred_startup: None,
+            saving_log: None,
             storage_error: None,
             show_transfers: false,
             send_bar: None,
@@ -10074,6 +10114,50 @@ mod tests {
             std::fs::read(&path).unwrap(),
             first,
             "a new tab did not reach the layout file"
+        );
+    }
+
+    /// The switch row must not squeeze the terminal out of usable shape.
+    ///
+    /// The row is drawn on every tab, above the panels. It costs one row of
+    /// height; a bug that made it grow, or that put it inside the terminal's
+    /// own rect, would leave the shell with a handful of columns. The check is
+    /// on the size the emulator was actually given, not on a constant.
+    #[test]
+    fn the_switch_row_leaves_the_terminal_usable() {
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        // Both panels open, which is the widest the chrome gets.
+        app.store.config.show_sidebar = true;
+        app.store.config.show_statusbar = true;
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
+
+        let mut frame = eframe::Frame::_new_kittest();
+        for index in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 760.0),
+                    )),
+                    time: Some(index as f64 / 10.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let (rows, cols) = app.tabs[0].panes[0].emu.lock().unwrap().size();
+        assert!(
+            rows >= 20 && cols >= 60,
+            "the chrome left the terminal {cols}x{rows}"
         );
     }
 

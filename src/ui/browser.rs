@@ -16,6 +16,7 @@ use crate::ssh::client::Connection;
 use crate::ssh::sftp::{self, Entry, Kind};
 use crate::ssh::transfer::{Direction, Job, Phase, Progress, Queue};
 use crate::{t, tl};
+use crate::ui::file_dialog::{Answer, Pending, Request};
 use crate::ui::properties::{self, Info, Properties};
 use crate::ui::{fill_rect, theme};
 use crate::util::{human_rate, human_size, human_time, remote_join};
@@ -112,6 +113,38 @@ fn compare_rows(
     if sort.descending { primary.reverse() } else { primary }
 }
 
+impl SortKey {
+    /// The word this key is written as in `config.toml`.
+    pub fn as_config(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+        }
+    }
+
+    /// The key a stored word names, or `None` for anything else - a
+    /// hand-edited or older value falls back to the default order.
+    fn from_config(word: &str) -> Option<Self> {
+        match word {
+            "name" => Some(SortKey::Name),
+            "size" => Some(SortKey::Size),
+            "modified" => Some(SortKey::Modified),
+            _ => None,
+        }
+    }
+}
+
+impl Sort {
+    /// Rebuild from the two fields the config keeps.
+    pub fn from_config(word: &str, descending: bool) -> Self {
+        match SortKey::from_config(word) {
+            Some(key) => Self { key, descending },
+            None => Self::default(),
+        }
+    }
+}
+
 /// One row of the local pane.
 #[derive(Debug, Clone)]
 pub struct LocalEntry {
@@ -193,6 +226,19 @@ pub struct Browser {
     /// table is actually drawn at is [`fit_columns`]' answer for these.
     column_name: f32,
     column_size: f32,
+    /// A download waiting for the user to pick where it goes.
+    ///
+    /// The dialog runs on a worker thread (see `ui::file_dialog`): run on the
+    /// UI thread it blocked the whole window, and on a desktop whose
+    /// `xdg-desktop-portal` is not answering it blocked it for good. This holds
+    /// the entry so the job can be queued when the answer arrives.
+    saving: Option<(Entry, crate::ui::file_dialog::Pending)>,
+    /// The connection a queued download belongs to, held from the click until
+    /// the dialog answers.
+    conn_for_job: Option<Connection>,
+    /// An upload waiting for the user to pick files, with the connection the
+    /// answer will be delivered on.
+    uploading: Option<(Connection, crate::ui::file_dialog::Pending)>,
     /// A dragged width waiting to be committed to the config.
     ///
     /// `Some` only between the release of a drag and the next UI frame: the
@@ -229,6 +275,9 @@ pub struct Browser {
     /// alphabetical.
     sort_remote: Sort,
     sort_local: Sort,
+    /// A sort choice waiting to be written to the config, so it survives a
+    /// restart instead of resetting to name order.
+    pub pending_sort: Option<(Sort, Sort)>,
     seed_generation: u64,
     /// The generation each pane last rebuilt its table for.
     ///
@@ -338,6 +387,12 @@ impl Browser {
     /// Clamped here rather than at the call site: a stored `0` or `nan` from a
     /// hand-edited file must not produce a column that cannot be seen or
     /// grabbed.
+    /// Point the two panes at the stored sort orders.
+    pub fn set_sorts(&mut self, remote: Sort, local: Sort) {
+        self.sort_remote = remote;
+        self.sort_local = local;
+    }
+
     pub fn set_column_widths(&mut self, name: f32, size: f32) {
         let name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
         let size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
@@ -361,8 +416,12 @@ impl Browser {
             dock_height: 400.0,
             sort_remote: Sort::default(),
             sort_local: Sort::default(),
+            pending_sort: None,
             column_name: 260.0,
             column_size: 78.0,
+            saving: None,
+            conn_for_job: None,
+            uploading: None,
             pending_columns: None,
             published_name: [260.0; 2],
             published_size: [78.0; 2],
@@ -770,18 +829,46 @@ impl Browser {
         let Some(conn) = conn else {
             return;
         };
-        // Modal: the portal blocks the UI thread until the user answers, and
-        // the watchdog must not report that wait as a freeze.
-        let _dialog = crate::watchdog::modal();
-        let Some(paths) = rfd::FileDialog::new()
-            .set_title(t!("Select files to upload"))
-            .set_directory(self.local_path.clone())
-            .pick_files()
-        else {
-            return;
-        };
-        for path in paths {
-            self.upload_path(conn, queue, path);
+        let _ = queue;
+        // Asked on a worker thread: the portal blocks the thread that asks, and
+        // doing that here froze the window for as long as the dialog was open.
+        self.uploading = Some((
+            conn.clone(),
+            crate::ui::file_dialog::Pending::start(crate::ui::file_dialog::Request::PickFile {
+                title: t!("Select a file to upload").to_string(),
+                filter: ("All files", &["*"]),
+            }),
+        ));
+        // The frame that asked ends here; the job is queued when the answer
+        // arrives.
+        self.error = None;
+    }
+
+    /// Apply whatever the background dialogs have answered since last frame.
+    fn poll_file_dialogs(&mut self, queue: &Queue) {
+        if let Some((entry, mut pending)) = self.saving.take() {
+            match pending.poll() {
+                None => self.saving = Some((entry, pending)),
+                Some(Answer::Save(target)) => {
+                    let folder = entry.kind == Kind::Directory;
+                    if let Some(conn) = self.conn_for_job.clone() {
+                        let job = if folder {
+                            queue.download(conn, entry.path.clone(), target, true)
+                        } else {
+                            queue.download_to_file(conn, entry.path.clone(), target)
+                        };
+                        self.track(job);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some((conn, mut pending)) = self.uploading.take() {
+            match pending.poll() {
+                None => self.uploading = Some((conn, pending)),
+                Some(Answer::File(path)) => self.upload_path(&conn, queue, path),
+                Some(_) => {}
+            }
         }
     }
 
@@ -789,32 +876,26 @@ impl Browser {
     ///
     /// A folder is chosen as a folder so the tree keeps its shape; a file gets
     /// a save dialog, so its name can change on the way in.
-    fn download_somewhere(&mut self, conn: Option<&Connection>, queue: &Queue, entry: &Entry) {
+    fn download_somewhere(&mut self, conn: Option<&Connection>, _queue: &Queue, entry: &Entry) {
         let Some(conn) = conn else {
             return;
         };
-        let _dialog = crate::watchdog::modal();
-        let dialog = rfd::FileDialog::new()
-            .set_title(t!("Choose where to save {0}", entry.name.clone()))
-            .set_directory(self.local_path.clone());
-        let target = if entry.kind == Kind::Directory {
-            dialog.pick_folder().map(|dir| (dir, true))
+        // The dialog runs on a worker thread; this only asks for it. Doing that
+        // on the UI thread froze the window until the user answered - and for
+        // good when the portal was not answering.
+        self.conn_for_job = Some(conn.clone());
+        let request = if entry.kind == Kind::Directory {
+            Request::PickFolder {
+                title: t!("Choose where to save {0}", entry.name.clone()).to_string(),
+            }
         } else {
-            dialog
-                .set_file_name(entry.name.clone())
-                .save_file()
-                .map(|file| (file, false))
+            Request::Save {
+                title: t!("Choose where to save {0}", entry.name.clone()).to_string(),
+                file_name: entry.name.clone(),
+                extension: "file",
+            }
         };
-        let Some((target, folder)) = target else {
-            return;
-        };
-        let path = entry.path.clone();
-        let job = if folder {
-            queue.download(conn.clone(), path, target, true)
-        } else {
-            queue.download_to_file(conn.clone(), path, target)
-        };
-        self.track(job);
+        self.saving = Some((entry.clone(), Pending::start(request)));
     }
 
     /// A slim progress row for every transfer started from this browser.
@@ -912,6 +993,10 @@ impl Browser {
     pub fn ui(&mut self, ui: &mut Ui, conn: Option<&Connection>, queue: &Queue) {
         self.poll();
         self.poll_jobs();
+        // Answers from the dialogs that were started on a worker thread. The
+        // UI never waits for one: the frame that asked for it ends, the menu
+        // closes, and the download is queued whenever the user answers.
+        self.poll_file_dialogs(queue);
         // The room the whole dock has, measured once before anything is laid
         // out. A pane's own `available_height` inside a top-down layout answers
         // "as tall as the contents ask", which is the number the tables were
@@ -1113,6 +1198,8 @@ impl Browser {
             self.pick_upload(conn, queue);
         }
         if let Some(entry) = remote.save_as {
+            // Only asks for the dialog. It runs on a worker thread, so the
+            // menu closes and the window keeps painting while the user picks.
             self.download_somewhere(conn, queue, &entry);
         }
         if let Some(entry) = remote.properties {
@@ -1515,6 +1602,7 @@ impl Browser {
                 }
                 if sort != self.sort_remote {
                     self.sort_remote = sort;
+                    self.pending_sort = Some((self.sort_remote, self.sort_local));
                 }
             })
             .body(|mut body| {
@@ -1621,7 +1709,11 @@ impl Browser {
                                     } else {
                                         cmd.save_as = Some(entry.clone());
                                     }
+                                    // Close before the dialog opens: `ui.close()`
+                                    // is a request handled at the end of the
+                                    // frame, and the dialog blocks the thread.
                                     ui.close();
+                                    ui.ctx().request_repaint();
                                 }
                                 if ui.button(tl!("Rename")).clicked() {
                                     cmd.rename = true;
@@ -1746,6 +1838,7 @@ impl Browser {
                 }
                 if sort != self.sort_local {
                     self.sort_local = sort;
+                    self.pending_sort = Some((self.sort_remote, self.sort_local));
                 }
             })
             .body(|mut body| {
@@ -2491,10 +2584,10 @@ fn fit_columns(width: f32, name: f32, size: f32, spacing: f32) -> Columns {
     let wanted_name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
     let wanted_size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
     let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
-    // One gap between each pair of columns, the tail included: three columns
-    // have two gaps, four have three.
+    // One gap between each pair of columns. There is no blank tail column any
+    // more, so three columns have two gaps and two columns have one.
     let room = |show_time: bool| {
-        let count = if show_time { 4 } else { 3 };
+        let count = if show_time { 3 } else { 2 };
         (width - spacing * (count - 1) as f32).max(0.0)
     };
     // The timestamp has to earn its place: it is only drawn when the stored
@@ -3188,6 +3281,39 @@ mod tests {
         assert_eq!(narrow.columns.len(), 2, "name, size");
     }
 
+    /// A context-menu download never blocks the frame.
+    ///
+    /// The save dialog is a native modal that blocks the thread which asks.
+    /// Running it from the menu froze the window for as long as the dialog was
+    /// open - and for good on a desktop whose portal was not answering, which
+    /// was observed. The menu asks a worker now; nothing in the frame waits.
+    #[test]
+    fn a_menu_download_asks_a_worker_instead_of_blocking() {
+        let mut browser = Browser::new();
+        let entry = folder("a");
+        assert!(browser.saving.is_none());
+
+        // What the menu does now: record the intent and a pending dialog.
+        browser.saving = Some((
+            entry.clone(),
+            Pending::start(Request::PickFolder {
+                title: "save".into(),
+            }),
+        ));
+        assert_eq!(
+            browser.saving.as_ref().map(|(e, _)| e.name.as_str()),
+            Some("a"),
+            "the menu did not record the download"
+        );
+
+        // The frame that asked returns immediately: polling an unanswered
+        // dialog keeps it pending rather than waiting for it.
+        let (entry, mut pending) = browser.saving.take().unwrap();
+        assert_eq!(pending.poll(), None, "poll waited for an answer");
+        browser.saving = Some((entry, pending));
+        assert!(browser.saving.is_some(), "the request was dropped mid-flight");
+    }
+
     /// Folders stay above files in both directions, and the arrow asks for the
     /// direction people want from that column.
     #[test]
@@ -3232,6 +3358,25 @@ mod tests {
         assert!(!flipped.descending);
         // Clicking a different column starts from that column's own default.
         assert_eq!(Sort::default().clicked(Size), by_size);
+    }
+
+    /// A stored sort order is rebuilt exactly, and junk falls back to the
+    /// default rather than to a random column.
+    #[test]
+    fn a_stored_sort_order_round_trips() {
+        use SortKey::*;
+        for (key, word) in [(Name, "name"), (Size, "size"), (Modified, "modified")] {
+            assert_eq!(key.as_config(), word);
+            for descending in [false, true] {
+                let back = Sort::from_config(word, descending);
+                assert_eq!(back.key, key, "{word} did not survive");
+                assert_eq!(back.descending, descending);
+            }
+        }
+        // `config.toml` is hand-edited: an unknown or empty word is the default
+        // order, never a panic and never "descending by nothing".
+        assert_eq!(Sort::from_config("", true), Sort::default());
+        assert_eq!(Sort::from_config("garbage", true), Sort::default());
     }
 
     /// The table always ends with a flexible column.

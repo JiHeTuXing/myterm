@@ -41,6 +41,13 @@ pub struct SessionEditor {
     /// must not clear it just because "save passwords" is switched off
     /// globally. Only an explicit untick clears it.
     store_password_initial: bool,
+    /// A private-key picker running on a worker thread.
+    ///
+    /// The dialog blocks the thread that asks; asking here froze the whole
+    /// window - the editor included - until the user answered.
+    key_dialog: Option<crate::ui::file_dialog::Pending>,
+    /// A folder picker for one directory-mapping row, and which row.
+    folder_dialog: Option<(usize, crate::ui::file_dialog::Pending)>,
 }
 
 impl SessionEditor {
@@ -52,6 +59,8 @@ impl SessionEditor {
             show_password: false,
             store_password: true,
             store_password_initial: true,
+            key_dialog: None,
+            folder_dialog: None,
         }
     }
 
@@ -363,6 +372,10 @@ impl SessionEditor {
     }
 
     fn workspace_tab(&mut self, ui: &mut Ui) {
+        // A folder picker asked for by one row's Browse button. Recorded here
+        // and started after the borrow ends; the answer is applied on a later
+        // frame. Asking on this thread froze the window until it was answered.
+        let mut browse_row: Option<usize> = None;
         let remote = self.session.protocol.is_remote();
         let workspace = &mut self.session.workspace;
         ui.add_enabled_ui(remote, |ui| {
@@ -384,13 +397,7 @@ impl SessionEditor {
                     ui.horizontal(|ui| {
                         ui.add_sized([180.0, theme::field_height(ui)], theme::field(&mut mapping.local_path));
                         if ui.button(tl!("Browse")).clicked() {
-                            // A portal dialog blocks this thread on a D-Bus
-                            // reply with no timeout; the guard keeps the stall
-                            // watchdog from calling that a freeze.
-                            let _dialog = crate::watchdog::modal();
-                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                mapping.local_path = path.to_string_lossy().into_owned();
-                            }
+                            browse_row = Some(index);
                         }
                         ui.label("→");
                         ui.add_sized([150.0, theme::field_height(ui)], theme::field(&mut mapping.remote_path).hint_text("/workspace/app"));
@@ -417,9 +424,31 @@ impl SessionEditor {
             ui.separator();
             ui.label(t!("After connecting, copy the server setup command above the terminal to access files, run programs and inspect logs."));
         });
+        if let Some(row) = browse_row {
+            self.folder_dialog = Some((
+                row,
+                crate::ui::file_dialog::Pending::start(
+                    crate::ui::file_dialog::Request::PickFolder {
+                        title: t!("Choose the client folder").to_string(),
+                    },
+                ),
+            ));
+        }
+        if let Some((row, mut pending)) = self.folder_dialog.take() {
+            match pending.poll() {
+                Some(crate::ui::file_dialog::Answer::Folder(path)) => {
+                    if let Some(mapping) = self.session.workspace.mappings.get_mut(row) {
+                        mapping.local_path = path.to_string_lossy().into_owned();
+                    }
+                }
+                None => self.folder_dialog = Some((row, pending)),
+                Some(_) => {}
+            }
+        }
     }
 
     fn advanced_tab(&mut self, ui: &mut Ui) {
+        let mut browse_key = false;
         let s = &mut self.session;
         egui::Grid::new("advanced")
             .num_columns(2)
@@ -433,9 +462,11 @@ impl SessionEditor {
                         theme::field(&mut s.private_key),
                     );
                     if ui.button(tl!("Browse")).clicked() {
-                        if let Some(path) = pick_key_file() {
-                            s.private_key = path;
-                        }
+                        // Asked on a worker thread: the portal blocks whoever
+                        // asks, which froze this window until the user
+                        // answered. The request is recorded here and started
+                        // once the borrow of the session ends.
+                        browse_key = true;
                     }
                 });
                 ui.end_row();
@@ -494,6 +525,25 @@ impl SessionEditor {
                 );
                 ui.end_row();
             });
+        if browse_key {
+            // The picker runs on a worker thread; the answer is applied on a
+            // later frame, so this window keeps painting while it is open.
+            self.key_dialog = Some(crate::ui::file_dialog::Pending::start(
+                crate::ui::file_dialog::Request::PickFile {
+                    title: t!("Select a private key").to_string(),
+                    filter: ("Private keys", &["pem", "key", "ppk", "id_*"]),
+                },
+            ));
+        }
+        if let Some(mut pending) = self.key_dialog.take() {
+            match pending.poll() {
+                Some(crate::ui::file_dialog::Answer::File(path)) => {
+                    self.session.private_key = path.to_string_lossy().into_owned();
+                }
+                None => self.key_dialog = Some(pending),
+                Some(_) => {}
+            }
+        }
     }
 }
 
@@ -1652,19 +1702,6 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
             });
         });
     !open
-}
-
-/// Native "open" dialog used by the private-key browser button.
-pub fn pick_key_file() -> Option<String> {
-    // The portal blocks this thread on a D-Bus reply with no timeout; the
-    // watchdog must not report the wait as a freeze.
-    let _dialog = crate::watchdog::modal();
-    let picked = rfd::FileDialog::new()
-        .set_title(t!("Select a private key"))
-        .add_filter("Private keys", &["pem", "key", "ppk", "id_*"])
-        .add_filter("All files", &["*"])
-        .pick_file();
-    picked.map(|path| path.to_string_lossy().into_owned())
 }
 
 /// A clickable preview of one terminal colour scheme.
