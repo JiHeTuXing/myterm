@@ -10281,6 +10281,37 @@ mod tests {
         assert!(browser.should_follow_for_test("/four"));
     }
 
+    /// The follow control must exist on a terminal tab's dock.
+    ///
+    /// It was added, read by the button and by the hint, and never assigned -
+    /// so `follow_available` stayed false and the whole control disappeared.
+    /// Follow was then reachable only through Settings, and the note that
+    /// explains a shell which never reports its directory never appeared.
+    #[test]
+    fn a_terminal_tabs_dock_offers_follow() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        let browser = app.ensure_browser(0).expect("a tab has a browser");
+        assert!(
+            browser.follow_available,
+            "the follow control was hidden on a terminal tab"
+        );
+
+        // And a SFTP tab, where there is no shell to follow, does not offer it.
+        let mut sftp = app.store.config.new_session(Protocol::Sftp);
+        sftp.host = "10.0.0.2".into();
+        app.new_tab(sftp);
+        let index = app.tabs.len() - 1;
+        assert!(matches!(app.tabs[index].kind, TabKind::Sftp));
+        let browser = app.ensure_browser(index).expect("a SFTP tab has a browser");
+        assert!(
+            !browser.follow_available,
+            "a SFTP tab offered to follow a shell it does not have"
+        );
+    }
+
     /// The switch row must not squeeze the terminal out of usable shape.
     ///
     /// The row is drawn on every tab, above the panels. It costs one row of
