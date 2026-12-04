@@ -196,6 +196,11 @@ enum Loaded {
     /// read off-thread; the local one now is too.
     Local {
         path: PathBuf,
+        /// Which refresh this answers. Two reads of one folder - a delete
+        /// followed by the refresh it triggers - can finish out of order, and
+        /// the older listing used to overwrite the newer one, so a deleted file
+        /// came back until the next refresh.
+        generation: u64,
         entries: Vec<LocalEntry>,
     },
     /// A delete, a rename or a folder created out of sight: read it again.
@@ -377,6 +382,8 @@ pub struct Browser {
     /// same directory looked like "already there" and follow mode never tried
     /// again.
     pub requested: Option<String>,
+    /// Bumped on every local refresh; only the newest answer is applied.
+    local_generation: u64,
     /// The last directory follow mode walked to.
     ///
     /// The app re-offers the shell's directory every frame; without this the
@@ -487,6 +494,7 @@ impl Browser {
             follow_cwd: false,
             follow_changed: false,
             requested: None,
+            local_generation: 0,
             followed: None,
             swap_side: false,
             follow_available: false,
@@ -719,11 +727,13 @@ impl Browser {
     /// the rows it named belong to the listing that is being replaced, and a
     /// delete pressed in the meantime must not act on them.
     pub fn refresh_local(&mut self) {
+        self.local_generation = self.local_generation.wrapping_add(1);
         self.selected_local.clear();
         self.anchor_local = None;
         self.local_booted = true;
         self.local_buffer = self.local_path.to_string_lossy().into_owned();
         let path = self.local_path.clone();
+        let generation = self.local_generation;
         let tx = self.tx.clone();
         // The UI thread must never block on a filesystem, and `std::fs` has no
         // async form, so a plain thread does the walk. It is short-lived and
@@ -733,7 +743,11 @@ impl Browser {
             .name("myterm-local-dir".into())
             .spawn(move || {
                 let entries = read_dir(&path);
-                let _ = tx.send(Loaded::Local { path, entries });
+                let _ = tx.send(Loaded::Local {
+                    path,
+                    generation,
+                    entries,
+                });
             });
         if let Err(err) = spawned {
             log::warn!("could not read the local folder: {err}");
@@ -779,12 +793,17 @@ impl Browser {
                         }
                     }
                 }
-                Loaded::Local { path, entries } => {
+                Loaded::Local {
+                    path,
+                    generation,
+                    entries,
+                } => {
                     // A listing for a folder the user has already left is
                     // stale: showing it would put one folder's files under
-                    // another folder's path. The newest request wins because
-                    // the answer names the path it read.
-                    if path == self.local_path {
+                    // another folder's path. Of two reads of the *same* folder
+                    // only the newer may land, or a listing from before a
+                    // delete comes back and the file reappears.
+                    if path == self.local_path && generation == self.local_generation {
                         self.local = entries;
                     }
                 }
@@ -823,6 +842,16 @@ impl Browser {
 
     /// Watch one transfer: the strip shows it, and the pane re-reads itself.
     fn track(&mut self, job: Job) {
+        // Retiring finished rows needs `poll_jobs`, which only runs while the
+        // dock is drawn. A hidden dock therefore kept every row it ever made,
+        // and one folder upload can add thousands. Oldest finished rows go
+        // first, and only when there is no room left.
+        const MAX_TRACKED: usize = 200;
+        if self.jobs.len() >= MAX_TRACKED {
+            if let Some(index) = self.jobs.iter().position(|t| t.finished.is_some()) {
+                self.jobs.remove(index);
+            }
+        }
         self.jobs.push(Tracked {
             job,
             finished: None,
@@ -2371,6 +2400,11 @@ impl Browser {
                 // itself when it is done.
                 let entries = entries.clone();
                 let path = self.local_path.clone();
+                // A delete produces a fresh listing under a new generation: the
+                // refresh it implies must beat any read that was already in
+                // flight, or the deleted files reappear.
+                self.local_generation = self.local_generation.wrapping_add(1);
+                let generation = self.local_generation;
                 let tx = self.tx.clone();
                 let spawned = std::thread::Builder::new()
                     .name("myterm-local-delete".into())
@@ -2380,6 +2414,7 @@ impl Browser {
                         }
                         let _ = tx.send(Loaded::Local {
                             path: path.clone(),
+                            generation,
                             entries: read_dir(&path),
                         });
                     });
@@ -3138,6 +3173,7 @@ mod tests {
         let tx = other.tx.clone();
         let _ = tx.send(Loaded::Local {
             path: stale,
+            generation: 0,
             entries,
         });
         other.poll();

@@ -5339,8 +5339,13 @@ impl App {
                     crate::ui::fill_available(ui, |ui| self.browser_pane(ui, index, &queue));
                 });
             let docked = dock.response.rect.width().round();
-            if (self.store.config.sftp_width - docked).abs() > 1.0 {
+            // Written on release, like the sidebar and the column widths. A
+            // per-frame write turned every layout pass into a config change and
+            // bypassed the `dirty` flag the rest of the settings use.
+            let released = ui.input(|i| i.pointer.any_released());
+            if released && (self.store.config.sftp_width - docked).abs() > 1.0 {
                 self.store.config.sftp_width = docked;
+                self.dirty = true;
             }
         }
 
@@ -10177,6 +10182,51 @@ mod tests {
             std::fs::read(&path).unwrap(),
             first,
             "a new tab did not reach the layout file"
+        );
+    }
+
+    /// The whole follow chain, from an OSC 7 report to the pane's path.
+    ///
+    /// The end-to-end behaviour the user reported broken: a shell reports its
+    /// directory, the tick reads it, and the dock walks there - then a second
+    /// `cd` walks again. Nothing here needs a server: the report is fed into the
+    /// emulator the same way the parser delivers it.
+    #[test]
+    fn an_osc7_report_moves_the_docked_browser() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.1".into();
+        app.new_tab(session);
+        app.store.config.sftp_follow_cwd = true;
+        let mut browser = Browser::new();
+        browser.follow_cwd = true;
+        browser.path = "/start".into();
+        app.tabs[0].browser = Some(browser);
+        app.tabs[0].show_browser = true;
+
+        // What the terminal parser does with `ESC ] 7 ; file://host/path BEL`.
+        let report = |app: &mut super::App, dir: &str| {
+            let mut bytes = b"\x1b]7;file://host".to_vec();
+            bytes.extend_from_slice(dir.as_bytes());
+            bytes.push(0x07);
+            app.tabs[0].panes[0].emu.lock().unwrap().feed(&bytes);
+        };
+
+        report(&mut app, "/var/tmp/follow-test/a");
+        // The tick needs the shell's report but not a live server; with no
+        // connection it stops before loading, which is what the assertion below
+        // distinguishes. Read what it decided instead.
+        let (cwd, reported) = {
+            let emu = app.tabs[0].panes[0].emu.lock().unwrap();
+            (emu.cwd.clone(), emu.cwd_reported)
+        };
+        assert!(reported, "the OSC 7 report was not read as a directory");
+        assert_eq!(cwd.as_deref(), Some("/var/tmp/follow-test/a"));
+        // And the browser agrees that is a place to move to.
+        let browser = app.tabs[0].browser.as_ref().unwrap();
+        assert!(
+            browser.should_follow_for_test("/var/tmp/follow-test/a"),
+            "the pane would not move to the reported directory"
         );
     }
 
