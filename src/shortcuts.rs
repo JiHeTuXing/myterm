@@ -171,9 +171,9 @@ impl Command {
             Command::SplitDown => "Ctrl+Shift+E",
             Command::Broadcast => "Ctrl+Shift+I",
             Command::Find => "Ctrl+Shift+G",
-            Command::ZoomIn => "Ctrl+=",
-            Command::ZoomOut => "Ctrl+-",
-            Command::ZoomReset => "Ctrl+0",
+            Command::ZoomIn => "Ctrl+Alt+=",
+            Command::ZoomOut => "Ctrl+Alt+-",
+            Command::ZoomReset => "Ctrl+Alt+0",
             Command::NextView => "Alt+Down",
             Command::PrevView => "Alt+Up",
             Command::ToggleBrowser => "Ctrl+Shift+B",
@@ -585,7 +585,7 @@ mod tests {
         // Case and spaces are forgiven.
         assert!(Chord(" ctrl + shift + d ".into()).matches(Key::D, modifiers));
         assert_eq!(Chord("f11".into()).parse().unwrap().1, Key::F11);
-        assert_eq!(Chord("Ctrl+=".into()).parse().unwrap().1, Key::Equals);
+        assert_eq!(Chord("Ctrl+Alt+=".into()).parse().unwrap().1, Key::Equals);
     }
 
     #[test]

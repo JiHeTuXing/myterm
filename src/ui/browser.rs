@@ -176,6 +176,15 @@ enum PendingDelete {
 
 enum Loaded {
     Remote {
+        /// The folder that was *asked for*, exactly as `load` received it.
+        ///
+        /// Kept apart from the resolved path in `result`: the worker
+        /// canonicalizes before listing (symlinks, `..`, a trailing slash), and
+        /// the pane has to recognise its own request by the string it sent -
+        /// comparing the canonicalized answer against the raw request made
+        /// every answer look "not the one I am waiting for", so the pane never
+        /// moved and `loading` stayed set for good.
+        requested: String,
         path: String,
         result: Result<Vec<Entry>, String>,
     },
@@ -375,6 +384,12 @@ pub struct Browser {
     /// user who browsed somewhere by hand while the shell sat still would be
     /// dragged back on the next frame.
     followed: Option<String>,
+    /// Whether this tab has a shell that follow mode can track.
+    ///
+    /// Set by the app when the browser belongs to a terminal tab. A browser in
+    /// an SFTP or SCP tab must not offer the switch: it would flip the global
+    /// setting with no local effect.
+    pub follow_available: bool,
     /// The shell integration hint stays dismissed for this browser.
     /// Set when the user asked for the dock on the other side; the app
     /// reads and clears it each frame.
@@ -474,6 +489,7 @@ impl Browser {
             requested: None,
             followed: None,
             swap_side: false,
+            follow_available: false,
             follow_hint_dismissed: false,
             cwd_reported: false,
             rx,
@@ -487,6 +503,12 @@ impl Browser {
     /// and a text button in the middle of them stood out as though it were the
     /// only thing worth pressing.
     fn follow_button(&mut self, ui: &mut Ui) {
+        // Following needs a shell to report its directory. On an SFTP or SCP
+        // tab there is no shell, so the switch flipped the global setting and
+        // nothing else happened - on that tab or any other.
+        if !self.follow_available {
+            return;
+        }
         let glyph = "\u{1f4cd}";
         let response = if self.follow_cwd {
             theme::primary(ui, egui::RichText::new(glyph).size(13.0))
@@ -578,6 +600,8 @@ impl Browser {
         self.anchor = None;
         let tx = self.tx.clone();
         let conn = conn.clone();
+        // The identity the pane will match the answer against.
+        let asked = path.clone();
         tokio::spawn(async move {
             let result = async {
                 let sftp = conn.sftp().await.map_err(|e| format!("{e:#}"))?;
@@ -592,10 +616,12 @@ impl Browser {
             .await;
             let _ = tx.send(match result {
                 Ok((resolved, entries)) => Loaded::Remote {
+                    requested: asked,
                     path: resolved,
                     result: Ok(entries),
                 },
                 Err(err) => Loaded::Remote {
+                    requested: asked,
                     path,
                     result: Err(err),
                 },
@@ -717,17 +743,19 @@ impl Browser {
     fn poll(&mut self) {
         while let Ok(loaded) = self.rx.try_recv() {
             match loaded {
-                Loaded::Remote { path, result } => {
-                    // Only the newest request may write the pane. Two listings
-                    // can be in flight - a `cd` in the shell while the user
-                    // double-clicks a folder - and an older, slower answer used
-                    // to land last and leave one folder's files under another
-                    // folder's path. `Loaded::Local` has always compared its
-                    // path; this one did not.
-                    let newest = self.requested.as_deref() == Some(path.as_str());
-                    if !newest {
-                        // Not the answer being awaited. Do not clear `loading`:
-                        // the request that *is* awaited is still in flight.
+                Loaded::Remote {
+                    requested,
+                    path,
+                    result,
+                } => {
+                    // Only the answer to the newest request may write the pane.
+                    // Two listings can be in flight - a `cd` in the shell while
+                    // the user double-clicks a folder - and an older, slower
+                    // answer used to land last and leave one folder's files
+                    // under another folder's path. Matched on the *request*
+                    // string: the answer carries a canonicalized path, which
+                    // need not equal what was asked for.
+                    if self.requested.as_deref() != Some(requested.as_str()) {
                         continue;
                     }
                     self.loading = false;
@@ -739,12 +767,13 @@ impl Browser {
                             self.error = None;
                         }
                         Err(err) => {
-                            // The pane *is* on the folder whose listing failed:
-                            // showing the old path while the box says otherwise
-                            // confused the retry logic into thinking follow mode
-                            // had already arrived.
-                            self.path = path.clone();
-                            self.path_buffer = path;
+                            // The requested folder is still where the pane is
+                            // pointed - the path box shows it - but `path`
+                            // itself is left alone: it means "a folder that
+                            // listed successfully", and follow mode compares it
+                            // to decide whether it has arrived. Writing it here
+                            // made a failed folder look like the current one, so
+                            // the retry never happened.
                             self.entries.clear();
                             self.error = Some(err);
                         }
@@ -909,6 +938,12 @@ impl Browser {
             return;
         };
         let _ = queue;
+        // One dialog at a time. Replacing the pending one dropped its worker
+        // while that worker was still blocked inside `rfd`, which is exactly
+        // the thread pile-up the worker design exists to avoid.
+        if self.saving.is_some() || self.uploading.is_some() {
+            return;
+        }
         // Asked on a worker thread: the portal blocks the thread that asks, and
         // doing that here froze the window for as long as the dialog was open.
         self.uploading = Some((
@@ -921,6 +956,11 @@ impl Browser {
         // The frame that asked ends here; the job is queued when the answer
         // arrives.
         self.error = None;
+    }
+
+    /// Whether a native dialog is open on a worker thread.
+    pub fn waiting_for_dialog(&self) -> bool {
+        self.saving.is_some() || self.uploading.is_some()
     }
 
     /// Apply whatever the background dialogs have answered since last frame.
@@ -940,6 +980,15 @@ impl Browser {
                         } else {
                             queue.download_to_file(conn, entry.path.clone(), target)
                         };
+                        self.track(job);
+                    }
+                }
+                Some(Answer::Folder(target)) => {
+                    // A directory is downloaded as a folder, not saved as a
+                    // file. Missing this arm made "Download" on a directory do
+                    // nothing at all - the dialog closed and no job was queued.
+                    if let Some(conn) = self.conn_for_job.take() {
+                        let job = queue.download(conn, entry.path.clone(), target, true);
                         self.track(job);
                     }
                 }
@@ -969,6 +1018,9 @@ impl Browser {
         // The dialog runs on a worker thread; this only asks for it. Doing that
         // on the UI thread froze the window until the user answered - and for
         // good when the portal was not answering.
+        if self.saving.is_some() || self.uploading.is_some() {
+            return;
+        }
         self.conn_for_job = Some(conn.clone());
         let request = if entry.kind == Kind::Directory {
             Request::PickFolder {
@@ -1273,17 +1325,39 @@ impl Browser {
                         remote.download = true;
                     }
                     ui.add_space(8.0);
-                    if theme::ghost(ui, t!("\u{1f5d}"))
+                    // Delete and rename act on whichever pane has a selection.
+                    // They used to be remote-only, and enabled with nothing
+                    // picked, so on a wide dock with files picked on the right
+                    // the buttons silently did nothing.
+                    let remote_picked = !self.selected.is_empty();
+                    let local_picked = !self.selected_local.is_empty();
+                    if ui
+                        .add_enabled(
+                            remote_picked || local_picked,
+                            egui::Button::new(t!("\u{1f5d}")).small().frame(false),
+                        )
                         .on_hover_text(t!("Delete"))
                         .clicked()
                     {
-                        remote.remove = true;
+                        if remote_picked {
+                            remote.remove = true;
+                        } else {
+                            local.remove = true;
+                        }
                     }
-                    if theme::ghost(ui, t!("\u{270e}"))
+                    if ui
+                        .add_enabled(
+                            remote_picked || local_picked,
+                            egui::Button::new(t!("\u{270e}")).small().frame(false),
+                        )
                         .on_hover_text(t!("Rename"))
                         .clicked()
                     {
-                        remote.rename = true;
+                        if remote_picked {
+                            remote.rename = true;
+                        } else {
+                            local.rename = true;
+                        }
                     }
                 },
             );
@@ -3459,6 +3533,62 @@ mod tests {
         assert!(browser.saving.is_some(), "the request was dropped mid-flight");
     }
 
+    /// A canonicalized answer still belongs to its request.
+    ///
+    /// The worker resolves the path before listing (`/var/www` may come back as
+    /// `/srv/www`). Matching the answer against the raw request meant every
+    /// symlinked folder was thrown away as "not the one I am waiting for": the
+    /// spinner ran forever and follow mode never moved again.
+    #[test]
+    fn a_canonicalized_answer_still_matches_its_request() {
+        let mut browser = Browser::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        browser.tx = tx.clone();
+        browser.rx = rx;
+        browser.requested = Some("/var/www".into());
+        browser.loading = true;
+
+        tx.send(Loaded::Remote {
+            requested: "/var/www".into(),
+            path: "/srv/www".into(),
+            result: Ok(vec![folder("inside")]),
+        })
+        .unwrap();
+        browser.poll();
+        assert!(!browser.loading, "the answer was discarded as stale");
+        assert_eq!(browser.path, "/srv/www", "the resolved path was not taken");
+        assert_eq!(browser.entries.len(), 1);
+    }
+
+    /// A failed listing does not pretend the pane arrived.
+    ///
+    /// `path` means "a folder that listed", and follow mode compares it to
+    /// decide whether it has arrived. Writing the failed folder there made the
+    /// next report look like "already there", so the retry never happened.
+    #[test]
+    fn a_failed_listing_leaves_the_current_folder_alone() {
+        let mut browser = Browser::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        browser.tx = tx.clone();
+        browser.rx = rx;
+        browser.path = "/good".into();
+        browser.requested = Some("/missing".into());
+        browser.loading = true;
+
+        tx.send(Loaded::Remote {
+            requested: "/missing".into(),
+            path: "/missing".into(),
+            result: Err("no such directory".into()),
+        })
+        .unwrap();
+        browser.poll();
+        assert_eq!(browser.path, "/good", "a failed folder became the current one");
+        assert!(browser.error.is_some());
+        assert!(!browser.loading);
+        // And the same folder can be asked for again.
+        assert!(browser.should_follow_for_test("/missing"));
+    }
+
     /// A slow listing must not overwrite a newer folder.
     ///
     /// `load` can be asked twice before either answers - a `cd` in the shell
@@ -3479,6 +3609,7 @@ mod tests {
         browser.tx = tx.clone();
         browser.rx = rx;
         tx.send(Loaded::Remote {
+            requested: "/old".into(),
             path: "/old".into(),
             result: Ok(vec![folder("from-old")]),
         })
@@ -3493,6 +3624,7 @@ mod tests {
 
         // The awaited answer is applied.
         tx.send(Loaded::Remote {
+            requested: "/new".into(),
             path: "/new".into(),
             result: Ok(vec![folder("from-new")]),
         })

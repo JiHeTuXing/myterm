@@ -967,6 +967,14 @@ impl App {
             self.store.config.sftp_follow_cwd,
             self.store.config.browser_name_width,
             self.store.config.browser_size_width,
+            crate::ui::browser::Sort::from_config(
+                &self.store.config.browser_sort_remote,
+                self.store.config.browser_sort_remote_desc,
+            ),
+            crate::ui::browser::Sort::from_config(
+                &self.store.config.browser_sort_local,
+                self.store.config.browser_sort_local_desc,
+            ),
         );
         let uid = self.next_uid();
         let pane = Pane::new(uid, &session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest);
@@ -989,6 +997,9 @@ impl App {
                     let mut browser = Browser::new();
                     browser.follow_cwd = seed.0;
                     browser.set_column_widths(seed.1, seed.2);
+                    // The same seed `fresh_browser` installs: a browser made
+                    // here must not come back in a different order.
+                    browser.set_sorts(seed.3, seed.4);
                     if session.remote_path.starts_with('/') {
                         browser.path = session.remote_path.clone();
                     }
@@ -2746,6 +2757,17 @@ impl eframe::App for App {
         }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // A native dialog answers on a worker thread. Nothing else asks for a
+        // frame while it is open, so without this the answer sat unread until
+        // the next click - the download looked like it had done nothing.
+        if self.tabs.iter().any(|tab| {
+            tab.browser
+                .as_ref()
+                .is_some_and(Browser::waiting_for_dialog)
+        }) || self.saving_log.is_some()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         // A session that is supposed to be running is worth another look even
         // while nobody types: a peer that dies outright can leave the shell
         // waiting for a message that will never arrive, and nothing else would
@@ -3236,6 +3258,9 @@ impl App {
         // Taken out of `self` before the loop borrows `self.tabs`, and put back
         // if no connection turned out to be the one it was typed for.
         let pending_password = self.pending_password.take();
+        // Read before the loop borrows `self.tabs`: focus mode hides the panels
+        // on purpose, and the reopen below must not fight it.
+        let focusing = self.focus_saved.is_some();
         let mut password_landed = false;
         for tab in &mut self.tabs {
             let slot = tab.conn.lock().unwrap().clone();
@@ -3248,7 +3273,14 @@ impl App {
             // The SFTP panel a session asked for opens once there is a
             // transport to fill it: a tab that is still dialling, or one that
             // failed, keeps the whole width for the explanation.
-            if alive && tab.wants_browser && !tab.show_browser {
+            // Not while focus mode is on: it hides the panels deliberately and
+            // puts them back on exit. Reopening here made the dock impossible to
+            // hide with `Ctrl+Shift+F` on any connected tab.
+            if alive
+                && tab.wants_browser
+                && !tab.show_browser
+                && !focusing
+            {
                 tab.show_browser = true;
             }
             // The transport is up, so a password typed at a prompt for this
@@ -4329,15 +4361,15 @@ impl App {
                         self.toggle_find();
                         ui.close();
                     }
-                    if ui.button(tl!("Zoom in\tCtrl+=")).clicked() {
+                    if ui.button(tl!("Zoom in\tCtrl+Alt+=")).clicked() {
                         self.zoom_font(1);
                         ui.close();
                     }
-                    if ui.button(tl!("Zoom out\tCtrl+-")).clicked() {
+                    if ui.button(tl!("Zoom out\tCtrl+Alt+-")).clicked() {
                         self.zoom_font(-1);
                         ui.close();
                     }
-                    if ui.button(tl!("Reset zoom\tCtrl+0")).clicked() {
+                    if ui.button(tl!("Reset zoom\tCtrl+Alt+0")).clicked() {
                         self.store.config.font_size = crate::config::Config::default().font_size;
                         self.dirty = true;
                         ui.close();
@@ -6004,15 +6036,12 @@ impl App {
         if let Some(browser) = tab.browser.as_mut() {
             browser.note_cwd_reported(reported);
             if let (Some(cwd), Some(conn)) = (cwd, conn) {
-                // Remember where the shell is before deciding anything: a
-                // repeat report must not re-list a folder the pane already
-                // shows, and a folder the pane left by hand must still be
-                // reachable when the shell returns to it.
-                let same = browser.path == cwd;
-                browser.note_shell_cwd(cwd.clone());
-                if !same {
-                    browser.follow(&conn, cwd);
-                }
+                // One rule, in one place: `follow` decides whether this report
+                // means a move. A second "is it the same folder" test here used
+                // `browser.path`, which only advances on a successful listing -
+                // so after a failed one this said "already there" and the pane
+                // never retried.
+                browser.follow(&conn, cwd);
             }
         }
     }
@@ -6027,12 +6056,24 @@ impl App {
         // good, and every later frame returned "still in flight", so follow
         // mode never probed again for the life of the view.
         if self.tabs[index].panes[pane].probe_rx.is_some() {
-            let received = self.tabs[index].panes[pane]
+            // `Err(Disconnected)` is not "still in flight": the worker died
+            // without answering. Treating it as pending kept the receiver in
+            // place for good, so the probe never ran again.
+            let received = match self.tabs[index].panes[pane]
                 .probe_rx
                 .as_mut()
-                .and_then(|rx| rx.try_recv().ok());
+                .map(|rx| rx.try_recv())
+            {
+                Some(Ok(answer)) => Some(answer),
+                Some(Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) => {
+                    self.tabs[index].panes[pane].probe_rx = None;
+                    return;
+                }
+                Some(Err(tokio::sync::mpsc::error::TryRecvError::Empty)) => return,
+                None => return,
+            };
             let Some(answer) = received else {
-                return; // still in flight
+                return;
             };
             self.tabs[index].panes[pane].probe_rx = None;
             if answer.is_some() {
@@ -6382,6 +6423,19 @@ fn seeded_browser(config: &crate::config::Config) -> Browser {
     let mut browser = Browser::new();
     browser.follow_cwd = config.sftp_follow_cwd;
     browser.set_column_widths(config.browser_name_width, config.browser_size_width);
+    // The order the user picked last time. Missing here meant a browser created
+    // this way came back sorted by name - two of the four constructors had
+    // already drifted apart, which is how it went unnoticed.
+    browser.set_sorts(
+        crate::ui::browser::Sort::from_config(
+            &config.browser_sort_remote,
+            config.browser_sort_remote_desc,
+        ),
+        crate::ui::browser::Sort::from_config(
+            &config.browser_sort_local,
+            config.browser_sort_local_desc,
+        ),
+    );
     browser
 }
 

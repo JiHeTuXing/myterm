@@ -387,9 +387,9 @@ fn zh(key: &'static str) -> &'static str {
         "Previous match" => "上一个匹配",
         "Next match" => "下一个匹配",
         "Find in terminal\tCtrl+Shift+G" => "在终端中查找\tCtrl+Shift+G",
-        "Zoom in\tCtrl+=" => "放大字号\tCtrl+=",
-        "Zoom out\tCtrl+-" => "缩小字号\tCtrl+-",
-        "Reset zoom\tCtrl+0" => "重置字号\tCtrl+0",
+        "Zoom in\tCtrl+Alt+=" => "放大字号\tCtrl+=",
+        "Zoom out\tCtrl+Alt+-" => "缩小字号\tCtrl+-",
+        "Reset zoom\tCtrl+Alt+0" => "重置字号\tCtrl+0",
         "Next view\tAlt+Down" => "下一个视图\tAlt+下",
         "Previous view\tAlt+Up" => "上一个视图\tAlt+上",
         "What you type here is sent to every view of this tab" =>
