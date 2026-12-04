@@ -384,6 +384,15 @@ pub struct Browser {
     pub requested: Option<String>,
     /// Bumped on every local refresh; only the newest answer is applied.
     local_generation: u64,
+    /// The folder whose listing failed, why, and when to try again.
+    ///
+    /// Follow mode re-offers the shell's directory every frame. Without a
+    /// memory of the failure the pane asked for the same missing folder again
+    /// and again - one request per frame against a server that had already
+    /// said no. A folder that failed is retried only after a pause, so a
+    /// transient error still recovers and a permanent one does not hammer the
+    /// server.
+    failed: Option<(String, String, Instant)>,
     /// Whether this tab has a shell that follow mode can track.
     ///
     /// Set by the app when the browser belongs to a terminal tab. A browser in
@@ -488,6 +497,7 @@ impl Browser {
             follow_changed: false,
             requested: None,
             local_generation: 0,
+            failed: None,
             swap_side: false,
             follow_available: false,
             follow_hint_dismissed: false,
@@ -550,6 +560,13 @@ impl Browser {
     /// and the pane refused because it had been to that folder once before.
     /// Kept separate from `follow` so it can be tested without a connection.
     fn should_follow(&self, path: &str) -> bool {
+        // A folder that just failed is not asked for again this frame, or the
+        // next few: the shell reports its directory every frame.
+        if let Some((failed, _, at)) = &self.failed {
+            if failed == path && at.elapsed() < FAILED_RETRY_AFTER {
+                return false;
+            }
+        }
         if path == self.path && !self.loading {
             return false;
         }
@@ -564,6 +581,15 @@ impl Browser {
         self.should_follow(path)
     }
 
+    /// Move the failure clock back, so the retry path can be tested without
+    /// sleeping for it.
+    #[cfg(test)]
+    pub fn fail_now_elapsed_for_test(&mut self) {
+        if let Some((_, _, at)) = &mut self.failed {
+            *at = Instant::now() - FAILED_RETRY_AFTER * 2;
+        }
+    }
+
     /// The shell is at `path` right now, whether or not this pane moved.
     ///
     /// Recorded so the next `cd` in the shell can be told apart from a repeat
@@ -576,6 +602,12 @@ impl Browser {
         // listing that fails must not leave the pane believing it is still in
         // the old folder, or follow mode would skip the retry.
         self.requested = Some(path.clone());
+        // A new destination clears the old failure: the user (or the shell)
+        // asked for something else, and that may well work.
+        if self.failed.as_ref().is_some_and(|(failed, _, _)| failed != &path) {
+            self.failed = None;
+            self.error = None;
+        }
         self.path_buffer = path.clone();
         self.loading = true;
         // The rows on screen belong to the folder being left. Dropping them
@@ -755,17 +787,19 @@ impl Browser {
                             self.path_buffer = path;
                             self.entries = entries;
                             self.error = None;
+                            self.failed = None;
                         }
                         Err(err) => {
                             // The requested folder is still where the pane is
                             // pointed - the path box shows it - but `path`
                             // itself is left alone: it means "a folder that
-                            // listed successfully", and follow mode compares it
-                            // to decide whether it has arrived. Writing it here
-                            // made a failed folder look like the current one, so
-                            // the retry never happened.
+                            // listed successfully". The failure is remembered
+                            // instead, so the next frame's identical request is
+                            // skipped rather than fired at a server that has
+                            // already answered.
                             self.entries.clear();
-                            self.error = Some(err);
+                            self.error = Some(err.clone());
+                            self.failed = Some((requested.clone(), err, Instant::now()));
                         }
                     }
                 }
@@ -2916,6 +2950,14 @@ const MIN_SIDE_COLUMNS: f32 = 80.0;
 /// such drift a config write; a quarter point is far smaller than any drag.
 const COLUMN_COMMIT_EPS: f32 = 0.25;
 
+/// How long a folder that failed to list is left alone.
+///
+/// Follow mode re-offers the shell's directory every frame, so without a pause
+/// a missing folder was requested sixty times a second. Long enough to stop
+/// that, short enough that a folder which appears again is picked up without
+/// the user doing anything.
+const FAILED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Clamp a stored width back into range.
 ///
 /// `config.toml` is a text file a user can edit, and a width of `0` or `nan`
@@ -3604,8 +3646,19 @@ mod tests {
         assert_eq!(browser.path, "/good", "a failed folder became the current one");
         assert!(browser.error.is_some());
         assert!(!browser.loading);
-        // And the same folder can be asked for again.
-        assert!(browser.should_follow_for_test("/missing"));
+        // The same folder is not asked for again immediately - the shell
+        // reports its directory every frame - but it is not given up on
+        // either.
+        assert!(
+            !browser.should_follow_for_test("/missing"),
+            "a folder that just failed was requested again"
+        );
+        // After the pause it is retried, so a temporary failure recovers.
+        browser.fail_now_elapsed_for_test();
+        assert!(
+            browser.should_follow_for_test("/missing"),
+            "a failed folder was never retried"
+        );
     }
 
     /// A slow listing must not overwrite a newer folder.

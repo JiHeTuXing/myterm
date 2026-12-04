@@ -5988,7 +5988,15 @@ impl App {
             let browser = self.fresh_browser();
             self.tabs[index].browser = Some(browser);
         }
-        self.tabs[index].browser.as_mut()
+        let terminal = matches!(self.tabs[index].kind, TabKind::Terminal);
+        let browser = self.tabs[index].browser.as_mut()?;
+        // Following needs a shell to report its directory. Set here, where the
+        // dock is handed to a tab, because a browser created from a *terminal*
+        // tab and one created for an SFTP tab are the same struct otherwise:
+        // leaving this false hid the follow switch (and its "not reported yet"
+        // note) on every tab, which is how the control disappeared entirely.
+        browser.follow_available = terminal;
+        Some(browser)
     }
 
     /// Feed the browser the focused view's latest reported directory, and walk

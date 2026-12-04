@@ -27,10 +27,18 @@ impl SingleInstance {
     /// starting is more useful than refusing for a reason that has nothing to
     /// do with a second window.
     pub fn acquire() -> std::io::Result<Option<Self>> {
+        Self::acquire_at(&crate::config::store_dir())
+    }
+
+    /// The lock itself, against an explicit directory.
+    ///
+    /// Split out so a test can drive it without touching the user's real
+    /// settings directory, and without setting `MYTERM_HOME` - which is
+    /// process-wide and other tests (recovery) already rewrite.
+    pub fn acquire_at(dir: &std::path::Path) -> std::io::Result<Option<Self>> {
         use std::os::unix::io::AsRawFd;
 
-        let dir = crate::config::store_dir();
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(dir)?;
         let path = dir.join("myterm.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -40,6 +48,20 @@ impl SingleInstance {
         // SAFETY: `flock` takes a file descriptor and a flag; the descriptor is
         // owned by `file` and outlives this call.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if !locked {
+            // Only "held by someone else" means another window. A filesystem
+            // that cannot lock at all - NFS without lockd answers `ENOLCK` -
+            // used to look like contention, and myterm refused to start for
+            // ever with a stale pid for an excuse. Any other errno starts.
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EWOULDBLOCK) => return Ok(None),
+                _ => {
+                    log::warn!("could not lock {}: {err}; starting anyway", path.display());
+                    return Ok(Some(Self { _file: file }));
+                }
+            }
+        }
         if locked {
             // Recorded for the message the *next* launch prints. Best effort:
             // the file is advisory and the pid may be gone.
@@ -66,24 +88,42 @@ impl SingleInstance {
 mod tests {
     use super::*;
 
-    /// A second lock in the same process still fails, and releasing the first
+    /// A second lock in the same directory is refused, and releasing the first
     /// lets it through. This is the property the launcher relies on.
+    ///
+    /// Uses a temporary directory rather than the real settings directory: the
+    /// old version locked `$HOME/.config/myterm`, refused whenever myterm was
+    /// already running, created that directory on a machine that had never run
+    /// it, and raced the tests that rewrite `MYTERM_HOME`.
     #[test]
     fn the_second_lock_is_refused_until_the_first_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
         // `flock` is per open file description, so two opens in one process
         // behave like two processes for this purpose.
-        let first = SingleInstance::acquire().expect("the first lock must not error");
+        let first = SingleInstance::acquire_at(dir.path()).expect("the first lock must not error");
         assert!(first.is_some(), "the first lock was refused");
-        let second = SingleInstance::acquire().expect("the second lock must not error");
+        let second = SingleInstance::acquire_at(dir.path()).expect("the second lock must not error");
         assert!(
             second.is_none(),
             "a second window was allowed into the same settings directory"
         );
         drop(first);
-        let third = SingleInstance::acquire().expect("a released lock must be retakeable");
+        let third =
+            SingleInstance::acquire_at(dir.path()).expect("a released lock must be retakeable");
         assert!(
             third.is_some(),
             "the lock stayed held after its owner went away"
         );
+    }
+
+    /// Two settings directories both get a window.
+    #[test]
+    fn different_directories_do_not_contend() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = SingleInstance::acquire_at(a.path()).unwrap();
+        let other = SingleInstance::acquire_at(b.path()).unwrap();
+        assert!(first.is_some());
+        assert!(other.is_some(), "a second settings directory was refused");
     }
 }

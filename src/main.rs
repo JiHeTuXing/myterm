@@ -40,7 +40,10 @@ fn main() -> eframe::Result {
 
     let config = Config::load();
 
-    // `use_input_method = false` means "never touch XIM".
+    // `use_input_method = false` means "do not talk to the desktop input
+    // method". winit still makes the built-in local input method available,
+    // which speaks to Xlib only, so fcitx (or whatever is wedged) is never
+    // contacted.
     //
     // XIM is the only part of the X stack that can park this process with no
     // timeout and no cancellation: `XOpenIM` at startup and `XSetICValues` on
@@ -74,8 +77,13 @@ fn main() -> eframe::Result {
     //
     // `--recover` takes the same lock: it *is* the window, restarted, and the
     // old process has already exited by the time it runs.
+    // A launch that names a connection is a request for that session, not a
+    // stray second click, so it is allowed a window of its own.
     #[cfg(unix)]
-    let _instance = match myterm::single_instance::SingleInstance::acquire() {
+    let _instance = if cli.asks_to_connect() {
+        None
+    } else {
+        match myterm::single_instance::SingleInstance::acquire() {
         Ok(Some(guard)) => Some(guard),
         // Another window owns the directory. Say so and stop.
         Ok(None) => {
@@ -106,9 +114,10 @@ fn main() -> eframe::Result {
         }
         // The lock file could not be created: starting is more useful than
         // refusing because a settings directory is read-only.
-        Err(err) => {
-            log::warn!("could not take the single-instance lock: {err}");
-            None
+            Err(err) => {
+                log::warn!("could not take the single-instance lock: {err}");
+                None
+            }
         }
     };
     let viewport = egui::ViewportBuilder::default()

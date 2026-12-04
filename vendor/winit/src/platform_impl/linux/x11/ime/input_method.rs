@@ -179,12 +179,15 @@ unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXi
         .map(|atom| atom as _)
         .collect::<Vec<_>>();
 
-    // `with_capacity` gives a dangling pointer when the length is zero, and
-    // `XGetAtomNames` writes `atoms.len()` slots through it: with no XIM
-    // servers - the normal case when the input method has died - that wrote
-    // into a zero-sized allocation. `resize` gives a real buffer.
+    // One null slot per atom: `XGetAtomNames` writes exactly that many.
+    //
+    // The status it returns is the part that matters. On failure it leaves the
+    // slots as they were - null - and `CStr::from_ptr(null)` below is then
+    // undefined behaviour, not an error. Reading a null is what turned "this
+    // desktop has no XIM servers" into a crash inside the input-method setup,
+    // at the exact moment the input method was not there.
     let mut names: Vec<*const c_char> = vec![std::ptr::null(); atoms.len()];
-    unsafe {
+    let ok = unsafe {
         (xconn.xlib.XGetAtomNames)(
             xconn.display,
             atoms.as_mut_ptr(),
@@ -192,6 +195,17 @@ unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXi
             names.as_mut_ptr() as _,
         )
     };
+    if ok == 0 || names.iter().any(|name| name.is_null()) {
+        // A failed `XGetAtomNames` leaves null slots; draining what was
+        // allocated and reporting "no XIM servers" is the honest answer.
+        unsafe { names.set_len(0) };
+        return Err(GetXimServersError::XError(XError {
+            description: "XGetAtomNames failed".into(),
+            error_code: 0,
+            request_code: 0,
+            minor_code: 0,
+        }));
+    }
     unsafe { names.set_len(atoms.len()) };
 
     let mut formatted_names = Vec::with_capacity(names.len());

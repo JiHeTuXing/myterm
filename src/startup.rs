@@ -72,6 +72,17 @@ impl Args {
         self.jumpserver
     }
 
+    /// Whether this launch asks for a particular connection.
+    ///
+    /// A second launch with a destination is a request for *that* session, not
+    /// a stray click: `myterm ssh://host` or `myterm -s prod` must open a
+    /// window even when one is already running. Only a launch with nothing to
+    /// say - which is what a user clicking the icon twice produces - is
+    /// refused.
+    pub fn asks_to_connect(&self) -> bool {
+        self.session.is_some() || self.host.is_some() || self.hostname.is_some()
+    }
+
     pub fn into_startup(self, config: &Config) -> Startup {
         let explicit_host = self.hostname.is_some();
         let destination = self.hostname.or(self.host);
