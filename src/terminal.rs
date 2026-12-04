@@ -1058,6 +1058,63 @@ impl Emulator {
         Some(out.trim_end().to_string())
     }
 
+    /// The text of the input line, prompt included, when the caret sits at the
+    /// end of it and there is nothing under or to the right of the caret.
+    ///
+    /// This is what tells a shell prompt from a full-screen program that draws
+    /// its own input box in the normal screen: qoder, claude code and friends
+    /// never switch to the alternate screen, so the check in `suggestions` did
+    /// not keep the history list out of their UI. A shell leaves the caret at
+    /// the end of the typed line with the rest of the row blank; a TUI paints a
+    /// box, a border or a status line on the rows below.
+    pub fn prompt_line(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        let (row, col) = self.cursor();
+        let (rows, cols) = screen.size();
+        if row >= rows || col > cols {
+            return None;
+        }
+        // The caret has to be at the end of what it is on: nothing to its
+        // right. A TUI puts its border, a hint or a closing glyph there.
+        // Counted in cells, not bytes - a prompt with Chinese in it is several
+        // bytes per column.
+        for right in col..cols {
+            let Some(cell) = screen.cell(row, right) else {
+                continue;
+            };
+            if !cell.contents().trim().is_empty() {
+                return None;
+            }
+        }
+        let line = self.row_text(row, cols);
+        // And it has to *look* like a shell prompt. The caret test alone passed
+        // for a program whose own caret sat at the end of its border row, which
+        // is the case this exists for. Every shell in common use puts one of
+        // these characters on the prompt line; a TUI border, a ruler or a
+        // status bar does not. Checked anywhere in the line rather than at its
+        // end: by the time a suggestion matters the user has typed past the
+        // prompt, so the line reads `$ ls`.
+        // Near the start, not anywhere: `#` and `>` are common in output
+        // (Markdown headings, quotations, shell comments) and a line of prose
+        // must not be mistaken for a prompt. A real prompt is short - a user
+        // name, a host, a path - so it fits in the leading part of the row.
+        let head: String = line.chars().take(PROMPT_HEAD).collect();
+        let looks_like_prompt = head
+            .chars()
+            .any(|ch| matches!(ch, '$' | '#' | '%' | '>' | '\u{276f}' | '\u{279c}'));
+        if !looks_like_prompt {
+            return None;
+        }
+        // Anything painted below the caret means this is not the last line of
+        // a shell: a box around the input, a footer, a status line.
+        for below in (row + 1)..rows {
+            if !self.row_text(below, cols).trim().is_empty() {
+                return None;
+            }
+        }
+        Some(line)
+    }
+
     pub fn cursor(&self) -> (u16, u16) {
         self.parser.screen().cursor_position()
     }
@@ -1091,6 +1148,10 @@ pub struct SearchHit {
     pub len: u16,
 }
 
+
+/// How much of the caret's row may hold the prompt before it stops looking
+/// like a prompt. A user@host:path prompt fits; a paragraph of output does not.
+const PROMPT_HEAD: usize = 64;
 
 /// The input-affecting modes of the remote application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1590,6 +1651,52 @@ mod tests {
         assert!(
             emu.visible_text().contains("deep target"),
             "scrolling to a hit did not bring it on screen"
+        );
+    }
+
+    /// The history list must stay out of a full-screen program's input box.
+    ///
+    /// qoder, claude code and similar tools never switch to the alternate
+    /// screen, so `alternate_screen` cannot keep the list away from them. What
+    /// they do have is a box drawn around the caret: something below the caret
+    /// row, or to its right, which a shell prompt never leaves behind.
+    #[test]
+    fn only_a_plain_shell_prompt_counts_as_a_prompt_line() {
+        // A shell: prompt on the last used row, caret at the end, rest blank.
+        let mut emu = Emulator::new(6, 40, 1_000);
+        emu.feed(b"\x1b[2J\x1b[H$ ls");
+        assert!(
+            emu.prompt_line().is_some(),
+            "a plain prompt was not recognised: the list never shows for a shell"
+        );
+
+        // A TUI in the normal screen: a border drawn below the caret row.
+        let mut tui = Emulator::new(6, 40, 1_000);
+        tui.feed(b"\x1b[2J\x1b[H\x1b[2;1H> \x1b[4;1H+----------------------+");
+        {
+            let screen = tui.parser.screen();
+            let (r, c) = screen.cursor_position();
+            eprintln!("cursor={r},{c} size={:?}", screen.size());
+            for row in 0..6 {
+                let mut line = String::new();
+                for col in 0..40 {
+                    if let Some(cell) = screen.cell(row, col) { line.push_str(cell.contents()); }
+                }
+                eprintln!("row{row}={:?}", line.trim_end());
+            }
+        }
+        assert!(
+            tui.prompt_line().is_none(),
+            "a box below the caret still counted as a prompt"
+        );
+
+        // And a box to the right of the caret: a hint or a closing border.
+        let mut right = Emulator::new(6, 40, 1_000);
+        right.feed(b"\x1b[2J\x1b[H\x1b[2;1H> |");
+        right.feed(b"\x1b[2;3H");
+        assert!(
+            right.prompt_line().is_none(),
+            "text right of the caret still counted as a prompt"
         );
     }
 

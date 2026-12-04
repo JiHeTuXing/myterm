@@ -1640,6 +1640,21 @@ mod vault_tests {
         assert_eq!(defaults.browser_name_width, 260.0);
     }
 
+    /// The strip's own edge round-trips, and an old file without it defaults
+    /// to the left rather than failing to parse.
+    #[test]
+    fn the_tab_strip_edge_round_trips_and_defaults() {
+        let config: Config = toml::from_str("theme = \"paper\"\n").unwrap();
+        assert!(!config.tab_side_on_right, "an old config puts the strip left");
+
+        let mut config = Config::default();
+        config.tab_side_on_right = true;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("tab_side_on_right = true"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(back.tab_side_on_right);
+    }
+
     /// The side position round-trips through the file as `"side"`.
     #[test]
     fn the_tab_bar_position_round_trips() {

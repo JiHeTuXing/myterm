@@ -983,6 +983,22 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
     // Which edge, but only when there is a column to put somewhere. Its own
     // setting: the session list it used to follow can be hidden, and then the
     // only switch that moved the strip went away with it.
+    // The session list's edge, for the same reason: its own switch lives in
+    // the list, and hiding the list took it away.
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(t!("Session list side"));
+        let sides = [tl!("Left"), tl!("Right")];
+        let labels: Vec<&str> = sides.iter().map(String::as_str).collect();
+        let current = usize::from(config.sidebar_on_right);
+        if let Some(index) = theme::segmented(ui, &labels, current) {
+            let right = index == 1;
+            if right != config.sidebar_on_right {
+                config.sidebar_on_right = right;
+                changed = true;
+            }
+        }
+    });
     if config.tab_bar_position == crate::config::TabBarPosition::Side {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1168,6 +1184,14 @@ fn config_page(
             });
             ui.end_row();
         });
+
+    theme::section(ui, tl!("Window"));
+    // The status bar has no other switch: without this, turning it off (a
+    // hand-edited config, or a build that once exposed it) left the only way
+    // back in the file itself.
+    changed |= ui
+        .checkbox(&mut config.show_statusbar, t!("Show the status bar"))
+        .changed();
 
     theme::section(ui, tl!("Behaviour"));
     changed |= ui

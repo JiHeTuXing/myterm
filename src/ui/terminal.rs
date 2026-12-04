@@ -1389,6 +1389,11 @@ pub fn show(
             ime_output(ui, cells, term.cursor(), style, &st.ime);
         }
         if focused {
+            // Whether the caret sits on a plain shell prompt. Asked while the
+            // emulator lock is still held; `suggestions` only gets the mode
+            // flags, which cannot tell a shell from a TUI drawn in the normal
+            // screen.
+            let on_prompt = term.prompt_line().is_some();
             suggestions(
                 ui,
                 cells,
@@ -1397,6 +1402,7 @@ pub fn show(
                 st,
                 term_state,
                 term.scroll_offset,
+                on_prompt,
             );
         }
     }
@@ -1450,6 +1456,7 @@ fn suggestions(
     st: &mut State,
     term_state: TermState,
     scroll_offset: usize,
+    on_prompt: bool,
 ) {
     st.suggesting = false;
     // A full-screen program owns every cell of the screen; a list drawn over it
@@ -1461,6 +1468,13 @@ fn suggestions(
         return;
     }
     if !st.suggest {
+        st.pick = 0;
+        return;
+    }
+    // Not a shell prompt: qoder, claude code and other full-screen programs
+    // draw their own input box in the *normal* screen, so `alternate_screen`
+    // above does not cover them. The list would land inside their UI.
+    if !on_prompt {
         st.pick = 0;
         return;
     }

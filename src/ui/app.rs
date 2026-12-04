@@ -4389,6 +4389,10 @@ impl App {
                         }
                         ui.close();
                     }
+                    if ui.button(tl!("Transfer queue\tCtrl+Shift+U")).clicked() {
+                        self.show_transfers = true;
+                        ui.close();
+                    }
                     if ui.button(tl!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
                         self.toggle_sidebar();
                         ui.close();
@@ -5163,7 +5167,10 @@ impl App {
             // to show or hide - and a local shell has no server to browse, so
             // the switch only appears on a remote tab that can really open one.
             // On a local tab it used to draw, press and do nothing.
-            if dock_kind != TabKind::Sftp && self.tabs[index].session.protocol.is_remote() {
+            // Only a terminal tab has a dock that can be shown and hidden: an
+            // SFTP tab *is* the browser, and an SCP tab draws one without a
+            // switch, so a switch there pressed and did nothing.
+            if dock_kind == TabKind::Terminal && self.tabs[index].session.protocol.is_remote() {
                 let (icon, tip) = if dock_shown {
                     ("\u{2630}", t!("Hide the file browser"))
                 } else {
@@ -6774,6 +6781,11 @@ impl App {
                         self.store.config.browser_name_width,
                         self.store.config.browser_size_width,
                     );
+                    // The suggestion switch is stored on every pane, seeded
+                    // when the pane was made. Reading it only there meant
+                    // unticking it changed nothing until the next tab - which
+                    // is why it looked like the setting did not work.
+                    let suggest_was = self.store.config.history_suggest;
                     if dialogs::settings_dialog(
                         ui,
                         &mut self.store.config,
@@ -6794,6 +6806,17 @@ impl App {
                     );
                     if columns_are != columns_were {
                         self.apply_column_widths_everywhere(columns_are.0, columns_are.1);
+                    }
+                    if self.store.config.history_suggest != suggest_was {
+                        let suggest = self.store.config.history_suggest;
+                        for tab in &mut self.tabs {
+                            for pane in &mut tab.panes {
+                                pane.view.suggest = suggest;
+                                if !suggest {
+                                    pane.view.suggesting = false;
+                                }
+                            }
+                        }
                     }
                     if security && (self.store.sessions_writable() || self.store.sessions_locked())
                     {
