@@ -980,6 +980,25 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
         .size(11.0)
         .color(muted),
     );
+    // Which edge, but only when there is a column to put somewhere. Its own
+    // setting: the session list it used to follow can be hidden, and then the
+    // only switch that moved the strip went away with it.
+    if config.tab_bar_position == crate::config::TabBarPosition::Side {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(t!("Strip side"));
+            let sides = [tl!("Left"), tl!("Right")];
+            let labels: Vec<&str> = sides.iter().map(String::as_str).collect();
+            let current = usize::from(config.tab_side_on_right);
+            if let Some(index) = theme::segmented(ui, &labels, current) {
+                let right = index == 1;
+                if right != config.tab_side_on_right {
+                    config.tab_side_on_right = right;
+                    changed = true;
+                }
+            }
+        });
+    }
 
     // The palette list is *within* a look now. The old list offered dark and
     // light schemes side by side and let a user pick one that could not be

@@ -28,6 +28,90 @@ const KEEP_FINISHED: std::time::Duration = std::time::Duration::from_secs(2);
 /// the handful of steps a person actually walks.
 const HISTORY_CAP: usize = 256;
 
+/// What the file lists are ordered by, and which way.
+///
+/// Folders always come first: they are what a file browser is for, and mixing
+/// them into a size-ordered list buries every directory among the files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sort {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        // The listing arrives in the server's own order, which is usually name
+        // order already; starting with an explicit ascending name sort means
+        // the first click on a header always does something visible.
+        Self {
+            key: SortKey::Name,
+            descending: false,
+        }
+    }
+}
+
+impl Sort {
+    /// What clicking `key` means when this is the current sort.
+    ///
+    /// Name starts ascending (A first, what people expect); size and time start
+    /// descending, because "the biggest" and "the newest" are the questions
+    /// those columns get asked.
+    fn clicked(self, key: SortKey) -> Self {
+        if self.key == key {
+            Self {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            Self {
+                key,
+                descending: !matches!(key, SortKey::Name),
+            }
+        }
+    }
+}
+
+/// Order two rows of either kind of listing.
+///
+/// Written once for remote and local: the two row types are different structs
+/// with the same four fields, so this takes them by value and the callers pass
+/// the pieces in. Directories stay ahead of files in both directions - a
+/// descending sort that put `..`-style folders at the bottom would hide them
+/// behind a thousand files.
+fn compare_rows(
+    sort: Sort,
+    a: (bool, &str, u64, i64),
+    b: (bool, &str, u64, i64),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a_dir, a_name, a_size, a_time) = a;
+    let (b_dir, b_name, b_size, b_time) = b;
+    // Folders first, always, whatever the column and direction.
+    let by_kind = b_dir.cmp(&a_dir);
+    if by_kind != Ordering::Equal {
+        return by_kind;
+    }
+    let primary = match sort.key {
+        // Case-insensitive, because `note` and `Note` next to each other is
+        // what people expect from a file list; the raw comparison breaks ties
+        // so two names that differ only in case keep a stable order.
+        SortKey::Name => a_name
+            .to_lowercase()
+            .cmp(&b_name.to_lowercase())
+            .then_with(|| a_name.cmp(b_name)),
+        SortKey::Size => a_size.cmp(&b_size),
+        SortKey::Modified => a_time.cmp(&b_time),
+    };
+    if sort.descending { primary.reverse() } else { primary }
+}
+
 /// One row of the local pane.
 #[derive(Debug, Clone)]
 pub struct LocalEntry {
@@ -140,6 +224,11 @@ pub struct Browser {
     /// not reach a table that had already been dragged. The counter is compared
     /// against the value the table was last built with, and a mismatch drops the
     /// cached state for one frame.
+    /// How each pane's rows are ordered. The two panes are independent: a
+    /// remote folder is often best read newest-first while the local one stays
+    /// alphabetical.
+    sort_remote: Sort,
+    sort_local: Sort,
     seed_generation: u64,
     /// The generation each pane last rebuilt its table for.
     ///
@@ -270,6 +359,8 @@ impl Browser {
         Self {
             path: "/".into(),
             dock_height: 400.0,
+            sort_remote: Sort::default(),
+            sort_local: Sort::default(),
             column_name: 260.0,
             column_size: 78.0,
             pending_columns: None,
@@ -1334,9 +1425,20 @@ impl Browser {
                 );
             });
         }
-        let rows: Vec<usize> = (0..self.entries.len())
+        let mut rows: Vec<usize> = (0..self.entries.len())
             .filter(|i| self.matches_filter(&self.entries[*i].name))
             .collect();
+        {
+            let sort = self.sort_remote;
+            let entries = &self.entries;
+            rows.sort_by(|a, b| {
+                let row = |i: usize| {
+                    let e = &entries[i];
+                    (e.is_dir(), e.name.as_str(), e.size, e.mtime)
+                };
+                compare_rows(sort, row(*a), row(*b))
+            });
+        }
         let mut cmd = RemoteCmd::default();
         // Walking out of a folder belongs in the list itself, not only on the
         // toolbar above it. The root has no parent to offer.
@@ -1344,9 +1446,6 @@ impl Browser {
         let can_up = connected && parent != self.path;
 
         let muted = theme::muted(ui);
-        let head = |ui: &mut Ui, text: &str| {
-            ui.label(RichText::new(text).size(11.5).strong().color(muted));
-        };
         let fitted = fit_columns(
             ui.available_width(),
             self.column_name,
@@ -1396,21 +1495,27 @@ impl Browser {
         }
         table
             .header(24.0, |mut row| {
+                let mut sort = self.sort_remote;
                 row.col(|ui| {
-                    head(ui, t!("Name"));
+                    if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                        sort = sort.clicked(SortKey::Name);
+                    }
                 });
                 row.col(|ui| {
-                    head(ui, t!("Size"));
+                    if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                        sort = sort.clicked(SortKey::Size);
+                    }
                 });
                 if show_time {
                     row.col(|ui| {
-                        head(ui, t!("Modified"));
+                        if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                            sort = sort.clicked(SortKey::Modified);
+                        }
                     });
                 }
-                // The flexible tail column takes the leftover width and has no
-                // heading. `egui_extras` requires every column to be filled,
-                // so it still gets a (blank) cell here and in each row.
-                row.col(|_ui| {});
+                if sort != self.sort_remote {
+                    self.sort_remote = sort;
+                }
             })
             .body(|mut body| {
                 // The dragged widths are only known once the body has laid
@@ -1472,11 +1577,6 @@ impl Browser {
                                 }));
                             });
                         }
-                        // The flexible tail column: blank, but it belongs to
-                        // the row so a click past the timestamp still selects.
-                        row.col(|ui| {
-                            cells.push(cell(ui, "remote-tail", index, |_ui| {}));
-                        });
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
@@ -1571,16 +1671,24 @@ impl Browser {
     }
 
     fn local_table(&mut self, ui: &mut Ui) -> LocalCmd {
-        let rows: Vec<usize> = (0..self.local.len())
+        let mut rows: Vec<usize> = (0..self.local.len())
             .filter(|i| self.matches_filter(&self.local[*i].name))
             .collect();
+        {
+            let sort = self.sort_local;
+            let entries = &self.local;
+            rows.sort_by(|a, b| {
+                let row = |i: usize| {
+                    let e = &entries[i];
+                    (e.is_dir, e.name.as_str(), e.size, e.mtime)
+                };
+                compare_rows(sort, row(*a), row(*b))
+            });
+        }
         let mut cmd = LocalCmd::default();
         let parent = self.local_path.parent().map(PathBuf::from);
 
         let muted = theme::muted(ui);
-        let head = |ui: &mut Ui, text: &str| {
-            ui.label(RichText::new(text).size(11.5).strong().color(muted));
-        };
         let fitted = fit_columns(
             ui.available_width(),
             self.column_name,
@@ -1618,16 +1726,26 @@ impl Browser {
         }
         table
             .header(24.0, |mut row| {
+                let mut sort = self.sort_local;
                 row.col(|ui| {
-                    head(ui, t!("Name"));
+                    if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                        sort = sort.clicked(SortKey::Name);
+                    }
                 });
                 row.col(|ui| {
-                    head(ui, t!("Size"));
+                    if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                        sort = sort.clicked(SortKey::Size);
+                    }
                 });
                 if show_time {
                     row.col(|ui| {
-                        head(ui, t!("Modified"));
+                        if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                            sort = sort.clicked(SortKey::Modified);
+                        }
                     });
+                }
+                if sort != self.sort_local {
+                    self.sort_local = sort;
                 }
             })
             .body(|mut body| {
@@ -1682,11 +1800,6 @@ impl Browser {
                                 }));
                             });
                         }
-                        // The flexible tail column: blank, but it belongs to
-                        // the row so a click past the timestamp still selects.
-                        row.col(|ui| {
-                            cells.push(cell(ui, "local-tail", index, |_ui| {}));
-                        });
                         for response in cells {
                             let response = response.on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
@@ -2256,12 +2369,35 @@ fn parent_row(row: &mut TableRow<'_, '_>, tag: &str, show_time: bool, muted: Col
     row.col(|ui| grab(ui, "\u{1f4c1} \u{2026}", true));
     row.col(|ui| grab(ui, "--", false));
     if show_time {
+        // The last real column: its cell takes the leftover width, so a click
+        // past the timestamp still belongs to the row.
         row.col(|ui| grab(ui, "", false));
     }
-    // The flexible tail column; clicking it belongs to the row too.
-    row.col(|ui| grab(ui, "", false));
     row.set_hovered(hovered);
     up
+}
+
+/// One column heading, clickable, showing which column orders the list.
+///
+/// The arrow is the part that answers "what is sorting this?" - without it a
+/// clicked header looks the same as an unclicked one and the list appears to
+/// shuffle for no reason.
+fn sort_head(ui: &mut Ui, text: &str, key: SortKey, current: Sort) -> bool {
+    let muted = theme::muted(ui);
+    let active = current.key == key;
+    let arrow = if active {
+        if current.descending { " \u{25be}" } else { " \u{25b4}" }
+    } else {
+        ""
+    };
+    let label = egui::RichText::new(format!("{text}{arrow}"))
+        .size(11.5)
+        .strong()
+        .color(if active { ui.visuals().text_color() } else { muted });
+    ui.add(egui::Label::new(label).sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(t!("Click to sort by this column"))
+        .clicked()
 }
 
 /// The row a remote menu was opened on, as the properties window's first draft.
@@ -2393,12 +2529,24 @@ fn fit_columns(width: f32, name: f32, size: f32, spacing: f32) -> Columns {
             .at_most(cap_size)
             .clip(true),
     ];
+    // The last column is a `remainder` so it fills the pane: an extra blank
+    // stretch column after the real ones was the fourth, empty column users
+    // saw on the right. `egui_extras` fills a trailing remainder exactly, so
+    // the timestamp - or the size when there is no room for one - has to be
+    // that column. It cannot be dragged; the name and size columns can, which
+    // is what this was for.
     if show_time {
-        columns.push(Column::initial(TIME_WIDTH).clip(true));
+        columns.push(Column::remainder().at_least(TIME_WIDTH).clip(true));
+    } else {
+        // Nothing to stretch into: the size column takes the leftover width
+        // instead of a phantom fourth column.
+        if let Some(last) = columns.last_mut() {
+            *last = Column::remainder()
+                .at_least(SIZE_MIN.min(size))
+                .at_most(cap_size)
+                .clip(true);
+        }
     }
-    // A stretch column at the end soaks up whatever is left over. Without it
-    // the table would either stop short of the pane's edge or overflow it.
-    columns.push(Column::remainder());
     Columns {
         columns,
         name,
@@ -3019,24 +3167,71 @@ mod tests {
             .expect("parent_row exists");
         let parent_body = parent_row.split("fn remote_info").next().unwrap();
         let parent_cells = parent_body.matches("row.col(").count();
-        // name, size, (time), tail
-        assert_eq!(parent_cells, 4, "parent_row fills name/size/time/tail");
+        // name, size, (time) - and no blank tail. An extra stretch column was
+        // the fourth, empty column people saw on the right.
+        assert_eq!(parent_cells, 3, "parent_row fills name/size/time");
 
         // A pane with room for the stored widths *and* the timestamp shows it:
-        // 260 + 78 + 108 plus three gaps fits in 560.
+        // 260 + 78 + 108 plus two gaps fits in 560.
         let wide = fit_columns(560.0, 260.0, 78.0, 8.0);
         assert!(wide.show_time, "a 560px pane has room for all three columns");
-        assert_eq!(wide.columns.len(), 2 + 1 + 1, "name, size, modified, tail");
+        assert_eq!(wide.columns.len(), 3, "name, size, modified");
 
         // 400px is not: the timestamp would have to come out of the name
         // column, and a readable name is worth more than a date.
         let tight = fit_columns(400.0, 260.0, 78.0, 8.0);
         assert!(!tight.show_time, "the timestamp ate the name column");
-        assert_eq!(tight.columns.len(), 2 + 1, "name, size, tail");
+        assert_eq!(tight.columns.len(), 2, "name, size");
 
         let narrow = fit_columns(200.0, 260.0, 78.0, 8.0);
         assert!(!narrow.show_time, "no room for the timestamp in a 200px pane");
-        assert_eq!(narrow.columns.len(), 2 + 1, "name, size, tail");
+        assert_eq!(narrow.columns.len(), 2, "name, size");
+    }
+
+    /// Folders stay above files in both directions, and the arrow asks for the
+    /// direction people want from that column.
+    #[test]
+    fn sorting_keeps_folders_first_and_switches_direction() {
+        use SortKey::*;
+        let dir = (true, "zdir", 0u64, 10i64);
+        let file_a = (false, "alpha", 300, 30);
+        let file_b = (false, "Beta", 100, 20);
+
+        // Name, ascending: A first among files, folders above both.
+        let sort = Sort::default();
+        let mut rows = [file_b, file_a, dir];
+        rows.sort_by(|a, b| compare_rows(sort, *a, *b));
+        assert_eq!(rows[0].1, "zdir", "a folder lost to a file");
+        assert_eq!(rows[1].1, "alpha", "case-insensitive name order");
+        assert_eq!(rows[2].1, "Beta");
+
+        // Name, descending: the files reverse, the folder does not move down.
+        let sort = sort.clicked(Name);
+        assert!(sort.descending);
+        let mut rows = [file_b, file_a, dir];
+        rows.sort_by(|a, b| compare_rows(sort, *a, *b));
+        assert_eq!(rows[0].1, "zdir", "a descending sort buried the folder");
+        assert_eq!(rows[2].1, "alpha");
+
+        // Size and time start descending - "the biggest", "the newest".
+        let by_size = Sort::default().clicked(Size);
+        assert!(by_size.descending);
+        let mut rows = [file_b, file_a, dir];
+        rows.sort_by(|a, b| compare_rows(by_size, *a, *b));
+        assert_eq!(rows[0].1, "zdir");
+        assert_eq!(rows[1].1, "alpha", "size descending put the smaller first");
+
+        let by_time = Sort::default().clicked(Modified);
+        assert!(by_time.descending);
+        let mut rows = [file_b, file_a, dir];
+        rows.sort_by(|a, b| compare_rows(by_time, *a, *b));
+        assert_eq!(rows[1].1, "alpha", "newest first");
+
+        // Clicking the active column flips it.
+        let flipped = by_time.clicked(Modified);
+        assert!(!flipped.descending);
+        // Clicking a different column starts from that column's own default.
+        assert_eq!(Sort::default().clicked(Size), by_size);
     }
 
     /// The table always ends with a flexible column.
@@ -3048,8 +3243,9 @@ mod tests {
     fn the_name_column_is_draggable_and_the_table_still_fills_its_width() {
         let fitted = fit_columns(600.0, 260.0, 78.0, 8.0);
         assert!(fitted.show_time, "a wide pane has room for the timestamp");
-        // name, size, modified, flexible tail
-        assert_eq!(fitted.columns.len(), 4);
+        // name, size, modified - the last one stretches, and there is no
+        // blank column after it.
+        assert_eq!(fitted.columns.len(), 3);
     }
 
     /// A pane narrower than the stored widths must not be pushed wider.

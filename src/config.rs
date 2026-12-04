@@ -932,6 +932,13 @@ pub struct Config {
     /// Width of the vertical tab strip, when `tab_bar_position` is `Side`.
     #[serde(default = "default_tab_side_width")]
     pub tab_side_width: f32,
+    /// Which edge the vertical tab strip is on.
+    ///
+    /// Its own setting rather than following the session list: the list can be
+    /// hidden, and while the strip followed it the only control that moved it
+    /// lived inside the list - hiding the list took the control away and the
+    /// strip could not be moved at all.
+    pub tab_side_on_right: bool,
     /// Width of the name column in the file browser.
     #[serde(default = "default_browser_name_width")]
     pub browser_name_width: f32,
@@ -1010,6 +1017,7 @@ impl Default for Config {
             sidebar_width: 250.0,
             tab_bar_position: TabBarPosition::default(),
             tab_side_width: default_tab_side_width(),
+            tab_side_on_right: false,
             browser_name_width: default_browser_name_width(),
             browser_size_width: default_browser_size_width(),
             sftp_width: default_sftp_width(),

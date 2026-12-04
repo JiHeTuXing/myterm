@@ -2914,7 +2914,10 @@ impl eframe::App for App {
             // Docked inside the session list when both are shown, so the two
             // read as one column. With the list hidden the strip still has to
             // appear - otherwise there would be no way left to change tabs.
-            let panel = if self.store.config.sidebar_on_right {
+            // Its own edge, not the session list's: the list can be hidden,
+            // and following it meant the strip could not be moved once the
+            // list was gone.
+            let panel = if self.store.config.tab_side_on_right {
                 egui::Panel::right("tab-side")
             } else {
                 egui::Panel::left("tab-side")

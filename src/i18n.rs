@@ -296,6 +296,10 @@ fn zh(key: &'static str) -> &'static str {
         "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light." =>
             "默认是 Modern。Plain 为中性灰，Retro 是暖黑底琥珀字，Paper 为浅色。",
         "Hide the file browser" => "隐藏文件浏览器",
+        "Strip side" => "标签栏位置",
+        "Left" => "左侧",
+        "Right" => "右侧",
+        "Click to sort by this column" => "点击按此列排序",
         "Show the file browser" => "显示文件浏览器",
         "Refresh both panes" => "刷新两侧",
         "Uploading {0} file(s) to {1}" => "正在上传 {0} 个文件到 {1}",
