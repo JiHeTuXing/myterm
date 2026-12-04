@@ -128,7 +128,12 @@ impl Drop for ModalGuard {
 /// window that closes does not need to wait for it.
 pub fn start() -> Arc<Heartbeat> {
     let beat = Arc::new(Heartbeat::default());
-    if std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
+    // Never in a test binary. Each real watcher spawns a thread that samples
+    // `/proc` and can write a report and restart the process; a unit test that
+    // happens to build an `App` would arm all of that against a test harness
+    // whose "main thread" is parked in a futex by design. That produced
+    // hundreds of junk reports and left watcher threads behind.
+    if cfg!(test) || std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
         return beat;
     }
     // The classification reads `/proc/<tid>/syscall`, and every decision
@@ -719,9 +724,18 @@ pub(crate) fn probe_x_server() -> bool {
         PROBE_RUNNING.store(false, Ordering::SeqCst);
         return false;
     }
-    // A timed-out probe leaves its thread inside `connect`; the flag stays set
-    // and later attempts short-circuit to "did not answer" until it returns.
-    rx.recv_timeout(PROBE_LIMIT).unwrap_or(false)
+    // A timed-out probe leaves its thread inside `connect`, and the flag it
+    // cleared would never be cleared if we trusted it: every later probe then
+    // answered "did not answer" without trying, so a server that recovered
+    // still looked dead. The flag is cleared here instead, and a stuck probe
+    // thread is simply abandoned - it holds no lock and writes nothing.
+    match rx.recv_timeout(PROBE_LIMIT) {
+        Ok(result) => result,
+        Err(_) => {
+            PROBE_RUNNING.store(false, Ordering::SeqCst);
+            false
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -742,6 +756,10 @@ fn probe_x_server_inner(display: &str) -> bool {
         .and_then(|cookie| cookie.reply().ok())
         .is_some()
 }
+
+
+
+
 
 /// Run file work that must finish before a restart, giving up after `limit`.
 ///
