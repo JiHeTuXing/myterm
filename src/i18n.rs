@@ -451,6 +451,9 @@ fn zh(key: &'static str) -> &'static str {
         "Seconds between probes. 0 turns keepalive off entirely." => "两次保活探测的间隔秒数。0 表示完全关闭保活。",
         "How many probes may go unanswered before the session is closed." => "多少次探测无响应后关闭连接。",
         "Follow the terminal's directory" => "跟随终端的目录",
+        "Follow is on, but this shell has not reported its directory yet." =>
+            "跟随已开启，但这个 shell 还没有上报它所在的目录。",
+        "How to enable it" => "如何启用",
         "Following the terminal's directory - click to stop" => "正在跟随终端目录，点击停止",
         "Go to this path" => "前往这个路径",
         "Show transfer queue" => "显示传输队列",

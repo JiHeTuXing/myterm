@@ -360,6 +360,14 @@ pub struct Browser {
     /// restart. The browser has no store to write, so it says what happened and
     /// the application records it.
     pub follow_changed: bool,
+    /// The folder last asked for, updated as soon as the request goes out.
+    ///
+    /// Kept apart from `path`, which only advances when a listing *succeeds*.
+    /// A failed listing (a folder that vanished, a permission change, a
+    /// dropped reply) left `path` on the old folder, so the next report of the
+    /// same directory looked like "already there" and follow mode never tried
+    /// again.
+    pub requested: Option<String>,
     /// The last directory follow mode walked to.
     ///
     /// The app re-offers the shell's directory every frame; without this the
@@ -371,6 +379,10 @@ pub struct Browser {
     /// Set when the user asked for the dock on the other side; the app
     /// reads and clears it each frame.
     pub swap_side: bool,
+    /// The "follow is on but nothing reported a directory" note was dismissed.
+    follow_hint_dismissed: bool,
+    /// The shell reported a directory on the last frame.
+    cwd_reported: bool,
     rx: mpsc::UnboundedReceiver<Loaded>,
     tx: mpsc::UnboundedSender<Loaded>,
 }
@@ -459,8 +471,11 @@ impl Browser {
             dirty_local: false,
             follow_cwd: false,
             follow_changed: false,
+            requested: None,
             followed: None,
             swap_side: false,
+            follow_hint_dismissed: false,
+            cwd_reported: false,
             rx,
             tx,
         }
@@ -502,16 +517,55 @@ impl Browser {
     /// has dragged the pane.
     pub fn follow(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
-        if path == self.path || self.followed.as_deref() == Some(path.as_str()) {
+        if !self.should_follow(&path) {
             return;
         }
-        self.followed = Some(path.clone());
         self.load(conn, path);
+    }
+
+    /// Whether a shell report should move this pane.
+    ///
+    /// The only questions are "is that what I am showing" and "am I already
+    /// fetching it". A remembered set of folders followed in the past made
+    /// following stop for good: browse away by hand, `cd` back in the shell,
+    /// and the pane refused because it had been to that folder once before.
+    /// Kept separate from `follow` so it can be tested without a connection.
+    fn should_follow(&self, path: &str) -> bool {
+        if path == self.path && !self.loading {
+            return false;
+        }
+        if self.loading && Some(path) == self.requested.as_deref() {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn should_follow_for_test(&self, path: &str) -> bool {
+        self.should_follow(path)
+    }
+
+    /// The shell is at `path` right now, whether or not this pane moved.
+    ///
+    /// Recorded so the next `cd` in the shell can be told apart from a repeat
+    /// of the same directory - the pane must not re-list a folder it is already
+    /// showing, but it must also not refuse to go back to one it left by hand.
+    #[cfg(test)]
+    pub fn set_followed_none(&mut self) {
+        self.followed = None;
+    }
+
+    pub fn note_shell_cwd(&mut self, path: impl Into<String>) {
+        self.followed = Some(path.into());
     }
 
     /// Ask the server for `path`; results arrive on a later frame.
     fn load(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
+        // Recorded before the request goes out, not when the answer lands: a
+        // listing that fails must not leave the pane believing it is still in
+        // the old folder, or follow mode would skip the retry.
+        self.requested = Some(path.clone());
         self.path_buffer = path.clone();
         self.loading = true;
         // The rows on screen belong to the folder being left. Dropping them
@@ -552,6 +606,10 @@ impl Browser {
     /// Go to `path`, remembering where we came from so Back works.
     pub fn navigate(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
+        // Navigating by hand overrides the shell: the pane goes where the user
+        // said, and the next shell report is allowed to move it again even if
+        // it names the same directory the shell sat in before.
+        self.followed = None;
         if self.history.is_empty() {
             self.history.push(self.path.clone());
             self.history_pos = 0;
@@ -660,6 +718,18 @@ impl Browser {
         while let Ok(loaded) = self.rx.try_recv() {
             match loaded {
                 Loaded::Remote { path, result } => {
+                    // Only the newest request may write the pane. Two listings
+                    // can be in flight - a `cd` in the shell while the user
+                    // double-clicks a folder - and an older, slower answer used
+                    // to land last and leave one folder's files under another
+                    // folder's path. `Loaded::Local` has always compared its
+                    // path; this one did not.
+                    let newest = self.requested.as_deref() == Some(path.as_str());
+                    if !newest {
+                        // Not the answer being awaited. Do not clear `loading`:
+                        // the request that *is* awaited is still in flight.
+                        continue;
+                    }
                     self.loading = false;
                     match result {
                         Ok(entries) => {
@@ -668,7 +738,16 @@ impl Browser {
                             self.entries = entries;
                             self.error = None;
                         }
-                        Err(err) => self.error = Some(err),
+                        Err(err) => {
+                            // The pane *is* on the folder whose listing failed:
+                            // showing the old path while the box says otherwise
+                            // confused the retry logic into thinking follow mode
+                            // had already arrived.
+                            self.path = path.clone();
+                            self.path_buffer = path;
+                            self.entries.clear();
+                            self.error = Some(err);
+                        }
                     }
                 }
                 Loaded::Local { path, entries } => {
@@ -851,7 +930,11 @@ impl Browser {
                 None => self.saving = Some((entry, pending)),
                 Some(Answer::Save(target)) => {
                     let folder = entry.kind == Kind::Directory;
-                    if let Some(conn) = self.conn_for_job.clone() {
+                    // Taken, not cloned: the connection belongs to this one
+                    // download. Leaving it in place kept a dead connection (and
+                    // its channels) alive for the life of the browser, and a
+                    // cancelled dialog left it there for good.
+                    if let Some(conn) = self.conn_for_job.take() {
                         let job = if folder {
                             queue.download(conn, entry.path.clone(), target, true)
                         } else {
@@ -860,7 +943,10 @@ impl Browser {
                         self.track(job);
                     }
                 }
-                Some(_) => {}
+                Some(_) => {
+                    // Cancelled: nothing is going to use that connection.
+                    self.conn_for_job = None;
+                }
             }
         }
         if let Some((conn, mut pending)) = self.uploading.take() {
@@ -896,6 +982,64 @@ impl Browser {
             }
         };
         self.saving = Some((entry.clone(), Pending::start(request)));
+    }
+
+    /// Set by the app when the shell has reported a directory this frame.
+    pub fn note_cwd_reported(&mut self, reported: bool) {
+        self.cwd_reported = reported;
+    }
+
+    /// Say so when follow mode is on but the shell has never said where it is.
+    ///
+    /// Following needs the shell to report its directory (`OSC 7`), and a shell
+    /// that does not leaves the switch on and nothing happening - which reads
+    /// as a broken feature. The `/proc` fallback cannot cover every server
+    /// (measured: an exec session and an interactive session do not share a
+    /// process tree, and the shell is often not visible at all), so the honest
+    /// thing is to say what is missing and how to add it.
+    fn follow_hint(&mut self, ui: &mut Ui) {
+        if !self.follow_cwd || self.cwd_reported || self.follow_hint_dismissed {
+            return;
+        }
+        let muted = theme::muted(ui);
+        let mut dismissed = false;
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(t!(
+                            "Follow is on, but this shell has not reported its directory yet."
+                        ))
+                        .size(11.5)
+                        .color(muted),
+                    );
+                    if ui
+                        .small_button(t!("How to enable it"))
+                        .on_hover_text(
+                            "Add this to ~/.bashrc on the server:\n\
+                             printf '\\033]7;file://%s%s\\033\\\\' \"$HOSTNAME\" \"$PWD\"",
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(
+                            "printf '\\033]7;file://%s%s\\033\\\\' \"$HOSTNAME\" \"$PWD\""
+                                .to_string(),
+                        );
+                    }
+                    if theme::ghost(ui, "\u{2715}")
+                        .on_hover_text(t!("Dismiss"))
+                        .clicked()
+                    {
+                        dismissed = true;
+                    }
+                });
+            });
+        if dismissed {
+            self.follow_hint_dismissed = true;
+        }
     }
 
     /// A slim progress row for every transfer started from this browser.
@@ -1057,6 +1201,7 @@ impl Browser {
         }
         let wide = self.wide_layout;
         self.toolbar(ui, conn, wide);
+        self.follow_hint(ui);
         if let Some(error) = &self.error {
             let text = error.clone();
             let (_, _, bad, _) = theme::tones(ui);
@@ -3312,6 +3457,51 @@ mod tests {
         assert_eq!(pending.poll(), None, "poll waited for an answer");
         browser.saving = Some((entry, pending));
         assert!(browser.saving.is_some(), "the request was dropped mid-flight");
+    }
+
+    /// A slow listing must not overwrite a newer folder.
+    ///
+    /// `load` can be asked twice before either answers - a `cd` in the shell
+    /// while the user double-clicks a folder. The answers arrive on whichever
+    /// thread finishes first, and the pane must take only the one it is waiting
+    /// for; applying the older answer put one folder's files under another
+    /// folder's path, which then looked like the browser had jumped back.
+    #[test]
+    fn a_stale_remote_listing_is_ignored() {
+        let mut browser = Browser::new();
+        // The user asked for /new; the shell's older request for /old is still
+        // in flight and answers later.
+        browser.requested = Some("/new".into());
+        browser.loading = true;
+        browser.path = "/old".into();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        browser.tx = tx.clone();
+        browser.rx = rx;
+        tx.send(Loaded::Remote {
+            path: "/old".into(),
+            result: Ok(vec![folder("from-old")]),
+        })
+        .unwrap();
+        browser.poll();
+        assert!(
+            browser.entries.is_empty(),
+            "a stale listing wrote the pane: {:?}",
+            browser.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+        assert!(browser.loading, "the awaited request was marked done");
+
+        // The awaited answer is applied.
+        tx.send(Loaded::Remote {
+            path: "/new".into(),
+            result: Ok(vec![folder("from-new")]),
+        })
+        .unwrap();
+        browser.poll();
+        assert_eq!(browser.path, "/new");
+        assert_eq!(browser.entries.len(), 1);
+        assert_eq!(browser.entries[0].name, "from-new");
+        assert!(!browser.loading);
     }
 
     /// Folders stay above files in both directions, and the arrow asks for the

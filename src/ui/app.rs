@@ -6002,8 +6002,17 @@ impl App {
             None
         };
         if let Some(browser) = tab.browser.as_mut() {
+            browser.note_cwd_reported(reported);
             if let (Some(cwd), Some(conn)) = (cwd, conn) {
-                browser.follow(&conn, cwd);
+                // Remember where the shell is before deciding anything: a
+                // repeat report must not re-list a folder the pane already
+                // shows, and a folder the pane left by hand must still be
+                // reachable when the shell returns to it.
+                let same = browser.path == cwd;
+                browser.note_shell_cwd(cwd.clone());
+                if !same {
+                    browser.follow(&conn, cwd);
+                }
             }
         }
     }
@@ -10115,6 +10124,49 @@ mod tests {
             first,
             "a new tab did not reach the layout file"
         );
+    }
+
+    /// Follow mode keeps working after the user browses away by hand.
+    ///
+    /// The pane must move when the shell names a folder it is not showing, stay
+    /// when the shell repeats the folder it is showing, and - the bug this
+    /// pins down - still move *back* to a folder it followed once before. The
+    /// old rule remembered every folder it had walked to and skipped it from
+    /// then on, so `cd` away and back left the pane behind for the rest of the
+    /// session.
+    #[test]
+    fn follow_mode_returns_to_a_folder_it_left() {
+        use super::*;
+        let mut browser = Browser::new();
+        browser.path = "/one".into();
+        browser.requested = Some("/one".into());
+
+        // The shell moves on: the pane follows.
+        assert!(browser.should_follow_for_test("/two"));
+        browser.path = "/two".into();
+        browser.requested = Some("/two".into());
+        // A repeat of the folder already shown is not a move.
+        assert!(
+            !browser.should_follow_for_test("/two"),
+            "a repeated report moved the pane again"
+        );
+
+        // The user browses away by hand while the shell stays in /two.
+        browser.path = "/elsewhere".into();
+        browser.requested = Some("/elsewhere".into());
+        // The shell now reports /two again. This is exactly the case the old
+        // remembered list refused, and the pane must go back.
+        assert!(
+            browser.should_follow_for_test("/two"),
+            "following refused a folder it had walked to before"
+        );
+
+        // A listing in flight is not re-requested.
+        browser.loading = true;
+        browser.requested = Some("/three".into());
+        assert!(!browser.should_follow_for_test("/three"));
+        // But a different folder while one is loading is a real new place.
+        assert!(browser.should_follow_for_test("/four"));
     }
 
     /// The switch row must not squeeze the terminal out of usable shape.

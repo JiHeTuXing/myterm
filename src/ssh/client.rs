@@ -613,25 +613,61 @@ impl Connection {
         rx.await.map_err(|_| anyhow!("connection closed"))?
     }
 
-    /// The working directory of this connection's interactive shell, read out
-    /// of the kernel without touching the server's configuration.
+    /// The working directory of this connection's interactive shell, as best
+    /// the kernel can tell us.
     ///
-    /// Every channel of one SSH connection hangs off the same remote sshd
-    /// session process, so a throwaway exec shell can find the interactive
-    /// shell among its siblings (`pgrep -P $PPID`) and ask the kernel where it
-    /// is (`/proc/<pid>/cwd`). No shell integration is needed on the server;
-    /// the only requirement is a Linux remote, which every SSH host that
-    /// matters is. Returns `None` when no sibling shell could be found.
+    /// This is a fallback for shells that never send `OSC 7`, and it is
+    /// deliberately modest: SSH has no "where is your shell" request, so the
+    /// only source is `/proc`, and the process layout around it is a guess.
+    ///
+    /// Two earlier versions of this were wrong in ways only a real server
+    /// showed. `pgrep -P $PPID` assumed every channel of one connection hangs
+    /// off the same remote process; an exec channel gets its own
+    /// `sshd: user@notty`, so the search always came back empty. Reading the
+    /// `sshd: user@pts/N` process directly then returned `/` for a shell that
+    /// had `cd`-ed elsewhere: that process is `sshd`, not the shell, and only
+    /// the shell's own `cwd` moves.
+    ///
+    /// So: find a session of this user that is not this one, and look for a
+    /// shell below it. If there is none, there is no answer - a wrong directory
+    /// drags the file pane somewhere the user never was, which is worse than
+    /// not following at all.
     pub async fn probe_cwd(&self) -> Option<String> {
-        let script = r#"for p in $(pgrep -P $PPID 2>/dev/null); do [ "$p" != "$$" ] || continue; c=$(readlink /proc/$p/cwd 2>/dev/null); case "$c" in /*) printf '%s\n' "$c"; break;; esac; done; true"#;
-        let result = self.exec(script).await.ok()?;
-        let line = result
-            .stdout_text()
+        let user = self.username.replace('"', "").replace('\\', "");
+        let script = format!(
+            r#"u="{user}"; me=$$; myppid=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
+best=""; best_t=0
+for d in /proc/[0-9]*; do
+  pid=${{d#/proc/}}
+  [ "$pid" = "$me" ] && continue
+  [ "$pid" = "$myppid" ] && continue
+  cmd=$(tr ' ' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  case "$cmd" in *"sshd: $u@"*) ;; *) continue;; esac
+  # A shell running below that session. The session process itself is `sshd`
+  # and its `cwd` never changes, which is what returned `/` before.
+  for s in /proc/[0-9]*; do
+    sp=${{s#/proc/}}
+    pp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
+    [ "$pp" = "$pid" ] || continue
+    sc=$(tr ' ' ' ' < "$s/cmdline" 2>/dev/null) || continue
+    case "$sc" in *sh*) ;; *) continue;; esac
+    cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
+    case "$cwd" in /*) ;; *) continue;; esac
+    t=$(stat -c %Y "$s" 2>/dev/null) || t=0
+    if [ "$t" -gt "$best_t" ]; then best_t=$t; best=$cwd; fi
+  done
+done
+[ -n "$best" ] && printf '%s
+' "$best"
+true"#
+        );
+        let result = self.exec(&script).await.ok()?;
+        let text = result.stdout_text();
+        let line = text
             .lines()
-            .find(|line| line.starts_with('/') && !line.contains('\u{0}'))?
-            .trim()
-            .to_string();
-        (line.len() < 4096).then_some(line)
+            .map(str::trim)
+            .find(|line| line.starts_with('/') && !line.contains('\u{0}'))?;
+        (line.len() < 4096).then(|| line.to_string())
     }
 
     /// The connection's SFTP subsystem, opened once and shared by every caller.
