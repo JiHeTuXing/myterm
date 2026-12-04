@@ -384,13 +384,6 @@ pub struct Browser {
     pub requested: Option<String>,
     /// Bumped on every local refresh; only the newest answer is applied.
     local_generation: u64,
-    /// The last directory follow mode walked to.
-    ///
-    /// The app re-offers the shell's directory every frame; without this the
-    /// pane would ask the server for the same listing again and again, and a
-    /// user who browsed somewhere by hand while the shell sat still would be
-    /// dragged back on the next frame.
-    followed: Option<String>,
     /// Whether this tab has a shell that follow mode can track.
     ///
     /// Set by the app when the browser belongs to a terminal tab. A browser in
@@ -495,7 +488,6 @@ impl Browser {
             follow_changed: false,
             requested: None,
             local_generation: 0,
-            followed: None,
             swap_side: false,
             follow_available: false,
             follow_hint_dismissed: false,
@@ -531,9 +523,6 @@ impl Browser {
         if response.on_hover_text(state).clicked() {
             self.follow_cwd = !self.follow_cwd;
             self.follow_changed = true;
-            // Turning it on should go to the shell's directory now, even if
-            // that is where it was told to go before the switch was turned off.
-            self.followed = None;
         }
     }
 
@@ -580,15 +569,6 @@ impl Browser {
     /// Recorded so the next `cd` in the shell can be told apart from a repeat
     /// of the same directory - the pane must not re-list a folder it is already
     /// showing, but it must also not refuse to go back to one it left by hand.
-    #[cfg(test)]
-    pub fn set_followed_none(&mut self) {
-        self.followed = None;
-    }
-
-    pub fn note_shell_cwd(&mut self, path: impl Into<String>) {
-        self.followed = Some(path.into());
-    }
-
     /// Ask the server for `path`; results arrive on a later frame.
     fn load(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
@@ -640,10 +620,6 @@ impl Browser {
     /// Go to `path`, remembering where we came from so Back works.
     pub fn navigate(&mut self, conn: &Connection, path: impl Into<String>) {
         let path = path.into();
-        // Navigating by hand overrides the shell: the pane goes where the user
-        // said, and the next shell report is allowed to move it again even if
-        // it names the same directory the shell sat in before.
-        self.followed = None;
         if self.history.is_empty() {
             self.history.push(self.path.clone());
             self.history_pos = 0;
@@ -1079,7 +1055,14 @@ impl Browser {
     /// process tree, and the shell is often not visible at all), so the honest
     /// thing is to say what is missing and how to add it.
     fn follow_hint(&mut self, ui: &mut Ui) {
-        if !self.follow_cwd || self.cwd_reported || self.follow_hint_dismissed {
+        // Only where following can work at all. On an SFTP or SCP tab the
+        // switch is hidden and the tick never runs, so `cwd_reported` stays
+        // false and this note would sit there forever.
+        if !self.follow_available
+            || !self.follow_cwd
+            || self.cwd_reported
+            || self.follow_hint_dismissed
+        {
             return;
         }
         let muted = theme::muted(ui);
