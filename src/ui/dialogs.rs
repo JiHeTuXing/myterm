@@ -1236,6 +1236,19 @@ fn config_page(
         });
 
     theme::section(ui, tl!("Window"));
+    // The one switch that can keep a wedged input method from taking the
+    // window with it. Takes effect on the next launch, which is the only time
+    // winit reads XMODIFIERS.
+    changed |= ui
+        .checkbox(
+            &mut config.use_input_method,
+            t!("Use the desktop input method (takes effect after a restart)"),
+        )
+        .on_hover_text(t!(
+            "Turn this off if myterm freezes while a Chinese input method is running. Keyboard input keeps working; the input method does not."
+        ))
+        .changed();
+
     // The status bar has no other switch: without this, turning it off (a
     // hand-edited config, or a build that once exposed it) left the only way
     // back in the file itself.

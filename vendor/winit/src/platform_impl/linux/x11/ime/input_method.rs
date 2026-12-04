@@ -179,7 +179,11 @@ unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXi
         .map(|atom| atom as _)
         .collect::<Vec<_>>();
 
-    let mut names: Vec<*const c_char> = Vec::with_capacity(atoms.len());
+    // `with_capacity` gives a dangling pointer when the length is zero, and
+    // `XGetAtomNames` writes `atoms.len()` slots through it: with no XIM
+    // servers - the normal case when the input method has died - that wrote
+    // into a zero-sized allocation. `resize` gives a real buffer.
+    let mut names: Vec<*const c_char> = vec![std::ptr::null(); atoms.len()];
     unsafe {
         (xconn.xlib.XGetAtomNames)(
             xconn.display,
@@ -343,3 +347,4 @@ impl PotentialInputMethods {
         Failure
     }
 }
+

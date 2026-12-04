@@ -971,6 +971,16 @@ pub struct Config {
     /// Only the list is affected: the history is still recorded when this is
     /// off, so turning it back on brings the whole list back.
     pub history_suggest: bool,
+    /// Let the window use the desktop input method (XIM) at all.
+    ///
+    /// On by default, because losing Chinese input is a serious regression.
+    /// The escape hatch exists because XIM is the one part of the X stack that
+    /// can block this process with no timeout and no way out: when the input
+    /// method wedges, `XOpenIM` / `XSetICValues` never return, the window never
+    /// paints, and every other application talking to that input method wedges
+    /// with it. Turning it off leaves plain keyboard input working.
+    #[serde(default = "yes")]
+    pub use_input_method: bool,
     /// Shortcut overrides: command id (e.g. `split-right`) to a chord such as
     /// `Ctrl+Shift+K`. An empty string unbinds the command. Anything absent
     /// keeps its default, so this starts empty and stays small.
@@ -1041,6 +1051,7 @@ impl Default for Config {
             confirm_close: true,
             restore_tabs: true,
             history_suggest: true,
+            use_input_method: true,
             shortcuts: std::collections::BTreeMap::new(),
             store_passwords: true,
             session_encryption_prompted: false,

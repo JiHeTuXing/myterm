@@ -741,6 +741,9 @@ fn zh(key: &'static str) -> &'static str {
         "Show the sidebar" => "显示侧边栏",
         "Show the toolbar" => "显示工具栏",
         "Show the status bar" => "显示状态栏",
+        "Use the desktop input method (takes effect after a restart)" => "使用桌面输入法（重启后生效）",
+        "Turn this off if myterm freezes while a Chinese input method is running. Keyboard input keeps working; the input method does not." =>
+            "如果 myterm 在中文输入法运行时卡死，请关闭此项。关闭后键盘输入仍然正常，只是不能使用输入法。",
         "Transfer queue\tCtrl+Shift+U" => "传输队列\tCtrl+Shift+U",
         "\u{1f4e4} Transfers" => "\u{1f4e4} \u{4f20}\u{8f93}",
         "\u{2699} Settings" => "\u{2699} \u{8bbe}\u{7f6e}",

@@ -24,6 +24,8 @@ pub mod jumpserver;
 pub mod line_drawing;
 pub mod recovery;
 pub mod session_state;
+#[cfg(unix)]
+pub mod single_instance;
 pub mod shortcuts;
 pub mod ssh;
 pub mod startup;
