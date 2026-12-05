@@ -458,7 +458,7 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
                         "myterm: window stalled",
                         "Automatic recovery was refused after repeated restarts. A core dump and a report were written for diagnosis.",
                     );
-                    unsafe { libc::abort() };
+                    std::process::abort();
                 }
             }
             Decision::Restart => {
