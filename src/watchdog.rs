@@ -79,6 +79,13 @@ pub struct Heartbeat {
     /// the same work for more state.
     frames: AtomicU64,
 
+    /// The report written for the stall currently being watched, if any.
+    ///
+    /// The restart path used to write a second report ten seconds later. One
+    /// freeze then left two nearly identical files, and the recovery file
+    /// pointed at the newer one. Reuse the first: it is the same stall, and a
+    /// stale path is dropped as soon as the UI draws again.
+    last_report: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 /// Set by the UI when it is quitting. No watchdog restart may run after this:
@@ -177,6 +184,23 @@ fn first_drawn() -> bool {
 /// Set by the dump-request watcher thread, consumed by the watch/guard.
 static DUMP_PID: AtomicU32 = AtomicU32::new(0);
 
+/// When this process started, for an honest `uptime:` in a requested report.
+///
+/// The dump watcher has no `started` of its own; it used to pass zero, so a
+/// report asked for an hour after launch still said `uptime: 0s`.
+static PROCESS_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn note_process_start() {
+    let _ = PROCESS_STARTED.set(Instant::now());
+}
+
+fn process_uptime() -> Duration {
+    PROCESS_STARTED
+        .get()
+        .map(Instant::elapsed)
+        .unwrap_or_default()
+}
+
 impl Heartbeat {
     /// Count one frame. Called from the UI thread, so it must be cheap: one
     /// relaxed atomic increment.
@@ -187,6 +211,17 @@ impl Heartbeat {
 
     fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    fn set_last_report(&self, path: Option<std::path::PathBuf>) {
+        *self.last_report.lock().unwrap_or_else(|err| err.into_inner()) = path;
+    }
+
+    fn take_last_report(&self) -> Option<std::path::PathBuf> {
+        self.last_report
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
     }
 
     /// Process-wide, so a dialog opened by a free function (the file pickers
@@ -281,6 +316,7 @@ pub fn start() -> Arc<Heartbeat> {
 /// ever.
 #[cfg(target_os = "linux")]
 pub fn arm_startup_guard(safe_mode: bool) {
+    note_process_start();
     if cfg!(test) || std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
         return;
     }
@@ -419,6 +455,7 @@ pub fn arm_startup_guard(_safe_mode: bool) {}
 /// it could sample or restart the UI. This thread may block; the watcher and
 /// startup guard only consume an atomic.
 pub fn arm_dump_watcher() {
+    note_process_start();
     if cfg!(test) || std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
         return;
     }
@@ -428,7 +465,7 @@ pub fn arm_dump_watcher() {
             read_dump_request();
             // On Linux the ordinary watcher/startup guard write the report;
             // on platforms without a watcher this thread does it itself.
-            dump_if_requested(Duration::ZERO);
+            dump_if_requested(process_uptime());
             std::thread::sleep(POLL);
         });
     if let Err(err) = spawned {
@@ -527,6 +564,7 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
                 log::warn!("the UI thread started answering again after a stall");
                 reported = false;
             }
+            beat.set_last_report(None);
             continue;
         }
         // A dialog the user opened is not a freeze, whatever the counter says.
@@ -537,6 +575,7 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
             last_probe = None;
             probe_result = None;
             notified = false;
+            beat.set_last_report(None);
             continue;
         }
         if since.elapsed() < STALL {
@@ -558,6 +597,7 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
             last_probe = None;
             probe_result = None;
             notified = false;
+            beat.set_last_report(None);
             continue;
         }
         if !parked {
@@ -637,6 +677,7 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
                     write_report_with(uptime, class, probe_result, refused, ReportKind::Stall)
                 })
                 .flatten();
+                beat.set_last_report(path.clone());
                 match path {
                     Some(path) => log::error!(
                         "the UI thread has not drawn a frame in {}s ({}); wrote {}",
@@ -722,10 +763,13 @@ fn restart_if_still_waiting(
     };
     if !valid() { return; }
 
-    let report = bounded(IO_LIMIT, move || {
-        write_report_with(uptime, expected, probe, false, ReportKind::Stall)
-    })
-    .flatten();
+    let report = match beat.take_last_report() {
+        Some(path) => Some(path),
+        None => bounded(IO_LIMIT, move || {
+            write_report_with(uptime, expected, probe, false, ReportKind::Stall)
+        })
+        .flatten(),
+    };
     let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
     if !matches!(layout, Some(Ok(()))) {
         // The layout is a convenience. A read-only or hung settings directory
@@ -778,10 +822,13 @@ fn restart_after_parked_wait(
     };
     if !valid() { return; }
 
-    let report = bounded(IO_LIMIT, move || {
-        write_report_with(uptime, expected, None, false, ReportKind::Stall)
-    })
-    .flatten();
+    let report = match beat.take_last_report() {
+        Some(path) => Some(path),
+        None => bounded(IO_LIMIT, move || {
+            write_report_with(uptime, expected, None, false, ReportKind::Stall)
+        })
+        .flatten(),
+    };
     let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
     if !matches!(layout, Some(Ok(()))) {
         log::warn!("could not save the recovery layout; restarting without it");
@@ -1121,18 +1168,36 @@ fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
     table.wait_on_x.contains(&number)
 }
 
-/// Whether a probe is already in flight.
+/// The one probe allowed to hold a connection.
 ///
 /// A server-wide stall (a locked screen, a grab) makes `connect` block with no
-/// timeout of its own, so the thread cannot be joined. Without this flag every
+/// timeout of its own, so the thread cannot be joined. Without this gate every
 /// ten seconds of a long stall would leave another thread and another pending
 /// connection behind, and Xorg has a client limit.
-static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
-/// When a timed-out probe thread was last abandoned. A new probe is allowed
-/// after a minute, so a server-wide stall cannot accumulate one thread and X
-/// connection every ten seconds.
-static PROBE_ABANDONED_AT: AtomicU64 = AtomicU64::new(0);
+///
+/// The epoch is what stops an abandoned probe from clearing the flag of the
+/// replacement that took over while it was stuck: a probe only releases the
+/// gate if it is still the newest one. The lock is held for a few instructions,
+/// never across `connect` or the wait.
+#[cfg(target_os = "linux")]
+struct ProbeGate {
+    running: bool,
+    epoch: u64,
+    abandoned_at: u64,
+}
+#[cfg(target_os = "linux")]
+static PROBE: std::sync::Mutex<ProbeGate> = std::sync::Mutex::new(ProbeGate {
+    running: false,
+    epoch: 0,
+    abandoned_at: 0,
+});
 
+#[cfg(target_os = "linux")]
+fn probe_lock() -> std::sync::MutexGuard<'static, ProbeGate> {
+    PROBE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(target_os = "linux")]
 fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1149,46 +1214,62 @@ fn epoch_secs() -> u64 {
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_x_server() -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    if PROBE_RUNNING.swap(true, Ordering::SeqCst) {
-        // The previous probe has not come back. Allow one new attempt per
-        // minute, not one every call: otherwise a ten-minute server stall
-        // accumulates sixty threads and X clients.
-        let abandoned = PROBE_ABANDONED_AT.load(Ordering::SeqCst);
-        if abandoned == 0 || epoch_secs().saturating_sub(abandoned) < 60 {
-            return false;
+    let epoch = {
+        let mut gate = probe_lock();
+        if gate.running {
+            // The previous probe has not come back. Allow one new attempt per
+            // minute, not one every call: otherwise a ten-minute server stall
+            // accumulates sixty threads and X clients.
+            if gate.abandoned_at == 0
+                || epoch_secs().saturating_sub(gate.abandoned_at) < 60
+            {
+                return false;
+            }
         }
-        PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
-        PROBE_RUNNING.store(false, Ordering::SeqCst);
-        if PROBE_RUNNING.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-    }
+        gate.running = true;
+        gate.abandoned_at = 0;
+        gate.epoch = gate.epoch.wrapping_add(1);
+        gate.epoch
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("myterm-x-probe".into())
         .spawn(move || {
-            // The flag is cleared even if the probe panics. Leaving it set
+            // The gate is released even if the probe panics. Leaving it set
             // would make every later probe answer "did not answer" without
-            // trying, which reads as a permanent server-wide stall.
+            // trying, which reads as a permanent server-wide stall. Only the
+            // newest probe may release it: a thread abandoned inside `connect`
+            // can return minutes later, after a replacement has started.
             let result = std::panic::catch_unwind(|| probe_x_server_inner(&display))
                 .unwrap_or(false);
-            PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
-            PROBE_RUNNING.store(false, Ordering::SeqCst);
+            {
+                let mut gate = probe_lock();
+                if gate.epoch == epoch {
+                    gate.running = false;
+                    gate.abandoned_at = 0;
+                }
+            }
             let _ = tx.send(result);
         });
     if spawned.is_err() {
-        PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
-        PROBE_RUNNING.store(false, Ordering::SeqCst);
+        let mut gate = probe_lock();
+        if gate.epoch == epoch {
+            gate.running = false;
+            gate.abandoned_at = 0;
+        }
         return false;
     }
-    // A timed-out probe leaves its thread inside `connect`. Leave the flag set
-    // so the next call does not spawn another immediately; the abandoned
-    // thread clears it when it finally returns, or the next call may take over
-    // after the minute.
+    // A timed-out probe leaves its thread inside `connect`. Leave the gate
+    // closed so the next call does not spawn another immediately; the
+    // abandoned thread releases it when it returns, or the next call may take
+    // over after the minute.
     match rx.recv_timeout(PROBE_LIMIT) {
         Ok(result) => result,
         Err(_) => {
-            PROBE_ABANDONED_AT.store(epoch_secs(), Ordering::SeqCst);
+            let mut gate = probe_lock();
+            if gate.epoch == epoch {
+                gate.abandoned_at = epoch_secs();
+            }
             false
         }
     }

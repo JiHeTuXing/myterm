@@ -401,11 +401,18 @@ impl Properties {
             });
         // Scoped to the top-most window: otherwise an Escape meant for the
         // terminal closed the properties pane behind it.
+        match &window_layer {
+            Some(r) if open && !closed => {
+                theme::raise_window_once(ui.ctx(), "file-properties", r.response.layer_id)
+            }
+            _ => theme::forget_window(ui.ctx(), "file-properties"),
+        }
         if window_layer
             .as_ref()
             .is_some_and(|r| theme::escape_closes(ui, r.response.layer_id))
         {
             closed = true;
+            theme::forget_window(ui.ctx(), "file-properties");
         }
         self.open = open && !closed;
         let refresh = self.changed;

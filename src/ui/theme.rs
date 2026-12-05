@@ -574,6 +574,12 @@ fn spacing() -> Spacing {
             floating: true,
             bar_width: 8.0,
             handle_min_length: 26.0,
+            // `floating()` turns this on, which paints the handle with the
+            // widget *text* colour: an 8-pixel near-black bar on Paper and a
+            // near-white one on the dark looks. The handle should be a step of
+            // the surface, not a line of ink, so take the button fills instead
+            // (rest, hover and drag all differ already).
+            foreground_color: false,
             ..Default::default()
         },
         ..Default::default()
@@ -994,6 +1000,32 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize>
         });
     });
     picked
+}
+
+/// Raise a floating window on the frame it first appears.
+///
+/// A window created from a keyboard shortcut is not raised by egui: only a
+/// click moves an area to the top. The window was therefore painted over the
+/// terminal while the terminal stayed the top layer, so Escape - and the layer
+/// test in [`escape_closes`] - went to the shell instead of the dialog the user
+/// had just opened. The marker is forgotten on close (see [`forget_window`]),
+/// so reopening raises the window again.
+pub fn raise_window_once(ctx: &egui::Context, key: &'static str, layer: egui::LayerId) {
+    let id = egui::Id::new(("window-raised", key));
+    if ctx.memory(|mem| mem.data.get_temp::<bool>(id) != Some(true)) {
+        ctx.memory_mut(|mem| mem.data.insert_temp(id, true));
+        ctx.move_to_top(layer);
+        // The terminal keeps keyboard focus (and its Escape filter) when the
+        // window was opened from a shortcut. Without this the dialog looked
+        // active but every key, Escape included, still went to the shell.
+        ctx.memory_mut(|mem| mem.request_focus(layer.id));
+    }
+}
+
+/// Forget that a window has been raised, so its next opening raises it again.
+pub fn forget_window(ctx: &egui::Context, key: &'static str) {
+    let id = egui::Id::new(("window-raised", key));
+    ctx.memory_mut(|mem| mem.data.remove::<bool>(id));
 }
 
 /// Whether Escape pressed this frame should close the window that owns `layer`.

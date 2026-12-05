@@ -2064,7 +2064,7 @@ impl Browser {
         let filter_response = ui.add_sized(
             [ui.available_width(), 24.0],
             egui::TextEdit::singleline(&mut self.filter)
-                .hint_text(t!("\u{2315} Filter by name"))
+                .hint_text(t!("Filter by name"))
                 .vertical_align(egui::Align::Center),
         );
         if filter_response.changed() {

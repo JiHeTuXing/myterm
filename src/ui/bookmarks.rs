@@ -87,7 +87,7 @@ pub fn window(
                     );
                     ui.add(
                         theme::field(query)
-                            .hint_text(t!("\u{2315} Search bookmarks"))
+                            .hint_text(t!("Search bookmarks"))
                             .desired_width(ui.available_width()),
                     );
                 });
@@ -201,10 +201,21 @@ pub fn window(
                 });
         });
 
+    // Raise the window on its first frame: opened from a menu or a shortcut,
+    // egui otherwise leaves the terminal above it and Escape goes to the shell.
+    match &shown {
+        Some(r) if shown_open => {
+            theme::raise_window_once(ui.ctx(), "bookmarks", r.response.layer_id)
+        }
+        _ => theme::forget_window(ui.ctx(), "bookmarks"),
+    }
     // Escape closes this window only when it is the thing on top. Read
     // bare, `ui.input` is the frame's whole event list, so an Escape typed
     // into the terminal shut a window the user was not looking at.
     let escaped = shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id));
+    if escaped {
+        theme::forget_window(ui.ctx(), "bookmarks");
+    }
     if !shown_open || escaped {
         actions.close = true;
     }

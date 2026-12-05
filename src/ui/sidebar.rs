@@ -183,7 +183,7 @@ impl Sidebar {
         ui.add_sized(
             [width, 24.0],
             egui::TextEdit::singleline(&mut self.filter)
-                .hint_text(t!("\u{2315} Search sessions"))
+                .hint_text(t!("Search bookmarks"))
                 .vertical_align(egui::Align::Center),
         );
         ui.add_space(2.0);

@@ -627,6 +627,9 @@ pub struct App {
     name_prompt: Option<NamePrompt>,
     workspace_runner: Option<WorkspaceRunner>,
     show_settings: bool,
+    /// Whether a floating App window was open last frame, so closing the last
+    /// one can give the keyboard back to the terminal.
+    dialog_was_open: bool,
     security: Option<super::security::SecurityDialog>,
     deferred_startup: Option<Startup>,
     /// An export waiting for the user to choose a file, holding the text so it
@@ -808,6 +811,7 @@ impl App {
             name_prompt: None,
             workspace_runner: None,
             show_settings: false,
+            dialog_was_open: false,
             security,
             deferred_startup,
             saving_log: None,
@@ -3082,6 +3086,24 @@ impl eframe::App for App {
         if self.background_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        // A floating window takes the keyboard when it opens (so Escape and the
+        // first typed characters reach it, not the shell). When the last one
+        // closes, hand the keyboard back instead of making the user click the
+        // terminal to type again.
+        let dialog_open = self.show_settings
+            || self.show_transfers
+            || self.show_about
+            || self.show_history
+            || self.show_bookmarks_window
+            || self.editor.is_some()
+            || self.security.is_some()
+            || self.lock.is_some();
+        if self.dialog_was_open && !dialog_open {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.pane_mut().view.want_focus = true;
+            }
+        }
+        self.dialog_was_open = dialog_open;
         crate::watchdog::mark_first_drawn();
     }
 
@@ -8760,6 +8782,7 @@ mod tests {
             name_prompt: None,
             workspace_runner: None,
             show_settings: false,
+            dialog_was_open: false,
             security: None,
             deferred_startup: None,
             saving_log: None,

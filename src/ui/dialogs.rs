@@ -82,7 +82,7 @@ impl SessionEditor {
         let mut close = false;
         let mut save = false;
         let mut open = true;
-        egui::Window::new(&self.title)
+        let shown = egui::Window::new(&self.title)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -128,6 +128,15 @@ impl SessionEditor {
                     }
                 });
             });
+        match &shown {
+            Some(r) if !close && open => {
+                theme::raise_window_once(ui.ctx(), "session-editor", r.response.layer_id)
+            }
+            _ => theme::forget_window(ui.ctx(), "session-editor"),
+        }
+        if shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
+            close = true;
+        }
         if save {
             self.session.save_password = self.store_password;
             // Cleared only when the user unticked it here. Unticking is a
@@ -904,7 +913,13 @@ pub fn settings_dialog(
     // to the first page every frame.
     let page_id = egui::Id::new("settings-page");
     let mut page = ui.ctx().memory(|mem| mem.data.get_temp::<usize>(page_id)).unwrap_or(0);
-    egui::Window::new(tl!("Settings"))
+    // Escape is the chord recorder's cancel key. Captured before the frame so
+    // the recorder can claim it without the same press also closing the window.
+    let recording = ui
+        .ctx()
+        .memory(|mem| mem.data.get_temp::<String>(egui::Id::new("shortcut-recording")))
+        .is_some();
+    let shown = egui::Window::new(tl!("Settings"))
         .open(open)
         .collapsible(false)
         .resizable(true)
@@ -940,6 +955,16 @@ pub fn settings_dialog(
                     }
                 });
         });
+    match &shown {
+        Some(r) if *open => {
+            theme::raise_window_once(ui.ctx(), "settings", r.response.layer_id)
+        }
+        _ => theme::forget_window(ui.ctx(), "settings"),
+    }
+    if !recording && shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
+        *open = false;
+        theme::forget_window(ui.ctx(), "settings");
+    }
     ui.ctx().memory_mut(|mem| mem.data.insert_temp(page_id, page));
     changed
 }
@@ -1408,7 +1433,7 @@ fn config_page(
 /// The transfer queue window.
 pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
     let mut open = true;
-    egui::Window::new(tl!("Transfers"))
+    let shown = egui::Window::new(tl!("Transfers"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -1526,6 +1551,16 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                 queue.clear_finished();
             }
         });
+    match &shown {
+        Some(r) if open => {
+            theme::raise_window_once(ui.ctx(), "transfers", r.response.layer_id)
+        }
+        _ => theme::forget_window(ui.ctx(), "transfers"),
+    }
+    if shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
+        open = false;
+        theme::forget_window(ui.ctx(), "transfers");
+    }
     !open
 }
 
@@ -1543,7 +1578,7 @@ pub fn lock_password_dialog(
 ) -> Option<bool> {
     let mut outcome = None;
     let mut close = false;
-    egui::Modal::new(egui::Id::new("lock-password")).show(ui.ctx(), |ui| {
+    let shown = egui::Modal::new(egui::Id::new("lock-password")).show(ui.ctx(), |ui| {
         ui.set_width(360.0);
         ui.label(
             RichText::new(tl!("Screen lock password"))
@@ -1602,6 +1637,12 @@ pub fn lock_password_dialog(
             });
         });
     });
+    // Escape and a click on the backdrop both cancel; typed values are not
+    // committed. `should_close` only consumes the key when this is the top
+    // modal and no combo box is open above it.
+    if shown.should_close() {
+        close = true;
+    }
     if close {
         typed.clear();
         repeated.clear();
@@ -1618,7 +1659,7 @@ pub fn lock_password_dialog(
 /// settings path together at the same weight, so none of them stood out.
 pub fn about_dialog(ui: &mut Ui) -> bool {
     let mut open = true;
-    egui::Window::new(tl!("About myterm"))
+    let shown = egui::Window::new(tl!("About myterm"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -1717,6 +1758,14 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                 });
             });
         });
+    match &shown {
+        Some(r) if open => theme::raise_window_once(ui.ctx(), "about", r.response.layer_id),
+        _ => theme::forget_window(ui.ctx(), "about"),
+    }
+    if shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
+        open = false;
+        theme::forget_window(ui.ctx(), "about");
+    }
     !open
 }
 
@@ -1877,6 +1926,89 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(open, "the first frame must leave the window open");
+    }
+
+    /// Escape must close Settings, like every other non-modal window. While a
+    /// shortcut chord is being recorded the same key cancels the recording and
+    /// must not also shut the window.
+    #[test]
+    fn escape_closes_settings_unless_a_shortcut_is_recording() {
+        fn escape() -> egui::Event {
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        let mut open = true;
+        let mut security = false;
+        let mut lock_prompt = false;
+        // Lay the window out first: on its first frame it is not yet the
+        // top-most layer Escape should reach.
+        let mut output = ctx.run_ui(input(), |ui| {
+            settings_dialog(
+                ui,
+                &mut config,
+                &mut open,
+                false,
+                &mut security,
+                &mut lock_prompt,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(open, "the first frame closed the window");
+
+        let mut raw = input();
+        raw.events.push(escape());
+        let mut output = ctx.run_ui(raw, |ui| {
+            settings_dialog(
+                ui,
+                &mut config,
+                &mut open,
+                false,
+                &mut security,
+                &mut lock_prompt,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(!open, "Escape did not close Settings");
+
+        // A fresh window, with a chord recorder waiting for the same key.
+        let mut open = true;
+        let mut output = ctx.run_ui(input(), |ui| {
+            settings_dialog(
+                ui,
+                &mut config,
+                &mut open,
+                false,
+                &mut security,
+                &mut lock_prompt,
+            );
+        });
+        output.textures_delta.clear();
+        ctx.memory_mut(|mem| {
+            mem.data
+                .insert_temp(egui::Id::new("shortcut-recording"), "copy".to_string())
+        });
+        let mut raw = input();
+        raw.events.push(escape());
+        let mut output = ctx.run_ui(raw, |ui| {
+            settings_dialog(
+                ui,
+                &mut config,
+                &mut open,
+                false,
+                &mut security,
+                &mut lock_prompt,
+            );
+        });
+        output.textures_delta.clear();
+        assert!(open, "Escape closed Settings while recording a shortcut");
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub fn history_window(
     let mut insert = None;
     let mut clear = false;
 
-    egui::Window::new(tl!("Command history"))
+    let shown = egui::Window::new(tl!("Command history"))
         .id(egui::Id::new("command-history"))
         .open(open)
         .collapsible(false)
@@ -122,6 +122,14 @@ pub fn history_window(
     if clear {
         history.clear();
         *query = String::new();
+    }
+    match &shown {
+        Some(r) if *open => theme::raise_window_once(ui.ctx(), "history", r.response.layer_id),
+        _ => theme::forget_window(ui.ctx(), "history"),
+    }
+    if shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
+        *open = false;
+        theme::forget_window(ui.ctx(), "history");
     }
     insert
 }

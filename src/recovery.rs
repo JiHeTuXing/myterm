@@ -823,6 +823,10 @@ mod tests {
     /// Busy user-space work is only reported: a long paste and a font rebuild
     /// look the same from outside. A short blocked syscall is also just a
     /// report; one that outlasts the longer grace period gets a restart.
+    ///
+    /// Linux-only: the syscall names mean nothing on Windows, where a blocked
+    /// wait can never be restarted (`can_restart_after_block` is false).
+    #[cfg(target_os = "linux")]
     #[test]
     fn busy_is_report_only_and_blocked_gets_a_late_restart() {
         assert_eq!(
@@ -880,6 +884,7 @@ mod tests {
     }
 
     /// A blocked wait past the grace period still honours the restart ceiling.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_long_blocked_wait_is_not_restarted_after_the_loop_guard() {
         assert_eq!(

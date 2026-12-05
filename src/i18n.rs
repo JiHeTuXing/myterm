@@ -294,7 +294,7 @@ fn zh(key: &'static str) -> &'static str {
         "Listen" => "监听",
         "to" => "到",
         "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light." =>
-            "默认是「现代」。『朴素』为中性灰，『复古』是暖黑底琥珀字，『纸张』为浅色。",
+            "默认是「现代」。「朴素」为中性灰，「复古」是暖黑底琥珀字，「纸张」为浅色。",
         "Hide the file browser" => "隐藏文件浏览器",
         "Strip side" => "标签栏位置",
         "Session list side" => "书签栏位置",
@@ -438,7 +438,6 @@ fn zh(key: &'static str) -> &'static str {
         "Bookmarks" => "书签",
         "{0} saved" => "已保存 {0} 个",
         "Search bookmarks" => "搜索书签",
-        "\u{2315} Search bookmarks" => "\u{2315} 搜索书签",
         "No saved bookmarks yet" => "暂无已保存的书签",
         "No bookmark matches that" => "没有匹配的书签",
         "Use Session > New SSH session to save one, and it will be listed here." => "用「会话 > 新建 SSH 书签」保存一个，它就会出现在这里。",
@@ -796,8 +795,6 @@ fn zh(key: &'static str) -> &'static str {
         "Write the session to the log" => "\u{5c06}\u{4f1a}\u{8bdd}\u{5199}\u{5165}\u{65e5}\u{5fd7}",
         "Terminal colour scheme" => "\u{7ec8}\u{7aef}\u{914d}\u{8272}\u{65b9}\u{6848}",
         "New {0} session" => "\u{65b0}\u{5efa} {0} \u{4f1a}\u{8bdd}",
-        "\u{2315} Search sessions" => "\u{2315} \u{641c}\u{7d22}\u{4f1a}\u{8bdd}",
-        "\u{2315} Filter by name" => "\u{2315} \u{6309}\u{540d}\u{79f0}\u{8fc7}\u{6ee4}",
 
         // --- a delete the user has to confirm, and who wrote this ---------
         "Delete this item?" =>
