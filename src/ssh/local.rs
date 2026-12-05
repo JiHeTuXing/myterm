@@ -409,6 +409,11 @@ mod tests {
 
     /// An empty or missing shell falls back to the environment, and never to
     /// something that does not exist.
+    ///
+    /// Unix-only: `default_shell` looks for `/bin/bash` and `/bin/sh`, and the
+    /// Windows test job correctly reported that neither exists there. The
+    /// local shell is only ever spawned on Unix anyway.
+    #[cfg(unix)]
     #[test]
     fn an_empty_shell_field_falls_back_to_a_real_program() {
         for empty in ["", "   "] {
