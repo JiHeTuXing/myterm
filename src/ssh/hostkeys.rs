@@ -59,10 +59,10 @@ pub fn lookup(host: &str, port: u16) -> Vec<PublicKey> {
                 continue;
             };
             if hosts.starts_with('|') {
-                // Hashed entry: we cannot match it without the HMAC key.
-                continue;
-            }
-            if !matches_pattern(hosts, &target) {
+                if !hashed_matches(hosts, &target) {
+                    continue;
+                }
+            } else if !matches_pattern(hosts, &target) {
                 continue;
             }
             if let Ok(key) = parse_public_key_base64(blob) {
@@ -73,6 +73,32 @@ pub fn lookup(host: &str, port: u16) -> Vec<PublicKey> {
         }
     }
     keys
+}
+
+/// Match an OpenSSH hashed host entry (`|1|salt|hash`).
+///
+/// The salt and digest are base64 of the HMAC-SHA1 of the host pattern with
+/// the salt as key. Skipping these entries made a host that only existed in
+/// hashed form look unknown on every connection.
+fn hashed_matches(entry: &str, target: &str) -> bool {
+    use base64::Engine as _;
+    use hmac::{KeyInit, Mac};
+    let rest = entry.strip_prefix("|1|").unwrap_or("");
+    let Some((salt, digest)) = rest.split_once('|') else {
+        return false;
+    };
+    let Ok(salt) = base64::engine::general_purpose::STANDARD.decode(salt) else {
+        return false;
+    };
+    let Ok(expected) = base64::engine::general_purpose::STANDARD.decode(digest) else {
+        return false;
+    };
+    let Ok(mut mac) = hmac::Hmac::<sha1::Sha1>::new_from_slice(&salt) else {
+        return false;
+    };
+    mac.update(target.as_bytes());
+    let actual = mac.finalize().into_bytes();
+    subtle::ConstantTimeEq::ct_eq(actual.as_slice(), expected.as_slice()).into()
 }
 
 /// OpenSSH `known_hosts` matching: a comma separated list where an entry with
@@ -217,6 +243,15 @@ mod tests {
             "bad.example.com"
         ));
         assert!(matches_pattern("[example.com]:2222", "[example.com]:2222"));
+    }
+
+    #[test]
+    fn hashed_host_entries_match_their_host() {
+        // |1|base64(salt)|base64(HMAC-SHA1(salt, "example.com"))
+        let entry = "|1|MDEyMzQ1Njc4OWFiY2RlZg==|SRLY8gP13Q2WpJBR1mnYWd8QETQ=";
+        assert!(hashed_matches(entry, "example.com"));
+        assert!(!hashed_matches(entry, "other.example.com"));
+        assert!(!hashed_matches("|1|bad", "example.com"));
     }
 
     #[test]

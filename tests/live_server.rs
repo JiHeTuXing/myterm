@@ -65,7 +65,7 @@ async fn connect() -> Connection {
             .parse()
             .expect("MYTERM_TEST_PORT"),
         username: optional("MYTERM_TEST_USER", "root"),
-        password: Some(password),
+        password: Some(zeroize::Zeroizing::new(password)),
         private_key: None,
         use_agent: false,
         keepalive: None,

@@ -282,7 +282,7 @@ impl Args {
                 .identity
                 .map(|p| p.to_string_lossy().into())
                 .unwrap_or_default();
-            session.password = self.password.unwrap_or_default();
+            session.password = zeroize::Zeroizing::new(self.password.unwrap_or_default());
             session.use_agent = !self.no_agent && !self.jumpserver;
             session.jumpserver = self.jumpserver;
             if self.jumpserver {
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(session.host, "2001:db8::1");
         assert_eq!(session.port, 2222);
         assert_eq!(session.username, "JMS-token@domain");
-        assert_eq!(session.password, "-token+/@=\"&");
+        assert_eq!(session.password.as_str(), "-token+/@=\"&");
         assert!(session.jumpserver);
         assert!(!session.sftp_panel);
         assert!(!session.use_agent);
@@ -450,7 +450,7 @@ mod tests {
         assert!(session.jumpserver);
         assert!(!session.use_agent);
         assert!(!session.auto_tunnels);
-        assert_eq!(session.password, "temporary");
+        assert_eq!(session.password.as_str(), "temporary");
     }
 
     #[test]

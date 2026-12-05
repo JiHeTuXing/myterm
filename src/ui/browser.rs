@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Color32, CursorIcon, Pos2, Rect, RichText, Sense, Ui, Vec2};
@@ -320,6 +321,11 @@ pub struct Browser {
     /// alphabetical.
     sort_remote: Sort,
     sort_local: Sort,
+    /// Filtered and sorted row indexes, rebuilt only when the listing, filter
+    /// or sort changes. Rebuilding both panes every frame spent two
+    /// `to_lowercase` allocations per entry and a full sort on unchanged data.
+    remote_rows: Option<(u64, String, Sort, Arc<Vec<usize>>)>,
+    local_rows: Option<(u64, String, Sort, Arc<Vec<usize>>)>,
     /// A sort choice waiting to be written to the config, so it survives a
     /// restart instead of resetting to name order.
     pub pending_sort: Option<(Sort, Sort)>,
@@ -528,6 +534,8 @@ impl Browser {
             published_size: [78.0; 2],
             press_columns: [None; 2],
             seed_generation: 0,
+            remote_rows: None,
+            local_rows: None,
             applied_generation: [0; 2],
             wide_layout: false,
             was_squeezed: [false; 2],
@@ -1561,6 +1569,64 @@ impl Browser {
         self.filter.is_empty() || name.to_lowercase().contains(&self.filter.to_lowercase())
     }
 
+    fn remote_row_indexes(&mut self) -> Arc<Vec<usize>> {
+        let key = (self.remote_generation, self.filter.clone(), self.sort_remote);
+        if let Some((generation, filter, sort, rows)) = &self.remote_rows {
+            if (*generation, filter.clone(), *sort) == key {
+                return Arc::clone(rows);
+            }
+        }
+        let needle = self.filter.to_lowercase();
+        let mut rows: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        let sort = self.sort_remote;
+        let entries = &self.entries;
+        rows.sort_by(|a, b| {
+            let row = |i: usize| {
+                let entry = &entries[i];
+                (entry.is_dir(), entry.name.as_str(), entry.size, entry.mtime)
+            };
+            compare_rows(sort, row(*a), row(*b))
+        });
+        let rows = Arc::new(rows);
+        self.remote_rows = Some((key.0, key.1, key.2, Arc::clone(&rows)));
+        rows
+    }
+
+    fn local_row_indexes(&mut self) -> Arc<Vec<usize>> {
+        let key = (self.local_generation, self.filter.clone(), self.sort_local);
+        if let Some((generation, filter, sort, rows)) = &self.local_rows {
+            if (*generation, filter.clone(), *sort) == key {
+                return Arc::clone(rows);
+            }
+        }
+        let needle = self.filter.to_lowercase();
+        let mut rows: Vec<usize> = self
+            .local
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        let sort = self.sort_local;
+        let entries = &self.local;
+        rows.sort_by(|a, b| {
+            let row = |i: usize| {
+                let entry = &entries[i];
+                (entry.is_dir, entry.name.as_str(), entry.size, entry.mtime)
+            };
+            compare_rows(sort, row(*a), row(*b))
+        });
+        let rows = Arc::new(rows);
+        self.local_rows = Some((key.0, key.1, key.2, Arc::clone(&rows)));
+        rows
+    }
+
     /// Draw the browser. `conn` is `None` for a purely local browser.
     pub fn ui(&mut self, ui: &mut Ui, conn: Option<&Connection>, queue: &Queue) {
         self.poll_background(queue);
@@ -2143,20 +2209,7 @@ impl Browser {
                 );
             });
         }
-        let mut rows: Vec<usize> = (0..self.entries.len())
-            .filter(|i| self.matches_filter(&self.entries[*i].name))
-            .collect();
-        {
-            let sort = self.sort_remote;
-            let entries = &self.entries;
-            rows.sort_by(|a, b| {
-                let row = |i: usize| {
-                    let e = &entries[i];
-                    (e.is_dir(), e.name.as_str(), e.size, e.mtime)
-                };
-                compare_rows(sort, row(*a), row(*b))
-            });
-        }
+        let rows = self.remote_row_indexes();
         let mut cmd = RemoteCmd::default();
         // Walking out of a folder belongs in the list itself, not only on the
         // toolbar above it. The root has no parent to offer.
@@ -2399,20 +2452,7 @@ impl Browser {
     }
 
     fn local_table(&mut self, ui: &mut Ui, pane_bottom: f32) -> LocalCmd {
-        let mut rows: Vec<usize> = (0..self.local.len())
-            .filter(|i| self.matches_filter(&self.local[*i].name))
-            .collect();
-        {
-            let sort = self.sort_local;
-            let entries = &self.local;
-            rows.sort_by(|a, b| {
-                let row = |i: usize| {
-                    let e = &entries[i];
-                    (e.is_dir, e.name.as_str(), e.size, e.mtime)
-                };
-                compare_rows(sort, row(*a), row(*b))
-            });
-        }
+        let rows = self.local_row_indexes();
         let mut cmd = LocalCmd::default();
         let parent = self.local_path.parent().map(PathBuf::from);
 

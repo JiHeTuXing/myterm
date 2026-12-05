@@ -325,9 +325,9 @@ impl Queue {
                         &local.file_name().unwrap_or_default().to_string_lossy(),
                     );
                     sftp::mkdir(&sftp, &target).await.ok();
-                    push_tree(&sftp, &local, &target, &worker_state, &worker_cancel).await
+                    push_tree(&sftp, &local, &target, &worker_state, &worker_cancel, 0).await
                 } else if local.is_dir() {
-                    push_tree(&sftp, &local, &remote_dir, &worker_state, &worker_cancel).await
+                    push_tree(&sftp, &local, &remote_dir, &worker_state, &worker_cancel, 0).await
                 } else {
                     let target = remote_join(&remote_dir, &file_name(&local));
                     upload_file(&sftp, &local, &target, &worker_state, &worker_cancel).await
@@ -497,7 +497,10 @@ fn collect_local_files_bounded(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let remote = remote_join(remote_dir, &name);
-        let metadata = std::fs::metadata(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
         if metadata.is_dir() {
             collect_local_files_bounded(&path, &remote, out, depth + 1)?;
         } else {
@@ -597,7 +600,9 @@ async fn receive_download(
         }
         {
             let mut p = state.lock().unwrap();
-            p.total = total;
+            // Recursive downloads call this once per file; adding keeps the
+            // percentage meaningful. A single file starts from zero.
+            p.total = p.total.saturating_add(total);
             p.current = remote.to_string();
         }
         let n = src.read(&mut buf).await?;
@@ -629,7 +634,7 @@ async fn upload_file(
     let mut buf = vec![0u8; 256 * 1024];
     {
         let mut p = state.lock().unwrap();
-        p.total = meta.len();
+        p.total = p.total.saturating_add(meta.len());
         p.current = remote.to_string();
     }
     loop {
@@ -677,11 +682,15 @@ async fn push_tree(
     remote_dir: &str,
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
+    depth: usize,
 ) -> Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(local_dir)?
         .filter_map(|e| e.ok())
         .collect();
     entries.sort_by_key(|e| e.file_name());
+    if depth > 64 {
+        bail!("folder is nested more than 64 levels deep");
+    }
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
@@ -689,9 +698,18 @@ async fn push_tree(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let target = remote_join(remote_dir, &name);
-        if path.is_dir() {
+        // A link can point at the directory being walked, or at `/`. Skipping
+        // links is the only loop-safe choice here; following them also let a
+        // local tree escape the folder the user selected.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
             sftp::mkdir(sftp, &target).await.ok();
-            Box::pin(push_tree(sftp, &path, &target, state, cancel)).await?;
+            Box::pin(push_tree(sftp, &path, &target, state, cancel, depth + 1)).await?;
         } else {
             upload_file(sftp, &path, &target, state, cancel).await?;
         }

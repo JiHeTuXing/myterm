@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use zeroize::Zeroizing;
 
 use crate::config::{Tunnel, TunnelKind, WorkspaceConfig};
 use crate::ssh::hostkeys;
@@ -467,7 +468,7 @@ pub struct ConnectOptions {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     pub private_key: Option<PathBuf>,
     pub use_agent: bool,
     pub keepalive: Option<Duration>,
@@ -718,7 +719,7 @@ impl Connection {
     /// `[priv]`, but a wrong directory still drags the file pane somewhere the
     /// user never was, which is worse than not following.
     pub async fn probe_cwd(&self) -> Vec<String> {
-        let user = self.username.replace('"', "").replace('\\', "");
+        let user = crate::util::shell_quote(&self.username);
         // `\0` is spelled out through `{:?}` style escaping below: the script
         // runs under `sh`, where a literal NUL cannot appear in a string.
         //
@@ -726,7 +727,7 @@ impl Connection {
         // for the same user, guessing which one is ours can make the file pane
         // jump to another shell. The caller accepts only a unique answer.
         let script = format!(
-            r#"u="{user}"; me=$$; parent=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
+            r#"u={user}; me=$$; parent=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
 # The exec channel can share the interactive sshd process, in which case the
 # shell is a sibling of this script. On servers that give the exec channel its
 # own `sshd: user@notty`, it is a sibling under the same `[priv]` instead.
@@ -987,7 +988,7 @@ async fn actor(
                                     u16::try_from(mount_port)?,
                                     ("127.0.0.1".into(), sftp.port),
                                 );
-                                let result = run_exec(&mut handle, &mount_command(mount_port, &mapping.remote_path)).await?;
+                                let result = run_exec(&mut handle, &mount_command(mount_port, &mapping.remote_path, &sftp.token)).await?;
                                 if !result.ok() {
                                     // A missing sshfs (or another per-directory mount
                                     // error) must not turn a usable SSH connection into
@@ -1377,7 +1378,7 @@ struct AuthContext {
     username: String,
     host: String,
     port: u16,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     private_key: Option<PathBuf>,
     use_agent: bool,
     prompter: Prompter,
@@ -1433,12 +1434,12 @@ impl AuthContext {
                         })
                         .await
                     {
-                        Reply::Secret(password) => password,
+                        Reply::Secret(password) => Zeroizing::new(password),
                         _ => break,
                     },
                 };
                 match handle
-                    .authenticate_password(&self.username, password)
+                    .authenticate_password(&self.username, password.to_string())
                     .await?
                 {
                     client::AuthResult::Success => return Ok(()),
@@ -1558,7 +1559,7 @@ impl AuthContext {
                         .collect();
                     let plain = is_plain_password_prompt(&prompts);
                     let answers = match (plain, auto.take()) {
-                        (true, Some(password)) => vec![password; prompts.len()],
+                        (true, Some(password)) => vec![password.to_string(); prompts.len()],
                         _ => match self
                             .prompter
                             .ask(Challenge::KeyboardInteractive {

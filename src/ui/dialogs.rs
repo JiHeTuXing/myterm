@@ -218,9 +218,9 @@ impl SessionEditor {
                 ui.add_enabled_ui(remote, |ui| {
                     ui.horizontal(|ui| {
                         let field = if self.show_password {
-                            theme::field(&mut s.password)
+                            theme::field(&mut *s.password)
                         } else {
-                            theme::field(&mut s.password).password(true)
+                            theme::field(&mut *s.password).password(true)
                         };
                         ui.add_sized(
                             [238.0, theme::field_height(ui)],

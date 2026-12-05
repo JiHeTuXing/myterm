@@ -58,6 +58,10 @@ pub struct WorkspaceMount {
 /// reaches it through one SSH remote-forward channel per configured mapping.
 pub(crate) struct SftpService {
     pub port: u16,
+    /// One-shot password for the loopback mount. The port alone used to be
+    /// the whole authorisation, so any local process could read the shared
+    /// tree.
+    pub token: String,
     stop: watch::Sender<bool>,
 }
 
@@ -81,17 +85,27 @@ pub(crate) async fn start_sftp_service(root: PathBuf, writable: bool) -> Result<
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
     });
+    let token = uuid::Uuid::new_v4().to_string();
+    let limit = Arc::new(tokio::sync::Semaphore::new(16));
     let (stop, mut stopped) = watch::channel(false);
+    let session_token = token.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = stopped.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break };
+                    let Ok(permit) = limit.clone().try_acquire_owned() else {
+                        // A local process that opens sockets in a loop must
+                        // not turn into unbounded tasks and file handles.
+                        continue;
+                    };
                     let config = config.clone();
                     let root = root.clone();
+                    let token = session_token.clone();
                     tokio::spawn(async move {
-                        if let Ok(session) = server::run_stream(config, socket, SftpSession::new(root, writable)).await {
+                        let _permit = permit;
+                        if let Ok(session) = server::run_stream(config, socket, SftpSession::new(root, writable, token)).await {
                             let _ = session.await;
                         }
                     });
@@ -99,17 +113,18 @@ pub(crate) async fn start_sftp_service(root: PathBuf, writable: bool) -> Result<
             }
         }
     });
-    Ok(SftpService { port, stop })
+    Ok(SftpService { port, token, stop })
 }
 
 /// Start one sshfs mount on the Linux server. The SSH connection on the
 /// server goes to a loopback port that is forwarded back to this client.
-pub(crate) fn mount_command(remote_port: u32, remote_path: &str) -> String {
+pub(crate) fn mount_command(remote_port: u32, remote_path: &str, token: &str) -> String {
     let path = crate::util::shell_quote(remote_path);
+    let token = crate::util::shell_quote(token);
     let log = format!("/tmp/myterm-sshfs-{remote_port}.log");
     let log = crate::util::shell_quote(&log);
     format!(
-        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; nohup sshfs -f -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo MYTERM_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
+        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; printf '%s\\n' {token} | nohup sshfs -f -o password_stdin -o PreferredAuthentications=password -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo MYTERM_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
         path = path,
         log = log,
         remote_port = remote_port,
@@ -127,14 +142,16 @@ pub(crate) fn unmount_command(remote_path: &str) -> String {
 struct SftpSession {
     root: PathBuf,
     writable: bool,
+    token: String,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<ServerMsg>>>>,
 }
 
 impl SftpSession {
-    fn new(root: PathBuf, writable: bool) -> Self {
+    fn new(root: PathBuf, writable: bool, token: String) -> Self {
         Self {
             root,
             writable,
+            token,
             channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -144,7 +161,25 @@ impl server::Handler for SftpSession {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
-        Ok(server::Auth::Accept)
+        Ok(server::Auth::Reject {
+            proceed_with_methods: Some(russh::MethodSet::from(
+                &[russh::MethodKind::Password][..],
+            )),
+            partial_success: false,
+        })
+    }
+
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        password: &str,
+    ) -> Result<server::Auth, Self::Error> {
+        use subtle::ConstantTimeEq;
+        if bool::from(self.token.as_bytes().ct_eq(password.as_bytes())) {
+            Ok(server::Auth::Accept)
+        } else {
+            Ok(server::Auth::reject())
+        }
     }
 
     async fn channel_open_session(

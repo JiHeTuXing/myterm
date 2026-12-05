@@ -1491,7 +1491,7 @@ impl App {
         // bookmark asked for a password the file already held.
         if session.password.is_empty() {
             if let Some(password) = self.store.saved_password(&session) {
-                session.password = password;
+                session.password = zeroize::Zeroizing::new(password);
             }
         }
         let index = self.new_tab(session.clone());
@@ -1800,7 +1800,7 @@ impl App {
             }
             if session.password.is_empty() {
                 if let Some(password) = self.store.saved_password(&session) {
-                    session.password = password;
+                    session.password = zeroize::Zeroizing::new(password);
                 }
             }
             let index = self.new_tab(session);
@@ -4216,7 +4216,7 @@ impl App {
         // ask for it again.
         if tab.session.password.is_empty() {
             if let Some(password) = self.store.saved_password(&tab.session) {
-                tab.session.password = password;
+                tab.session.password = zeroize::Zeroizing::new(password);
             }
         }
         let session = tab.session.clone();
@@ -8411,10 +8411,10 @@ impl App {
         if !saved.save_password {
             return;
         }
-        if saved.password == secret {
+        if saved.password.as_str() == secret {
             return;
         }
-        saved.password = secret.to_string();
+        saved.password = zeroize::Zeroizing::new(secret.to_string());
         self.dirty = true;
     }
 
@@ -8817,7 +8817,7 @@ mod tests {
         assert!(app.tabs[2].browser.is_some());
         for tab in &app.tabs[1..] {
             assert!(tab.session.jumpserver);
-            assert_eq!(tab.session.password, "temporary");
+            assert_eq!(tab.session.password.as_str(), "temporary");
             assert!(!tab.session.use_agent);
             assert!(!tab.session.auto_tunnels);
         }
@@ -9449,7 +9449,7 @@ mod tests {
         session.username = "deploy".into();
         session.host = "10.0.0.4".into();
         session.port = 2222;
-        session.password = "hunter2".into();
+        session.password = zeroize::Zeroizing::new("hunter2".to_string());
         let line = connection_string(&session).unwrap();
         assert_eq!(line, "ssh -p 2222 deploy@10.0.0.4");
         assert!(!line.contains("hunter2"), "the password must stay here");
@@ -9624,7 +9624,7 @@ mod tests {
         app.remember_password(&wanted, "test-password");
 
         assert_eq!(
-            app.store.sessions[0].password, "test-password",
+            app.store.sessions[0].password.as_str(), "test-password",
             "the bookmark has to hold the password that worked"
         );
         assert!(app.dirty, "and the file has to be written");
@@ -9652,7 +9652,7 @@ mod tests {
 
         let wanted = app.store.sessions[0].clone();
         app.remember_password(&wanted, "for-2222");
-        assert_eq!(app.store.sessions[0].password, "for-2222");
+        assert_eq!(app.store.sessions[0].password.as_str(), "for-2222");
 
         // The same host on 22 is a different bookmark and finds nothing.
         let mut other = wanted.clone();
@@ -9694,11 +9694,11 @@ mod tests {
         // waiting" half here, then land it through the same call the UI makes.
         app.poll_connections();
         assert_eq!(
-            app.store.sessions[0].password, "",
+            app.store.sessions[0].password.as_str(), "",
             "a dead transport must not count as success"
         );
         app.remember_password(&wanted, "typed");
-        assert_eq!(app.store.sessions[0].password, "typed");
+        assert_eq!(app.store.sessions[0].password.as_str(), "typed");
     }
 
     /// The second factor never replaces the password from the first round.
@@ -10043,7 +10043,7 @@ mod tests {
         let mut session = app.store.config.new_session(Protocol::Ssh);
         session.name = "kylin".into();
         session.host = "192.0.2.10".into();
-        session.password = "test-password".into();
+        session.password = zeroize::Zeroizing::new("test-password".to_string());
         app.store.sessions.push(session);
         assert_eq!(app.store.sessions.len(), 1);
         assert!(app.store.sessions_writable(), "a fresh store is writable");
@@ -10556,7 +10556,7 @@ mod tests {
         first.host = "10.0.0.1".into();
         let mut second = app.store.config.new_session(Protocol::Ssh);
         second.host = "10.0.0.2".into();
-        second.password = "fixture".into();
+        second.password = zeroize::Zeroizing::new("fixture".to_string());
         let tab = |session, title: &str| RecoveryTab {
             live: true,
             state: TabState {
@@ -10946,7 +10946,7 @@ mod tests {
         let mut original = app.store.config.new_session(Protocol::Ssh);
         original.host = "10.0.0.9".into();
         original.name = "prod".into();
-        original.password = "original-secret".into();
+        original.password = zeroize::Zeroizing::new("original-secret".to_string());
         app.store.sessions.push(original.clone());
 
         app.apply_sidebar_actions(super::super::sidebar::Actions {
@@ -11442,7 +11442,7 @@ mod tests {
         let mut session = app.store.config.new_session(Protocol::Ssh);
         session.name = "prod".into();
         session.host = "10.0.0.4".into();
-        session.password = "hunter2".into();
+        session.password = zeroize::Zeroizing::new("hunter2".to_string());
         app.new_tab(session);
         // A gateway tab's password is a live token, not a saved one. It has a
         // host of its own, so the only reason it is skipped is the gateway
@@ -11450,7 +11450,7 @@ mod tests {
         let mut gateway = app.store.config.new_session(Protocol::Ssh);
         gateway.jumpserver = true;
         gateway.host = "gateway.example".into();
-        gateway.password = "gateway-token".into();
+        gateway.password = zeroize::Zeroizing::new("gateway-token".to_string());
         app.new_tab(gateway);
 
         let state = app.window_state();

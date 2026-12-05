@@ -326,7 +326,7 @@ pub struct Session {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: String,
+    pub password: Zeroizing<String>,
     /// Whether this bookmark wants its password kept.
     ///
     /// Per-bookmark, because "keep my password" is a decision about one
@@ -443,7 +443,7 @@ impl Default for Session {
             host: String::new(),
             port: 22,
             username: String::new(),
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             save_password: true,
             private_key: String::new(),
             use_agent: false,
@@ -2268,7 +2268,7 @@ mod vault_tests {
         saved.name = "prod".into();
         saved.host = "10.0.0.9".into();
         saved.username = "deploy".into();
-        saved.password = "hunter2".into();
+        saved.password = zeroize::Zeroizing::new("hunter2".to_string());
         store.sessions.push(saved.clone());
 
         // The layout's copy: same bookmark (same id), password stripped
@@ -2297,7 +2297,7 @@ mod vault_tests {
         let mut twin = saved.clone();
         twin.id = "twin".into();
         twin.name = "prod (copy)".into();
-        twin.password = "second".into();
+        twin.password = zeroize::Zeroizing::new("second".to_string());
         store.sessions[0].password.clear();
         store.sessions.push(twin.clone());
         assert_eq!(store.saved_password(&twin).as_deref(), Some("second"));
@@ -2422,7 +2422,7 @@ scp_direction = "download"
         let mut saved = Session::new(Protocol::Ssh);
         saved.host = "10.0.0.7".into();
         saved.username = "root".into();
-        saved.password = "secret".into();
+        saved.password = zeroize::Zeroizing::new("secret".to_string());
         store.sessions.push(saved.clone());
 
         let mut layout = saved.clone();
@@ -2432,7 +2432,7 @@ scp_direction = "download"
         assert_eq!(store.saved_password(&layout), None, "ids do not match");
         let resolved = store.resolve_restored(&layout).expect("found by endpoint");
         assert_eq!(resolved.id, saved.id);
-        assert_eq!(resolved.password, "secret");
+        assert_eq!(resolved.password.as_str(), "secret");
     }
 
     #[test]
@@ -2565,7 +2565,7 @@ scp_direction = "download"
         seed(&mut store);
         let mut gateway = Session::new(Protocol::Ssh);
         gateway.jumpserver = true;
-        gateway.password = "temporary-gateway-secret".into();
+        gateway.password = zeroize::Zeroizing::new("temporary-gateway-secret".to_string());
         store.sessions.push(gateway);
         store.decline_encryption().unwrap();
         let text = std::fs::read_to_string(&store.sessions_path).unwrap();
@@ -2578,7 +2578,7 @@ scp_direction = "download"
     fn seed(store: &mut Store) {
         let mut session = Session::new(Protocol::Ssh);
         session.name = "production-secret".into();
-        session.password = "connection-secret".into();
+        session.password = zeroize::Zeroizing::new("connection-secret".to_string());
         store.sessions.push(session);
     }
 
@@ -2660,6 +2660,14 @@ scp_direction = "download"
         }
         // config.toml, sessions.toml and the last-known-good config.bak.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_session_debug_does_not_print_its_password() {
+        let mut session = Session::new(Protocol::Ssh);
+        session.password = zeroize::Zeroizing::new("hunter2".to_string());
+        let printed = format!("{session:?}");
+        assert!(!printed.contains("hunter2"), "password leaked: {printed}");
     }
 
     #[test]
