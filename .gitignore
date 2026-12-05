@@ -1,20 +1,39 @@
-/target
-/target-win
-/build
-/dist
+# Build output and release artifacts
+/target/
+/target-win/
+/build/
+/dist/
+*.deb
+*.debug
+/*.zip
+/*.exe
 
-# 交接文档（含服务器信息，不入库）
+# Local handoff notes (contain machine details, never source)
 /CONTEXT.md
-
-# 开发工具的工作区，不属于源码
 /.zcode/
 
-# 本机的离线构建配置：指向 /home/lmz/vendor，写死了路径。
-# 提交它会让 CI 和别人的机器找不到该目录而直接失败。
+# The machine-local offline registry config points at /home/lmz/vendor.
+# Committing it makes CI and every other machine fail to find the directory.
 /.cargo/
+
+# Local credentials, logs and editor droppings
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
 
 # Test shims are built by the harness, not shipped
 *.so
 
 # Compiled test helper (the source is committed)
 /ci/xgrab
+
+# vendor/ is intentionally tracked: it carries the patched winit, eframe and
+# egui-winit crates the X11 freeze fixes depend on. Do not ignore it.

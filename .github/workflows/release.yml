@@ -30,7 +30,7 @@ jobs:
         # The second field freeze was a family of calls that wait for another
         # process with no deadline. This catches a new one before it ships.
         run: bash ci/x11-sync-calls.sh
-      - name: No known machine credential in the tree
+      - name: No local-only paths or private keys
         run: bash ci/no-known-secrets.sh
       # The frame path is the thing that froze in the field, and it is not
       # visible from the source: three `_NET_WM_STATE` reads and four
