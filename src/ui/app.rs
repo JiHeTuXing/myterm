@@ -3987,11 +3987,24 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("myterm-export".into())
             .spawn(move || {
-                let body = match emu.lock() {
-                    Ok(mut emu) => Ok(emu.all_text_stamped()),
-                    Err(_) => Err(t!("The terminal buffer is unavailable").to_string()),
-                };
-                let _ = tx.send(body);
+                let mut out = String::new();
+                let mut cursor = None;
+                loop {
+                    let chunk = match emu.lock() {
+                        Ok(mut emu) => emu.export_chunk(&mut cursor, 256),
+                        Err(_) => {
+                            let _ = tx.send(Err(t!("The terminal buffer is unavailable").to_string()));
+                            return;
+                        }
+                    };
+                    out.push_str(&chunk.0);
+                    if chunk.1 {
+                        let _ = tx.send(Ok(out));
+                        return;
+                    }
+                    // Give the UI a chance to take the lock and draw.
+                    std::thread::yield_now();
+                }
             });
         if let Err(err) = spawned {
             log::warn!("could not start the export worker: {err}");

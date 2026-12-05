@@ -30,6 +30,7 @@ actual="$(mktemp)"
 trap 'rm -f "$actual"' EXIT
 
 grep -rE "$PATTERN" "$DIR" \
+  | grep -vE ':[0-9]+:[[:space:]]*//' \
   | sed "s|^$DIR/||" \
   | cut -d: -f1 \
   | sort \

@@ -511,6 +511,24 @@ pub struct Emulator {
     stamps: std::collections::VecDeque<std::time::SystemTime>,
 }
 
+/// Progress through [`Emulator::export_chunk`].
+///
+/// The export cannot hold the emulator lock for the whole walk: the UI needs
+/// the same lock to draw and to receive SSH output. A cursor lets a worker
+/// take a few hundred rows at a time and give the lock back between chunks, so
+/// a 200k-line export no longer freezes the window.
+#[derive(Debug, Default)]
+pub struct ExportCursor {
+    rows: u16,
+    cols: u16,
+    offset: usize,
+    index: usize,
+    oldest_stamp_row: usize,
+    live_row: u16,
+    done: bool,
+    initialized: bool,
+}
+
 impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
         Self {
@@ -874,49 +892,82 @@ impl Emulator {
         out
     }
 
+    /// Read the next slice of [`Emulator::all_text_stamped`].
+    ///
+    /// Returns `(text, done)`. The text must be appended in call order. The
+    /// caller should drop the emulator lock between calls; `max_rows` around
+    /// 256 keeps each lock hold to a few milliseconds.
+    pub fn export_chunk(
+        &mut self,
+        cursor: &mut Option<ExportCursor>,
+        max_rows: usize,
+    ) -> (String, bool) {
+        let cursor = cursor.get_or_insert_with(|| {
+            let depth = self.history_len();
+            let (rows, cols) = self.parser.screen().size();
+            let oldest_stamp_row = self.stamps.len().saturating_sub(rows as usize + depth);
+            ExportCursor {
+                rows,
+                cols,
+                offset: depth,
+                oldest_stamp_row,
+                initialized: true,
+                ..Default::default()
+            }
+        });
+        debug_assert!(cursor.initialized);
+
+        let saved = self.scroll_offset;
+        let mut out = String::new();
+        let mut produced = 0usize;
+        while produced < max_rows {
+            if cursor.offset > 0 {
+                self.parser.screen_mut().set_scrollback(cursor.offset);
+                let line = self.row_text(0, cursor.cols);
+                out.push_str(&stamped_line(
+                    &line,
+                    self.stamps.get(cursor.oldest_stamp_row + cursor.index).copied(),
+                ));
+                out.push('\n');
+                cursor.offset -= 1;
+                cursor.index += 1;
+                produced += 1;
+            } else if cursor.live_row < cursor.rows {
+                self.parser.screen_mut().set_scrollback(0);
+                let line = self.row_text(cursor.live_row, cursor.cols);
+                out.push_str(&stamped_line(
+                    &line,
+                    self.stamps.get(cursor.oldest_stamp_row + cursor.index).copied(),
+                ));
+                cursor.index += 1;
+                cursor.live_row += 1;
+                if cursor.live_row < cursor.rows {
+                    out.push('\n');
+                }
+                produced += 1;
+            } else {
+                cursor.done = true;
+                break;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(saved);
+        (out, cursor.done)
+    }
+
     /// The same text, with the time each row was written in front of it.
     ///
     /// `[10:03:35] ` before every line, the shape a WindTerm log has. Rows with
     /// no recorded time are written without a stamp rather than given a guess.
     pub fn all_text_stamped(&mut self) -> String {
-        let depth = self.history_len();
-        let (rows, cols) = self.parser.screen().size();
-        let saved = self.scroll_offset;
-        let total = self.stamps.len();
-        // The stamps cover the buffer back to front: the newest belongs to the
-        // row the shell last wrote.
-        let oldest_stamp_row = total.saturating_sub(rows as usize + depth);
+        let mut cursor = None;
         let mut out = String::new();
-        let mut index = 0usize;
-        for offset in (1..=depth).rev() {
-            self.parser.screen_mut().set_scrollback(offset);
-            let line = self.row_text(0, cols);
-            out.push_str(&stamped_line(
-                &line,
-                self.stamps.get(oldest_stamp_row + index).copied(),
-            ));
-            out.push('\n');
-            index += 1;
-        }
-        // The live screen is read from offset 0, not from wherever the user
-        // happened to be looking. Restoring `saved` first made this pass
-        // re-read the scrolled-to page, so the file repeated rows the history
-        // walk had written and dropped the newest ones.
-        self.parser.screen_mut().set_scrollback(0);
-        for row in 0..rows {
-            let line = self.row_text(row, cols);
-            out.push_str(&stamped_line(
-                &line,
-                self.stamps.get(oldest_stamp_row + index).copied(),
-            ));
-            index += 1;
-            if row + 1 < rows {
-                out.push('\n');
+        loop {
+            let (chunk, done) = self.export_chunk(&mut cursor, 4096);
+            out.push_str(&chunk);
+            if done {
+                return out;
             }
         }
-        // Leave the view where the user had it.
-        self.parser.screen_mut().set_scrollback(saved);
-        out
     }
 
     /// Plain text of the visible screen, used by "copy all to clipboard".
@@ -1610,6 +1661,28 @@ mod tests {
         assert!(text.contains("alpha") && text.contains("gamma"));
         // The clock is not written into the plain export.
         assert!(!emu.all_text().contains('['));
+    }
+
+    /// The chunked export (used by the worker) must produce exactly the same
+    /// text as the one-shot method, even when a chunk boundary falls between
+    /// the scrollback and the live screen.
+    #[test]
+    fn a_chunked_export_matches_the_single_pass_export() {
+        let mut emu = Emulator::new(4, 20, 100);
+        for index in 0..12 {
+            emu.feed(format!("line{index}\r\n").as_bytes());
+        }
+        let expected = emu.all_text_stamped();
+        let mut cursor = None;
+        let mut actual = String::new();
+        loop {
+            let (chunk, done) = emu.export_chunk(&mut cursor, 3);
+            actual.push_str(&chunk);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(actual, expected, "the chunked export changed the text");
     }
 
     /// Search has to find text on the live screen and in the history behind
