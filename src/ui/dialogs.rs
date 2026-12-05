@@ -1092,6 +1092,24 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
                 }
             }
         });
+        changed |= ui
+            .checkbox(
+                &mut config.tab_side_auto_collapse,
+                t!("Collapse the side tab bar to icons until hovered"),
+            )
+            .changed();
+        if config.tab_side_auto_collapse {
+            ui.horizontal(|ui| {
+                ui.label(t!("Expanded width"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut config.tab_side_width)
+                            .range(120.0..=320.0)
+                            .speed(2.0),
+                    )
+                    .changed();
+            });
+        }
     }
 
     // The palette list is *within* a look now. The old list offered dark and
@@ -1342,7 +1360,57 @@ fn config_page(
         if ui.button(tl!("Reset")).clicked() {
             config.browser_name_width = 260.0;
             config.browser_size_width = 78.0;
+            config.set_browser_columns(&[
+                crate::config::BrowserColumn::Name,
+                crate::config::BrowserColumn::Size,
+                crate::config::BrowserColumn::Modified,
+            ]);
             changed = true;
+        }
+    });
+    ui.add_space(4.0);
+    let selected = config.browser_column_kinds();
+    ui.label(
+        RichText::new(t!(
+            "Name is always shown. Other columns can be added; columns that do not fit are hidden with a note."
+        ))
+        .size(10.5)
+        .color(muted),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for column in crate::config::BrowserColumn::ALL {
+            let mut on = selected.contains(&column);
+            let name = column == crate::config::BrowserColumn::Name;
+            let response = ui.add_enabled(
+                !name,
+                egui::Checkbox::new(&mut on, crate::i18n::tr(column.label())),
+            );
+            if response.changed() {
+                let mut next = selected.clone();
+                if on {
+                    if !next.contains(&column) {
+                        next.push(column);
+                    }
+                } else {
+                    next.retain(|existing| *existing != column);
+                }
+                config.set_browser_columns(&next);
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(t!("File browser side"));
+        let sides = [tl!("Left"), tl!("Right")];
+        let labels: Vec<&str> = sides.iter().map(String::as_str).collect();
+        let current = usize::from(!config.sftp_on_left);
+        if let Some(index) = theme::segmented(ui, &labels, current) {
+            let left = index == 0;
+            if config.sftp_on_left != left {
+                config.sftp_on_left = left;
+                changed = true;
+            }
         }
     });
 

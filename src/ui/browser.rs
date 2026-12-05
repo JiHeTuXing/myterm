@@ -12,6 +12,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 use tokio::sync::mpsc;
 
 use crate::i18n::tr;
+use crate::config::BrowserColumn;
 use crate::ssh::client::Connection;
 use crate::ssh::sftp::{self, Entry, Kind};
 use crate::ssh::transfer::{Direction, Job, Phase, Progress, Queue};
@@ -153,6 +154,11 @@ pub struct LocalEntry {
     pub is_dir: bool,
     pub size: u64,
     pub mtime: i64,
+    /// Permission bits, zero where the platform has no Unix mode.
+    pub mode: u32,
+    /// User and group names (or ids when the lookup fails). Empty on Windows.
+    pub owner: String,
+    pub group: String,
 }
 
 /// What the inline name dialog is asking for.
@@ -254,7 +260,6 @@ pub struct Browser {
     /// file tables can be bounded to what is left. Reading `available_height`
     /// inside the pane answers "as tall as the rows want", which is how the
     /// tables ended up taller than the dock and unable to scroll.
-    dock_height: f32,
     /// The widths the user asked for.
     ///
     /// Seeded from `Config` by [`Browser::set_column_widths`] and replaced on
@@ -264,6 +269,8 @@ pub struct Browser {
     /// table is actually drawn at is [`fit_columns`]' answer for these.
     column_name: f32,
     column_size: f32,
+    /// The columns both panes draw, in canonical order. Name is always first.
+    columns: Vec<BrowserColumn>,
     /// A download waiting for the user to pick where it goes.
     ///
     /// The dialog runs on a worker thread (see `ui::file_dialog`): run on the
@@ -465,6 +472,24 @@ impl Browser {
         self.sort_local = local;
     }
 
+    /// Point both tables at the configured columns.
+    ///
+    /// Bumps the table generation so `egui_extras` drops its cached layout;
+    /// adding a column without that reset leaves the new header cell without a
+    /// width until the next drag.
+    pub fn set_columns(&mut self, columns: Vec<BrowserColumn>) {
+        let mut canonical = vec![BrowserColumn::Name];
+        for column in BrowserColumn::ALL {
+            if column != BrowserColumn::Name && columns.contains(&column) {
+                canonical.push(column);
+            }
+        }
+        if canonical != self.columns {
+            self.columns = canonical;
+            self.seed_generation = self.seed_generation.wrapping_add(1);
+        }
+    }
+
     pub fn set_column_widths(&mut self, name: f32, size: f32) {
         let name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
         let size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
@@ -485,12 +510,16 @@ impl Browser {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             path: "/".into(),
-            dock_height: 400.0,
             sort_remote: Sort::default(),
             sort_local: Sort::default(),
             pending_sort: None,
             column_name: 260.0,
             column_size: 78.0,
+            columns: vec![
+                BrowserColumn::Name,
+                BrowserColumn::Size,
+                BrowserColumn::Modified,
+            ],
             saving: None,
             conn_for_job: None,
             uploading: None,
@@ -1410,7 +1439,7 @@ impl Browser {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(t!(
-                            "Follow is on, but this shell has not reported its directory yet."
+                            "Follow is on, but this shell's current directory could not be read."
                         ))
                         .size(11.5)
                         .color(muted),
@@ -1540,7 +1569,6 @@ impl Browser {
         // "as tall as the contents ask", which is the number the tables were
         // being bounded to - so they were never bounded at all and never
         // scrolled.
-        self.dock_height = ui.available_height();
         if self.dirty_local {
             self.dirty_local = false;
             self.refresh_local();
@@ -1614,6 +1642,7 @@ impl Browser {
             self.pane_bar(ui)
         };
 
+        let pane_bottom = ui.cursor().top() + ui.available_height();
         if wide {
             let middle = SPLIT_MIDDLE;
             // Measured here, once the toolbar and pane bar have taken their share.
@@ -1629,7 +1658,7 @@ impl Browser {
                 ui,
                 Rect::from_min_size(Pos2::new(left, top), Vec2::new(pane, height)),
                 down,
-                |ui| self.remote_table(ui, conn.is_some()),
+                |ui| self.remote_table(ui, conn.is_some(), pane_bottom),
             );
             fill_rect(
                 ui,
@@ -1710,12 +1739,12 @@ impl Browser {
                     Vec2::new(pane, height),
                 ),
                 down,
-                |ui| self.local_table(ui),
+                |ui| self.local_table(ui, pane_bottom),
             );
         } else if self.pane == Pane::Remote {
-            remote = self.remote_table(ui, conn.is_some());
+            remote = self.remote_table(ui, conn.is_some(), pane_bottom);
         } else {
-            local = self.local_table(ui);
+            local = self.local_table(ui, pane_bottom);
         }
 
         // Merge what the narrow-dock buttons asked for.
@@ -2098,7 +2127,7 @@ impl Browser {
         self.anchor_local = self.anchor_local.filter(|index| local.contains(index));
     }
 
-    fn remote_table(&mut self, ui: &mut Ui, connected: bool) -> RemoteCmd {
+    fn remote_table(&mut self, ui: &mut Ui, connected: bool, pane_bottom: f32) -> RemoteCmd {
         // A listing in flight says so. `load` clears the old rows, so without
         // this the pane would be simply empty and a slow server would look
         // like a folder with nothing in it.
@@ -2137,11 +2166,27 @@ impl Browser {
             ui.available_width(),
             self.column_name,
             self.column_size,
+            &self.columns,
             ui.spacing().item_spacing.x,
         );
         let squeezed = fitted.squeezed;
-        let (columns, show_time) = (fitted.columns, fitted.show_time);
-        let body_room = (self.dock_height * 0.52).max(120.0);
+        let Columns { columns, visible, hidden, .. } = fitted;
+        if !hidden.is_empty() {
+            let names: Vec<String> = hidden
+                .iter()
+                .map(|column| tr(column.label()).to_string())
+                .collect();
+            ui.label(
+                RichText::new(t!(
+                    "{0} columns hidden; widen the panel to show them",
+                    hidden.len()
+                ))
+                .size(10.5)
+                .color(muted),
+            )
+            .on_hover_text(names.join(", "));
+        }
+        let body_room = table_body_room(pane_bottom, ui.cursor().top());
         // The modifier state is read before the table takes `ui`: a click
         // inside the body cannot borrow it again, and the click's meaning
         // depends on what was held when it happened.
@@ -2183,20 +2228,30 @@ impl Browser {
         table
             .header(24.0, |mut row| {
                 let mut sort = self.sort_remote;
-                row.col(|ui| {
-                    if sort_head(ui, t!("Name"), SortKey::Name, sort) {
-                        sort = sort.clicked(SortKey::Name);
-                    }
-                });
-                row.col(|ui| {
-                    if sort_head(ui, t!("Size"), SortKey::Size, sort) {
-                        sort = sort.clicked(SortKey::Size);
-                    }
-                });
-                if show_time {
-                    row.col(|ui| {
-                        if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
-                            sort = sort.clicked(SortKey::Modified);
+                for column in &visible {
+                    row.col(|ui| match column {
+                        BrowserColumn::Name => {
+                            if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                                sort = sort.clicked(SortKey::Name);
+                            }
+                        }
+                        BrowserColumn::Size => {
+                            if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                                sort = sort.clicked(SortKey::Size);
+                            }
+                        }
+                        BrowserColumn::Modified => {
+                            if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                                sort = sort.clicked(SortKey::Modified);
+                            }
+                        }
+                        other => {
+                            ui.label(
+                                RichText::new(tr(other.label()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(muted),
+                            );
                         }
                     });
                 }
@@ -2211,7 +2266,7 @@ impl Browser {
                 widths = body.widths().to_vec();
                 if can_up {
                     body.row(23.0, |mut row| {
-                        if parent_row(&mut row, "remote-parent", show_time, muted) {
+                        if parent_row(&mut row, "remote-parent", &visible, muted) {
                             cmd.navigate = Some(parent.clone());
                         }
                     });
@@ -2225,43 +2280,22 @@ impl Browser {
                     {
                         let entry = self.entries[index].clone();
                         let selected = self.selected.contains(&index);
-                        let glyph = match entry.kind {
-                            Kind::Directory => "\u{1f4c1}",
-                            Kind::Symlink => "\u{1f517}",
-                            Kind::File => "\u{1f4c4}",
-                            Kind::Other => "\u{2753}",
-                        };
                         row.set_selected(selected);
                         // Every cell of the row answers to the same pointer, so
                         // that the empty part of a row still means that row.
                         let mut cells = Vec::new();
-                        row.col(|ui| {
-                            cells.push(cell(ui, "remote-name", index, |ui| {
-                                ui.add(
-                                    egui::Label::new(format!("{glyph} {}", entry.name))
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            }));
-                        });
-                        row.col(|ui| {
-                            cells.push(cell(ui, "remote-size", index, |ui| {
-                                let text = if entry.kind == Kind::Directory {
-                                    "--".to_string()
-                                } else {
-                                    human_size(entry.size)
-                                };
-                                ui.label(RichText::new(text).size(11.5).color(muted));
-                            }));
-                        });
-                        if show_time {
+                        for column in &visible {
+                            let tag = match column {
+                                BrowserColumn::Name => "remote-name",
+                                BrowserColumn::Size => "remote-size",
+                                BrowserColumn::Modified => "remote-time",
+                                BrowserColumn::Permissions => "remote-mode",
+                                BrowserColumn::Owner => "remote-owner",
+                                BrowserColumn::Group => "remote-group",
+                            };
                             row.col(|ui| {
-                                cells.push(cell(ui, "remote-time", index, |ui| {
-                                    ui.label(
-                                        RichText::new(human_time(entry.mtime))
-                                            .size(11.5)
-                                            .color(muted),
-                                    );
+                                cells.push(cell(ui, tag, index, |ui| {
+                                    draw_remote_cell(ui, &entry, *column, muted);
                                 }));
                             });
                         }
@@ -2338,7 +2372,7 @@ impl Browser {
                 });
             });
 
-        self.note_dragged_columns(ui, &widths, squeezed, 0);
+        self.note_dragged_columns(ui, &widths, &visible, squeezed, 0);
 
         // Below the last row the pane belongs to the folder itself, so a
         // right-click there is about the folder rather than about a file.
@@ -2362,7 +2396,7 @@ impl Browser {
         cmd
     }
 
-    fn local_table(&mut self, ui: &mut Ui) -> LocalCmd {
+    fn local_table(&mut self, ui: &mut Ui, pane_bottom: f32) -> LocalCmd {
         let mut rows: Vec<usize> = (0..self.local.len())
             .filter(|i| self.matches_filter(&self.local[*i].name))
             .collect();
@@ -2385,13 +2419,29 @@ impl Browser {
             ui.available_width(),
             self.column_name,
             self.column_size,
+            &self.columns,
             ui.spacing().item_spacing.x,
         );
         let squeezed = fitted.squeezed;
-        let (columns, show_time) = (fitted.columns, fitted.show_time);
-        // Bounded the same way as the remote pane: an unconstrained table grows
-        // to one row per entry and runs off the dock with no scrollbar.
-        let body_room = (self.dock_height * 0.52).max(120.0);
+        let Columns { columns, visible, hidden, .. } = fitted;
+        if !hidden.is_empty() {
+            let names: Vec<String> = hidden
+                .iter()
+                .map(|column| tr(column.label()).to_string())
+                .collect();
+            ui.label(
+                RichText::new(t!(
+                    "{0} columns hidden; widen the panel to show them",
+                    hidden.len()
+                ))
+                .size(10.5)
+                .color(muted),
+            )
+            .on_hover_text(names.join(", "));
+        }
+        // Bounded by the room the pane actually has below its loading/error
+        // rows. A fixed fraction of the dock left half the panel empty.
+        let body_room = table_body_room(pane_bottom, ui.cursor().top());
         let held = ui.input(|i| i.modifiers);
         let mut widths: Vec<f32> = Vec::new();
         // A cap is applied by `egui_extras` itself every frame, so a squeezed
@@ -2419,20 +2469,30 @@ impl Browser {
         table
             .header(24.0, |mut row| {
                 let mut sort = self.sort_local;
-                row.col(|ui| {
-                    if sort_head(ui, t!("Name"), SortKey::Name, sort) {
-                        sort = sort.clicked(SortKey::Name);
-                    }
-                });
-                row.col(|ui| {
-                    if sort_head(ui, t!("Size"), SortKey::Size, sort) {
-                        sort = sort.clicked(SortKey::Size);
-                    }
-                });
-                if show_time {
-                    row.col(|ui| {
-                        if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
-                            sort = sort.clicked(SortKey::Modified);
+                for column in &visible {
+                    row.col(|ui| match column {
+                        BrowserColumn::Name => {
+                            if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                                sort = sort.clicked(SortKey::Name);
+                            }
+                        }
+                        BrowserColumn::Size => {
+                            if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                                sort = sort.clicked(SortKey::Size);
+                            }
+                        }
+                        BrowserColumn::Modified => {
+                            if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                                sort = sort.clicked(SortKey::Modified);
+                            }
+                        }
+                        other => {
+                            ui.label(
+                                RichText::new(tr(other.label()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(muted),
+                            );
                         }
                     });
                 }
@@ -2445,7 +2505,7 @@ impl Browser {
                 widths = body.widths().to_vec();
                 if let Some(dir) = &parent {
                     body.row(23.0, |mut row| {
-                        if parent_row(&mut row, "local-parent", show_time, muted) {
+                        if parent_row(&mut row, "local-parent", &visible, muted) {
                             cmd.open = Some(dir.clone());
                         }
                     });
@@ -2456,40 +2516,20 @@ impl Browser {
                     {
                         let entry = self.local[index].clone();
                         let selected = self.selected_local.contains(&index);
-                        let glyph = if entry.is_dir {
-                            "\u{1f4c1}"
-                        } else {
-                            "\u{1f4c4}"
-                        };
                         row.set_selected(selected);
                         let mut cells = Vec::new();
-                        row.col(|ui| {
-                            cells.push(cell(ui, "local-name", index, |ui| {
-                                ui.add(
-                                    egui::Label::new(format!("{glyph} {}", entry.name))
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            }));
-                        });
-                        row.col(|ui| {
-                            cells.push(cell(ui, "local-size", index, |ui| {
-                                let text = if entry.is_dir {
-                                    "--".to_string()
-                                } else {
-                                    human_size(entry.size)
-                                };
-                                ui.label(RichText::new(text).size(11.5).color(muted));
-                            }));
-                        });
-                        if show_time {
+                        for column in &visible {
+                            let tag = match column {
+                                BrowserColumn::Name => "local-name",
+                                BrowserColumn::Size => "local-size",
+                                BrowserColumn::Modified => "local-time",
+                                BrowserColumn::Permissions => "local-mode",
+                                BrowserColumn::Owner => "local-owner",
+                                BrowserColumn::Group => "local-group",
+                            };
                             row.col(|ui| {
-                                cells.push(cell(ui, "local-time", index, |ui| {
-                                    ui.label(
-                                        RichText::new(human_time(entry.mtime))
-                                            .size(11.5)
-                                            .color(muted),
-                                    );
+                                cells.push(cell(ui, tag, index, |ui| {
+                                    draw_local_cell(ui, &entry, *column, muted);
                                 }));
                             });
                         }
@@ -2546,7 +2586,7 @@ impl Browser {
                 });
             });
 
-        self.note_dragged_columns(ui, &widths, squeezed, 1);
+        self.note_dragged_columns(ui, &widths, &visible, squeezed, 1);
 
         // The space under the list is the folder's own.
         let blank = ui.available_rect_before_wrap();
@@ -2573,17 +2613,35 @@ impl Browser {
     /// config then would be an `atomic_write` + `fsync` per frame, so the
     /// commit waits for the pointer to be released - the same rule the session
     /// sidebar follows.
-    fn note_dragged_columns(&mut self, ui: &Ui, widths: &[f32], squeezed: bool, pane: usize) {
+    fn note_dragged_columns(
+        &mut self,
+        ui: &Ui,
+        widths: &[f32],
+        visible: &[BrowserColumn],
+        squeezed: bool,
+        pane: usize,
+    ) {
         // Only a real pointer release can be the end of a drag. Comparing the
         // numbers instead cannot tell a drag from a layout that changed on its
         // own - the frame after a squeeze ends reports the squeezed widths one
         // last time, and a release check is what keeps that from being stored.
+        let last = visible.len().saturating_sub(1);
+        let index_of = |kind: BrowserColumn| visible.iter().position(|column| *column == kind);
+        // A remainder column fills the pane and cannot be dragged. Do not read
+        // its expanded width back as a preference.
+        let name_at = index_of(BrowserColumn::Name).filter(|index| *index != last);
+        let size_at = index_of(BrowserColumn::Size).filter(|index| *index != last);
+        let read = |index: Option<usize>| {
+            index.and_then(|index| widths.get(index).copied().filter(|w| w.is_finite()))
+        };
+        let laid_name = read(name_at);
+        let laid_size = read(size_at);
         if ui.input(|i| i.pointer.any_pressed()) {
             // What this pane is laid out at, not what the config prefers: the
             // cap is part of the layout and must not read as movement.
             self.press_columns[pane] = Some((
-                widths.first().copied().unwrap_or(self.column_name),
-                widths.get(1).copied().unwrap_or(self.column_size),
+                laid_name.unwrap_or(self.column_name),
+                laid_size.unwrap_or(self.column_size),
             ));
         }
         if !ui.input(|i| i.pointer.any_released()) {
@@ -2603,22 +2661,21 @@ impl Browser {
         // sees the same press - must not store the squeeze it happens to
         // report, or one pane's drag would also write the other's narrow
         // layout to the config.
-        let width = |index: usize| widths.get(index).copied().filter(|w| w.is_finite());
         let dragged_here = pressed.is_some_and(|(name, size)| {
             let moved = |now: Option<f32>, was: f32| {
                 now.is_some_and(|now| (now - was).abs() > COLUMN_COMMIT_EPS)
             };
-            moved(width(0), name) || moved(width(1), size)
+            moved(laid_name, name) || moved(laid_size, size)
         });
         if squeezed && !dragged_here {
             // Narrow dock, no drag: leave the preference alone, so widening
             // the window brings the column straight back.
             return;
         }
-        if let Some(name) = width(0) {
+        if let Some(name) = laid_name {
             self.column_name = name.clamp(NAME_MIN, NAME_MAX);
         }
-        if let Some(size) = width(1) {
+        if let Some(size) = laid_size {
             self.column_size = size.clamp(SIZE_MIN, SIZE_MAX);
         }
         // A sub-pixel difference is the table re-measuring itself, not the user
@@ -3031,7 +3088,134 @@ fn click_kind(modifiers: egui::Modifiers, index: usize) -> Click {
 ///
 /// It reports the request instead of navigating, so the caller keeps the
 /// history of its own pane.
-fn parent_row(row: &mut TableRow<'_, '_>, tag: &str, show_time: bool, muted: Color32) -> bool {
+fn remote_glyph(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Directory => "\u{1f4c1}",
+        Kind::Symlink => "\u{1f517}",
+        Kind::File => "\u{1f4c4}",
+        Kind::Other => "\u{2753}",
+    }
+}
+
+fn shown(text: &str) -> &str {
+    if text.trim().is_empty() {
+        "--"
+    } else {
+        text
+    }
+}
+
+fn mode_text(is_dir: bool, mode: u32) -> String {
+    if mode == 0 {
+        return "--".to_string();
+    }
+    let mut out = String::with_capacity(10);
+    out.push(if is_dir { 'd' } else { '-' });
+    for (mask, ch) in [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ] {
+        out.push(if mode & mask != 0 { ch } else { '-' });
+    }
+    out
+}
+
+fn draw_remote_cell(ui: &mut Ui, entry: &Entry, column: BrowserColumn, muted: Color32) {
+    match column {
+        BrowserColumn::Name => {
+            ui.add(
+                egui::Label::new(format!("{} {}", remote_glyph(entry.kind), entry.name))
+                    .truncate()
+                    .selectable(false),
+            );
+        }
+        BrowserColumn::Size => {
+            let text = if entry.kind == Kind::Directory {
+                "--".to_string()
+            } else {
+                human_size(entry.size)
+            };
+            ui.label(RichText::new(text).size(11.5).color(muted));
+        }
+        BrowserColumn::Modified => {
+            let text = human_time(entry.mtime);
+            ui.label(RichText::new(shown(&text)).size(11.5).color(muted));
+        }
+        BrowserColumn::Permissions => {
+            ui.label(RichText::new(entry.permissions()).size(11.5).color(muted));
+        }
+        BrowserColumn::Owner => {
+            ui.add(
+                egui::Label::new(RichText::new(shown(&entry.owner)).size(11.5).color(muted))
+                    .truncate(),
+            );
+        }
+        BrowserColumn::Group => {
+            ui.add(
+                egui::Label::new(RichText::new(shown(&entry.group)).size(11.5).color(muted))
+                    .truncate(),
+            );
+        }
+    }
+}
+
+fn draw_local_cell(ui: &mut Ui, entry: &LocalEntry, column: BrowserColumn, muted: Color32) {
+    match column {
+        BrowserColumn::Name => {
+            let glyph = if entry.is_dir { "\u{1f4c1}" } else { "\u{1f4c4}" };
+            ui.add(
+                egui::Label::new(format!("{glyph} {}", entry.name))
+                    .truncate()
+                    .selectable(false),
+            );
+        }
+        BrowserColumn::Size => {
+            let text = if entry.is_dir {
+                "--".to_string()
+            } else {
+                human_size(entry.size)
+            };
+            ui.label(RichText::new(text).size(11.5).color(muted));
+        }
+        BrowserColumn::Modified => {
+            let text = human_time(entry.mtime);
+            ui.label(RichText::new(shown(&text)).size(11.5).color(muted));
+        }
+        BrowserColumn::Permissions => {
+            ui.label(
+                RichText::new(mode_text(entry.is_dir, entry.mode))
+                    .size(11.5)
+                    .color(muted),
+            );
+        }
+        BrowserColumn::Owner => {
+            ui.add(
+                egui::Label::new(RichText::new(shown(&entry.owner)).size(11.5).color(muted))
+                    .truncate(),
+            );
+        }
+        BrowserColumn::Group => {
+            ui.add(
+                egui::Label::new(RichText::new(shown(&entry.group)).size(11.5).color(muted))
+                    .truncate(),
+            );
+        }
+    }
+}
+
+fn parent_row(
+    row: &mut TableRow<'_, '_>,
+    tag: &str,
+    visible: &[BrowserColumn],
+    muted: Color32,
+) -> bool {
     let mut up = false;
     let mut hovered = false;
     // Every column of the row answers to the pointer, so a click anywhere on
@@ -3043,30 +3227,28 @@ fn parent_row(row: &mut TableRow<'_, '_>, tag: &str, show_time: bool, muted: Col
     // merged the sense, so only the *last* column ever answered - a click on
     // the folder glyph, the obvious target, did nothing. The column index is
     // in the id now.
-    let mut column = 0usize;
-    let mut grab = |ui: &mut Ui, text: &str, tip: bool| {
-        let rect = ui.available_rect_before_wrap();
-        let response = ui.interact(rect, ui.id().with((tag, column)), Sense::click());
-        column += 1;
-        if !text.is_empty() {
-            ui.label(RichText::new(text).size(11.5).color(muted));
-        }
-        let response = if tip {
-            response
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(t!("Parent folder"))
-        } else {
-            response
+    for (index, column) in visible.iter().enumerate() {
+        let (text, tip) = match column {
+            BrowserColumn::Name => ("\u{1f4c1} \u{2026}", true),
+            BrowserColumn::Size => ("--", false),
+            _ => ("", false),
         };
-        hovered |= response.hovered();
-        up |= response.clicked();
-    };
-    row.col(|ui| grab(ui, "\u{1f4c1} \u{2026}", true));
-    row.col(|ui| grab(ui, "--", false));
-    if show_time {
-        // The last real column: its cell takes the leftover width, so a click
-        // past the timestamp still belongs to the row.
-        row.col(|ui| grab(ui, "", false));
+        row.col(|ui| {
+            let rect = ui.available_rect_before_wrap();
+            let response = ui.interact(rect, ui.id().with((tag, index)), Sense::click());
+            if !text.is_empty() {
+                ui.label(RichText::new(text).size(11.5).color(muted));
+            }
+            let response = if tip {
+                response
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(t!("Parent folder"))
+            } else {
+                response
+            };
+            hovered |= response.hovered();
+            up |= response.clicked();
+        });
     }
     row.set_hovered(hovered);
     up
@@ -3145,6 +3327,16 @@ enum RowAction {
     Go,
 }
 
+/// The scrolling body height for a table whose pane ends at `pane_bottom`.
+///
+/// The old `dock_height * 0.52` left half the panel blank, especially in the
+/// narrow single-pane layout. The cursor is measured after loading/error/hint
+/// rows, so this is the real room the table has.
+fn table_body_room(pane_bottom: f32, cursor_top: f32) -> f32 {
+    const HEADER: f32 = 26.0;
+    (pane_bottom - cursor_top - HEADER).max(120.0)
+}
+
 /// Columns sized to the room the table actually has.
 ///
 /// `egui_extras` sums `initial` columns and never shrinks them, so a dock too
@@ -3152,101 +3344,165 @@ enum RowAction {
 /// resizable panel grows to its content), and the terminal beside it lost a
 /// pixel at a time.
 ///
-/// Two rules keep the table inside the dock without taking the choice away
-/// from the user:
-///
-/// * The timestamp is the first thing dropped. Below [`TIME_FROM`], or when it
-///   would not fit beside the configured name and size, it is simply not
-///   shown - a truncated file name is an everyday annoyance, an unreadable
-///   date is useless.
-/// * Only if the two columns still do not fit are they capped. The caps are
-///   passed to `Column::at_most`, which `egui_extras` re-applies every frame,
-///   so a cached width follows a shrinking pane without the table being reset
-///   under the pointer.
+/// The default three columns fit the panel's 260px minimum by shrinking the
+/// name. If even their minimum widths do not fit, optional columns are dropped
+/// from the end and [`Columns::hidden`] carries them to the note above the
+/// table. Caps are passed to `Column::at_most`, which `egui_extras` re-applies
+/// every frame, so a cached width follows a shrinking pane without resetting
+/// the table under the pointer.
 struct Columns {
     columns: Vec<Column>,
+    /// The columns that actually fit, in drawing order.
+    visible: Vec<BrowserColumn>,
+    /// Configured columns that had to be dropped for room.
+    hidden: Vec<BrowserColumn>,
     /// The widths the table is built with, after the budget.
     ///
     /// Only the tests read these; the table has its own copy inside `columns`.
     #[cfg_attr(not(test), allow(dead_code))]
     name: f32,
     #[cfg_attr(not(test), allow(dead_code))]
+    widths: Vec<f32>,
+    #[cfg_attr(not(test), allow(dead_code))]
     size: f32,
-    show_time: bool,
     /// A cap is doing the work, so what is on screen is narrower than the
     /// stored preference.
-    ///
-    /// [`Browser::note_dragged_columns`] refuses to store a width while this is
-    /// set: the dock squeezed the column, and storing that would make the
-    /// dock's width permanent.
     squeezed: bool,
 }
 
-fn fit_columns(width: f32, name: f32, size: f32, spacing: f32) -> Columns {
-    let wanted_name = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
-    let wanted_size = clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0);
+/// Preferred, minimum and maximum width for one non-flex column.
+fn column_bounds(
+    column: BrowserColumn,
+    name: f32,
+    size: f32,
+) -> (f32, f32, f32) {
+    match column {
+        BrowserColumn::Name => (
+            clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0),
+            NAME_MIN,
+            NAME_MAX,
+        ),
+        BrowserColumn::Size => (
+            clamp_column_width(size, SIZE_MIN, SIZE_MAX, 78.0),
+            SIZE_MIN,
+            SIZE_MAX,
+        ),
+        BrowserColumn::Modified => (TIME_WIDTH, TIME_MIN, 150.0),
+        BrowserColumn::Permissions => (96.0, 84.0, 130.0),
+        BrowserColumn::Owner => (104.0, 84.0, 170.0),
+        BrowserColumn::Group => (92.0, 74.0, 150.0),
+    }
+}
+
+fn fit_columns(
+    width: f32,
+    name: f32,
+    size: f32,
+    configured: &[BrowserColumn],
+    spacing: f32,
+) -> Columns {
     let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
-    // One gap between each pair of columns. There is no blank tail column any
-    // more, so three columns have two gaps and two columns have one.
-    let room = |show_time: bool| {
-        let count = if show_time { 3 } else { 2 };
-        (width - spacing * (count - 1) as f32).max(0.0)
+    let mut visible: Vec<BrowserColumn> = BrowserColumn::ALL
+        .iter()
+        .copied()
+        .filter(|column| *column == BrowserColumn::Name || configured.contains(column))
+        .collect();
+    let mut hidden = Vec::new();
+    let gaps = |count: usize| spacing * count.saturating_sub(1) as f32;
+    let min_sum = |visible: &[BrowserColumn]| {
+        visible
+            .iter()
+            .map(|column| column_bounds(*column, name, size).1)
+            .sum::<f32>()
+            + gaps(visible.len())
     };
-    // The timestamp has to earn its place: it is only drawn when the stored
-    // widths fit beside it, so it never costs the name column any width.
-    let show_time = width >= TIME_FROM && room(true) >= wanted_name + wanted_size + TIME_WIDTH;
-    let available = (room(show_time) - if show_time { TIME_WIDTH } else { 0.0 }).max(0.0);
+    // Remove the least important optional column first. Name and Size stay
+    // even when the pane is absurdly narrow; their clamps keep the table sane.
+    while visible.len() > 1 && min_sum(&visible) > width + 0.5 {
+        let Some(index) = visible
+            .iter()
+            .rposition(|column| !matches!(column, BrowserColumn::Name | BrowserColumn::Size))
+        else {
+            break;
+        };
+        hidden.push(visible.remove(index));
+    }
 
-    // The size column gives way first (it is narrow and its content is short),
-    // then the name. Both keep a floor wide enough to read and to grab, and
-    // the pair always adds up to no more than the pane has.
-    //
-    // Written as "what may the other column take" rather than a shrink loop so
-    // the sum is bounded by construction: `cap_size` leaves the name its floor
-    // and `cap_name` leaves whatever the size column actually took.
-    let cap_size = (available - NAME_MIN)
-        .clamp(SIZE_MIN.min(available), SIZE_MAX);
-    let size = wanted_size.min(cap_size);
-    let cap_name = (available - size).clamp(NAME_MIN.min(available), NAME_MAX);
-    let name = wanted_name.min(cap_name);
-    let squeezed = name < wanted_name - COLUMN_COMMIT_EPS || size < wanted_size - COLUMN_COMMIT_EPS;
+    let preferred = |column: BrowserColumn| column_bounds(column, name, size).0;
+    let minimum = |column: BrowserColumn| column_bounds(column, name, size).1;
+    let fixed_preferred: f32 = visible
+        .iter()
+        .filter(|column| **column != BrowserColumn::Name)
+        .map(|column| preferred(*column))
+        .sum();
+    let fixed_min: f32 = visible
+        .iter()
+        .filter(|column| **column != BrowserColumn::Name)
+        .map(|column| minimum(*column))
+        .sum();
+    let gap_count = gaps(visible.len());
+    let name_preferred = clamp_column_width(name, NAME_MIN, NAME_MAX, 260.0);
 
-    let mut columns = vec![
-        // `initial`, not `remainder`: `egui_extras` refuses to drag the last
-        // column of a table when that column is the remainder, and the name
-        // column is the one people actually want to widen.
-        Column::initial(name)
-            .at_least(NAME_MIN.min(name))
-            .at_most(cap_name)
-            .clip(true),
-        Column::initial(size)
-            .at_least(SIZE_MIN.min(size))
-            .at_most(cap_size)
-            .clip(true),
-    ];
-    // The last column is a `remainder` so it fills the pane: an extra blank
-    // stretch column after the real ones was the fourth, empty column users
-    // saw on the right. `egui_extras` fills a trailing remainder exactly, so
-    // the timestamp - or the size when there is no room for one - has to be
-    // that column. It cannot be dragged; the name and size columns can, which
-    // is what this was for.
-    if show_time {
-        columns.push(Column::remainder().at_least(TIME_WIDTH).clip(true));
-    } else {
-        // Nothing to stretch into: the size column takes the leftover width
-        // instead of a phantom fourth column.
-        if let Some(last) = columns.last_mut() {
-            *last = Column::remainder()
-                .at_least(SIZE_MIN.min(size))
-                .at_most(cap_size)
-                .clip(true);
+    let (name_width, use_minimum) = {
+        let room = width - fixed_preferred - gap_count;
+        if room >= NAME_MIN {
+            (name_preferred.min(room).max(NAME_MIN), false)
+        } else {
+            let room = (width - fixed_min - gap_count).max(NAME_MIN.min(width));
+            (name_preferred.min(room).max(NAME_MIN.min(width)), true)
+        }
+    };
+
+    let mut widths = Vec::with_capacity(visible.len());
+    let mut squeezed = false;
+    for column in &visible {
+        let (want, min, max) = column_bounds(*column, name, size);
+        let width = if *column == BrowserColumn::Name {
+            name_width
+        } else if use_minimum {
+            min
+        } else {
+            want
+        };
+        if width < want - COLUMN_COMMIT_EPS {
+            squeezed = true;
+        }
+        widths.push((*column, width, min, max));
+    }
+
+    let mut columns = Vec::with_capacity(widths.len());
+    let last = widths.len().saturating_sub(1);
+    for (index, (_, width, min, max)) in widths.iter().enumerate() {
+        let floor = min.min(*width);
+        let cap = max.max(floor);
+        if index == last {
+            columns.push(
+                Column::remainder()
+                    .at_least(floor)
+                    .at_most(cap)
+                    .clip(true),
+            );
+        } else {
+            columns.push(
+                Column::initial(*width)
+                    .at_least(floor)
+                    .at_most(cap)
+                    .clip(true),
+            );
         }
     }
+
     Columns {
         columns,
-        name,
-        size,
-        show_time,
+        visible,
+        hidden,
+        name: name_width,
+        widths: widths.iter().map(|(_, width, _, _)| *width).collect(),
+        size: widths
+            .iter()
+            .find(|(column, _, _, _)| *column == BrowserColumn::Size)
+            .map(|(_, width, _, _)| *width)
+            .unwrap_or(0.0),
         squeezed,
     }
 }
@@ -3265,7 +3521,7 @@ const SIZE_MAX: f32 = 200.0;
 /// The timestamp is the first thing to go when the dock is narrow: a truncated
 /// file name is an everyday annoyance, an unreadable date is useless.
 const TIME_WIDTH: f32 = 108.0;
-const TIME_FROM: f32 = 290.0;
+const TIME_MIN: f32 = 96.0;
 
 /// The strip between the two file panes: two arrows, delete and rename.
 const SPLIT_MIDDLE: f32 = 46.0;
@@ -3404,8 +3660,13 @@ fn read_dir(path: &Path) -> Vec<LocalEntry> {
     let Ok(read) = std::fs::read_dir(path) else {
         return out;
     };
+    let mut names = LocalNames::default();
     for item in read.flatten() {
         let meta = item.metadata().ok();
+        let (mode, owner, group) = meta
+            .as_ref()
+            .map(|meta| names.identity(meta))
+            .unwrap_or_default();
         out.push(LocalEntry {
             name: item.file_name().to_string_lossy().into_owned(),
             path: item.path(),
@@ -3417,6 +3678,9 @@ fn read_dir(path: &Path) -> Vec<LocalEntry> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
+            mode,
+            owner,
+            group,
         });
     }
     out.sort_by(|a, b| {
@@ -3425,6 +3689,91 @@ fn read_dir(path: &Path) -> Vec<LocalEntry> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
+}
+
+/// Local uid/gid to display names, cached per folder read.
+///
+/// `getpwuid_r` can consult NSS/LDAP and is not free; doing it once per unique
+/// id rather than once per file keeps a large home directory responsive.
+#[cfg(unix)]
+#[derive(Default)]
+struct LocalNames {
+    users: std::collections::HashMap<u32, String>,
+    groups: std::collections::HashMap<u32, String>,
+}
+
+#[cfg(unix)]
+impl LocalNames {
+    fn identity(&mut self, meta: &std::fs::Metadata) -> (u32, String, String) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        let uid = meta.uid();
+        let gid = meta.gid();
+        let owner = self
+            .users
+            .entry(uid)
+            .or_insert_with(|| user_name(uid).unwrap_or_else(|| uid.to_string()))
+            .clone();
+        let group = self
+            .groups
+            .entry(gid)
+            .or_insert_with(|| group_name(gid).unwrap_or_else(|| gid.to_string()))
+            .clone();
+        (mode, owner, group)
+    }
+}
+
+#[cfg(unix)]
+fn user_name(uid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 1024];
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || entry.pw_name.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn group_name(gid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 1024];
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut entry,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || entry.gr_name.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(entry.gr_name) }.to_string_lossy().into_owned())
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+struct LocalNames;
+
+#[cfg(not(unix))]
+impl LocalNames {
+    fn identity(&mut self, _meta: &std::fs::Metadata) -> (u32, String, String) {
+        (0, String::new(), String::new())
+    }
 }
 
 #[cfg(test)]
@@ -3443,6 +3792,8 @@ mod tests {
             size: 4_096,
             mtime: 1_700_000_000,
             mode: 0o040_755,
+            owner: "root (0)".into(),
+            group: "root (0)".into(),
         }
     }
 
@@ -3864,42 +4215,65 @@ mod tests {
         assert_eq!((browser.column_name, browser.column_size), (320.0, 90.0));
     }
 
-    /// Every table row fills every column it declares.
-    ///
-    /// `egui_extras` panics when a row supplies fewer cells than the table has
-    /// columns, and adding the flexible tail column is exactly the change that
-    /// makes that easy to forget. Counting the `row.col(` calls in the two row
-    /// builders against the column count is crude but catches the mistake that
-    /// unit tests otherwise never reach, because it only shows at draw time.
     #[test]
-    fn the_row_builders_fill_every_declared_column() {
+    fn local_permission_text_is_the_same_shape_as_ssh() {
+        assert_eq!(mode_text(true, 0o755), "drwxr-xr-x");
+        assert_eq!(mode_text(false, 0o644), "-rw-r--r--");
+        assert_eq!(mode_text(false, 0), "--");
+    }
+
+    /// The table body fills the pane below its own rows; the old fixed 52% of
+    /// the whole dock left half the panel blank.
+    #[test]
+    fn the_table_body_uses_the_rest_of_the_pane() {
+        assert_eq!(table_body_room(700.0, 100.0), 574.0);
+        assert_eq!(table_body_room(200.0, 100.0), 120.0);
+        assert_eq!(table_body_room(700.0, 900.0), 120.0);
+    }
+
+    /// The default three columns fit a normal narrow dock, and optional ones
+    /// disappear only when the pane genuinely cannot hold them.
+    #[test]
+    fn the_default_columns_fit_and_optional_columns_yield() {
+        use BrowserColumn::*;
+        let default = [Name, Size, Modified];
+        let wide = fit_columns(560.0, 260.0, 78.0, &default, 8.0);
+        assert_eq!(wide.visible, default);
+        assert!(wide.hidden.is_empty());
+        assert_eq!(wide.columns.len(), 3);
+
+        // The old code dropped Modified below 290px even when the user had
+        // asked for it. A 260px dock is the panel's own minimum and the three
+        // default columns must still fit by shrinking the name.
+        let narrow = fit_columns(260.0, 260.0, 78.0, &default, 8.0);
+        assert_eq!(narrow.visible, default);
+        assert!(narrow.hidden.is_empty());
+        assert!(narrow.name >= NAME_MIN);
+
+        // Only an absurdly narrow pane drops it, and says so.
+        let tiny = fit_columns(200.0, 260.0, 78.0, &default, 8.0);
+        assert_eq!(tiny.visible, [Name, Size]);
+        assert_eq!(tiny.hidden, [Modified]);
+
+        let all = [Name, Size, Modified, Permissions, Owner, Group];
+        let roomy = fit_columns(760.0, 260.0, 78.0, &all, 8.0);
+        assert_eq!(roomy.visible, all);
+        let cramped = fit_columns(360.0, 260.0, 78.0, &all, 8.0);
+        assert!(cramped.visible.contains(&Permissions));
+        assert!(cramped.hidden.contains(&Group) || cramped.hidden.contains(&Owner));
+    }
+
+    /// The row builder and the table always agree on the visible column count.
+    #[test]
+    fn the_parent_row_loops_over_the_visible_columns() {
         let source = include_str!("browser.rs");
-        // The data row and the parent row both use one `row.col(` per column.
-        let parent_row = source
+        let parent = source
             .split("fn parent_row")
             .nth(1)
             .expect("parent_row exists");
-        let parent_body = parent_row.split("fn remote_info").next().unwrap();
-        let parent_cells = parent_body.matches("row.col(").count();
-        // name, size, (time) - and no blank tail. An extra stretch column was
-        // the fourth, empty column people saw on the right.
-        assert_eq!(parent_cells, 3, "parent_row fills name/size/time");
-
-        // A pane with room for the stored widths *and* the timestamp shows it:
-        // 260 + 78 + 108 plus two gaps fits in 560.
-        let wide = fit_columns(560.0, 260.0, 78.0, 8.0);
-        assert!(wide.show_time, "a 560px pane has room for all three columns");
-        assert_eq!(wide.columns.len(), 3, "name, size, modified");
-
-        // 400px is not: the timestamp would have to come out of the name
-        // column, and a readable name is worth more than a date.
-        let tight = fit_columns(400.0, 260.0, 78.0, 8.0);
-        assert!(!tight.show_time, "the timestamp ate the name column");
-        assert_eq!(tight.columns.len(), 2, "name, size");
-
-        let narrow = fit_columns(200.0, 260.0, 78.0, 8.0);
-        assert!(!narrow.show_time, "no room for the timestamp in a 200px pane");
-        assert_eq!(narrow.columns.len(), 2, "name, size");
+        let body = parent.split("fn remote_info").next().unwrap();
+        assert!(body.contains("for (index, column) in visible.iter()"));
+        assert_eq!(body.matches("row.col(").count(), 1);
     }
 
     /// A context-menu download never blocks the frame.
@@ -4125,10 +4499,10 @@ mod tests {
     /// it could not be dragged at all.
     #[test]
     fn the_name_column_is_draggable_and_the_table_still_fills_its_width() {
-        let fitted = fit_columns(600.0, 260.0, 78.0, 8.0);
-        assert!(fitted.show_time, "a wide pane has room for the timestamp");
-        // name, size, modified - the last one stretches, and there is no
-        // blank column after it.
+        use BrowserColumn::*;
+        let fitted = fit_columns(600.0, 260.0, 78.0, &[Name, Size, Modified], 8.0);
+        assert_eq!(fitted.visible, [Name, Size, Modified]);
+        // The last visible column is a remainder, so there is no blank tail.
         assert_eq!(fitted.columns.len(), 3);
     }
 
@@ -4142,7 +4516,9 @@ mod tests {
     /// inside the pane.
     #[test]
     fn the_column_budget_never_exceeds_the_pane() {
+        use BrowserColumn::*;
         let spacing = 8.0;
+        let columns = [Name, Size, Modified];
         for width in [200.0f32, 240.0, 260.0, 360.0, 520.0, 760.0, 1200.0] {
             for (name, size) in [
                 (260.0f32, 78.0f32),
@@ -4150,21 +4526,13 @@ mod tests {
                 (600.0, 200.0),
                 (80.0, 50.0),
             ] {
-                let fitted = fit_columns(width, name, size, spacing);
-                let count = fitted.columns.len() as f32;
-                // What the table will ask for: every absolute column plus the
-                // gaps between them. The tail is a remainder, so it is free.
-                let asked = fitted.name
-                    + fitted.size
-                    + if fitted.show_time { TIME_WIDTH } else { 0.0 }
-                    + spacing * (count - 1.0);
+                let fitted = fit_columns(width, name, size, &columns, spacing);
+                let asked = fitted.widths.iter().sum::<f32>()
+                    + spacing * (fitted.visible.len().saturating_sub(1)) as f32;
                 assert!(
                     asked <= width + 0.5,
-                    "a {width}px pane asked for {asked}px \
-                     (name {name} size {size} time {})",
-                    fitted.show_time
+                    "a {width}px pane asked for {asked}px (name {name} size {size})"
                 );
-                // A squeezed column must still be usable, not zero-width.
                 assert!(fitted.name >= NAME_MIN.min(width), "name collapsed");
             }
         }
@@ -4176,8 +4544,7 @@ mod tests {
         // ordered even when there is no room at all.
         for width in [0.0f32, 1.0, 8.0, 20.0, f32::NAN, f32::INFINITY] {
             for (name, size) in [(260.0f32, 78.0f32), (600.0, 200.0), (80.0, 50.0)] {
-                let fitted = fit_columns(width, name, size, 8.0);
-                // The floors must not invert, whatever `width` was.
+                let fitted = fit_columns(width, name, size, &columns, 8.0);
                 assert!(
                     fitted.name.is_finite() && fitted.size.is_finite(),
                     "width {width} produced a non-finite column"
@@ -4215,7 +4582,7 @@ mod tests {
             }
             let mut output = ctx.run_ui(raw, |root| {
                 CentralPanel::default().show(root, |ui| {
-                    browser.note_dragged_columns(ui, widths, squeezed, 0);
+                    browser.note_dragged_columns(ui, widths, &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], squeezed, 0);
                 });
             });
             output.textures_delta.clear();
@@ -4247,7 +4614,7 @@ mod tests {
         });
         let mut output = ctx.run_ui(raw, |root| {
             CentralPanel::default().show(root, |ui| {
-                browser.note_dragged_columns(ui, &[150.0, 60.0, 0.0, 0.0], true, 0);
+                browser.note_dragged_columns(ui, &[150.0, 60.0, 0.0, 0.0], &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], true, 0);
             });
         });
         output.textures_delta.clear();
@@ -4282,7 +4649,7 @@ mod tests {
             });
             let mut output = ctx.run_ui(raw, |root| {
                 CentralPanel::default().show(root, |ui| {
-                    browser.note_dragged_columns(ui, widths, false, pane);
+                    browser.note_dragged_columns(ui, widths, &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], false, pane);
                 });
             });
             output.textures_delta.clear();
@@ -4311,10 +4678,10 @@ mod tests {
         let mut output = ctx.run_ui(raw, |root| {
             CentralPanel::default().show(root, |ui| {
                 // Left pane at the width it was dragged to.
-                browser.note_dragged_columns(ui, &[300.0, 78.0, 0.0, 0.0], false, 0);
+                browser.note_dragged_columns(ui, &[300.0, 78.0, 0.0, 0.0], &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], false, 0);
                 browser.pending_columns = None;
                 // Right pane unchanged, but capped to 180 by the dock.
-                browser.note_dragged_columns(ui, &[180.0, 78.0, 0.0, 0.0], true, 1);
+                browser.note_dragged_columns(ui, &[180.0, 78.0, 0.0, 0.0], &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], true, 1);
             });
         });
         output.textures_delta.clear();
@@ -4348,7 +4715,7 @@ mod tests {
             });
             let mut output = ctx.run_ui(raw, |root| {
                 CentralPanel::default().show(root, |ui| {
-                    browser.note_dragged_columns(ui, widths, false, pane);
+                    browser.note_dragged_columns(ui, widths, &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], false, pane);
                 });
             });
             output.textures_delta.clear();
@@ -4404,7 +4771,7 @@ mod tests {
             }
             let mut output = ctx.run_ui(raw, |root| {
                 CentralPanel::default().show(root, |ui| {
-                    browser.note_dragged_columns(ui, widths, squeezed, 0);
+                    browser.note_dragged_columns(ui, widths, &[BrowserColumn::Name, BrowserColumn::Size, BrowserColumn::Modified], squeezed, 0);
                 });
             });
             // No renderer here; drop the font-atlas upload the frame produced.

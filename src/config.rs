@@ -836,6 +836,14 @@ fn default_browser_size_width() -> f32 {
     78.0
 }
 
+/// The columns the file browser shows unless the user changes them.
+fn default_browser_columns() -> Vec<String> {
+    BrowserColumn::ALL[..3]
+        .iter()
+        .map(|column| column.id().to_string())
+        .collect()
+}
+
 fn default_tab_side_width() -> f32 {
     168.0
 }
@@ -855,6 +863,64 @@ pub enum TabBarPosition {
     /// A column of tab rows beside the session list.
     #[serde(alias = "Side", alias = "SIDE", alias = "vertical", alias = "left")]
     Side,
+}
+
+/// One selectable column in the two file panes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BrowserColumn {
+    Name,
+    Size,
+    Modified,
+    Permissions,
+    Owner,
+    Group,
+}
+
+impl BrowserColumn {
+    /// In the order the table draws them. Name is always first and always on.
+    pub const ALL: [BrowserColumn; 6] = [
+        BrowserColumn::Name,
+        BrowserColumn::Size,
+        BrowserColumn::Modified,
+        BrowserColumn::Permissions,
+        BrowserColumn::Owner,
+        BrowserColumn::Group,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            BrowserColumn::Name => "name",
+            BrowserColumn::Size => "size",
+            BrowserColumn::Modified => "modified",
+            BrowserColumn::Permissions => "permissions",
+            BrowserColumn::Owner => "owner",
+            BrowserColumn::Group => "group",
+        }
+    }
+
+    /// The English label, which is also the translation key.
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowserColumn::Name => "Name",
+            BrowserColumn::Size => "Size",
+            BrowserColumn::Modified => "Modified",
+            BrowserColumn::Permissions => "Permissions",
+            BrowserColumn::Owner => "Owner",
+            BrowserColumn::Group => "Group",
+        }
+    }
+
+    pub fn from_id(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "name" => Some(Self::Name),
+            "size" => Some(Self::Size),
+            "modified" | "time" | "mtime" => Some(Self::Modified),
+            "permissions" | "mode" => Some(Self::Permissions),
+            "owner" | "user" => Some(Self::Owner),
+            "group" => Some(Self::Group),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -939,6 +1005,9 @@ pub struct Config {
     /// lived inside the list - hiding the list took the control away and the
     /// strip could not be moved at all.
     pub tab_side_on_right: bool,
+    /// Collapse the side tab strip to an icon rail until the pointer enters it.
+    #[serde(default)]
+    pub tab_side_auto_collapse: bool,
     /// Which column each file pane is ordered by, as `"name"`, `"size"` or
     /// `"modified"`, and whether that order is descending.
     ///
@@ -958,6 +1027,13 @@ pub struct Config {
     /// Width of the size column in the file browser.
     #[serde(default = "default_browser_size_width")]
     pub browser_size_width: f32,
+    /// The columns shown by both file panes, as `"name"`, `"size"`,
+    /// `"modified"`, `"permissions"`, `"owner"` and `"group"`.
+    ///
+    /// Kept as strings rather than an enum so one unknown word cannot make the
+    /// whole config fall back to defaults. `browser_column_kinds` repairs it.
+    #[serde(default = "default_browser_columns")]
+    pub browser_columns: Vec<String>,
     /// Width of the file browser docked to the right of a terminal.
     /// `sftp_height` is the old name from when the panel sat at the bottom.
     #[serde(alias = "sftp_height", default = "default_sftp_width")]
@@ -1041,12 +1117,14 @@ impl Default for Config {
             tab_bar_position: TabBarPosition::default(),
             tab_side_width: default_tab_side_width(),
             tab_side_on_right: false,
+            tab_side_auto_collapse: false,
             browser_sort_remote: String::new(),
             browser_sort_local: String::new(),
             browser_sort_remote_desc: false,
             browser_sort_local_desc: false,
             browser_name_width: default_browser_name_width(),
             browser_size_width: default_browser_size_width(),
+            browser_columns: default_browser_columns(),
             sftp_width: default_sftp_width(),
             confirm_close: true,
             restore_tabs: true,
@@ -1062,6 +1140,39 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The configured columns, repaired for a hand-edited file: Name always
+    /// exists, duplicates and unknown words are dropped, and Name comes first.
+    pub fn browser_column_kinds(&self) -> Vec<BrowserColumn> {
+        let mut out = Vec::new();
+        for word in &self.browser_columns {
+            let Some(column) = BrowserColumn::from_id(word) else { continue };
+            if !out.contains(&column) {
+                out.push(column);
+            }
+        }
+        if out.is_empty() {
+            return default_browser_columns()
+                .iter()
+                .filter_map(|word| BrowserColumn::from_id(word))
+                .collect();
+        }
+        if let Some(index) = out.iter().position(|column| *column == BrowserColumn::Name) {
+            out.remove(index);
+        }
+        out.insert(0, BrowserColumn::Name);
+        out
+    }
+
+    /// Store a selection in the table's canonical order. Name is always kept.
+    pub fn set_browser_columns(&mut self, columns: &[BrowserColumn]) {
+        let mut out = vec![BrowserColumn::Name];
+        for column in BrowserColumn::ALL {
+            if column != BrowserColumn::Name && columns.contains(&column) {
+                out.push(column);
+            }
+        }
+        self.browser_columns = out.iter().map(|column| column.id().to_string()).collect();
+    }
     /// Read window preferences without opening or unlocking the session file.
     pub fn load() -> Self {
         read_toml(&store_dir().join("config.toml")).unwrap_or_default()
@@ -1662,6 +1773,11 @@ mod vault_tests {
         assert_eq!(config.tab_side_width, 168.0);
         assert_eq!(config.browser_name_width, 260.0);
         assert_eq!(config.browser_size_width, 78.0);
+        assert!(!config.tab_side_auto_collapse);
+        assert_eq!(
+            config.browser_columns,
+            vec!["name".to_string(), "size".into(), "modified".into()]
+        );
 
         let defaults = Config::default();
         assert_eq!(defaults.tab_bar_position, TabBarPosition::Top);
@@ -1677,10 +1793,48 @@ mod vault_tests {
 
         let mut config = Config::default();
         config.tab_side_on_right = true;
+        config.tab_side_auto_collapse = true;
         let text = toml::to_string(&config).unwrap();
         assert!(text.contains("tab_side_on_right = true"), "{text}");
+        assert!(text.contains("tab_side_auto_collapse = true"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert!(back.tab_side_on_right);
+        assert!(back.tab_side_auto_collapse);
+    }
+
+    /// Column selection is repaired, not rejected: a hand-edited file may
+    /// contain junk, a duplicate or no Name at all, and must not lose every
+    /// other setting because of it.
+    #[test]
+    fn browser_columns_round_trip_and_repair() {
+        let mut config = Config::default();
+        config.set_browser_columns(&[
+            BrowserColumn::Owner,
+            BrowserColumn::Name,
+            BrowserColumn::Permissions,
+            BrowserColumn::Owner,
+        ]);
+        assert_eq!(
+            config.browser_columns,
+            vec!["name".to_string(), "permissions".into(), "owner".into()]
+        );
+        let text = toml::to_string(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.browser_column_kinds(), vec![
+            BrowserColumn::Name,
+            BrowserColumn::Permissions,
+            BrowserColumn::Owner,
+        ]);
+
+        let broken: Config = toml::from_str(
+            "browser_columns = [\"wat\", \"owner\", \"owner\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            broken.browser_column_kinds(),
+            vec![BrowserColumn::Name, BrowserColumn::Owner]
+        );
+        assert!(!broken.tab_side_auto_collapse);
     }
 
     /// The side position round-trips through the file as `"side"`.

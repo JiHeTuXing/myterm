@@ -124,6 +124,9 @@ pub struct State {
     /// filed as a command. A paste is how a certificate or a here-document body
     /// arrives, and those used to fill the history.
     pasted: bool,
+    /// The last committed line looked like `cd`, `pushd` or `popd`. The app
+    /// uses this as a one-shot trigger for the /proc fallback, not as a path.
+    cwd_command: bool,
     /// The history the drop-down reads, shared by every session.
     pub history: Option<std::sync::Arc<Mutex<crate::history::History>>>,
     /// Whether the drop-down may open at all; the history is recorded either
@@ -173,6 +176,7 @@ impl Default for State {
             line: String::new(),
             line_origin: None,
             pasted: false,
+            cwd_command: false,
             history: None,
             // Suggesting is the default; the setting turns it off.
             suggest: true,
@@ -345,6 +349,11 @@ pub struct Output {
     /// Zero for none. Kept as a request rather than applied here because the
     /// font size is the application's setting, shared by every view.
     pub zoom: i32,
+    /// The committed line looked like a directory-changing shell command.
+    ///
+    /// Deliberately a flag, not the text: the app only needs to trigger one
+    /// probe, and passwords must not travel any further than the terminal.
+    pub cwd_command: bool,
     /// The notice strip was clicked, so the grid should take the keyboard.
     ///
     /// Returned as a request because the strip is drawn after the grid and
@@ -580,6 +589,10 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
     st.pick = 0;
     st.pick_moved = false;
     if pasted {
+        // A pasted `cd` is not history (the line is a script or a secret, and
+        // nobody typed it), but it still moves the shell. Use it as a trigger
+        // only; the path is never taken from this text.
+        st.cwd_command = looks_like_directory_command(&typed);
         return;
     }
     let term = emu.lock().unwrap();
@@ -619,12 +632,114 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
         typed
     };
     drop(term);
+    // The history file filters leading spaces and long lines; the trigger must
+    // not. `line` is the screen-authoritative command, Tab completion and all.
+    st.cwd_command = looks_like_directory_command(&line);
     let Some(history) = &st.history else {
         return;
     };
     if !line.trim().is_empty() {
         history.lock().unwrap().push(&line);
     }
+}
+
+/// Whether a committed shell line may have changed the shell's directory.
+///
+/// This is a trigger, never a path parser. `cd` may be aliased, `cd -` needs
+/// the old directory, `CDPATH` and variables are resolved by the shell, so the
+/// caller runs one `/proc` probe instead of trusting the words. False
+/// positives cost one probe; false negatives fall back to OSC 7.
+fn looks_like_directory_command(line: &str) -> bool {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(open) = quote {
+            current.push(ch);
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '\n' | ';' | '(' | ')' => {
+                segments.push(std::mem::take(&mut current));
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                segments.push(std::mem::take(&mut current));
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+    segments
+        .iter()
+        .any(|segment| segment_starts_with_directory_command(segment))
+}
+
+fn segment_starts_with_directory_command(segment: &str) -> bool {
+    let mut words = segment.split_whitespace().peekable();
+    // Drop variable assignments and control words that can precede a command.
+    while let Some(word) = words.peek().copied() {
+        let word = word.trim_matches(|ch| matches!(ch, '"' | '\'' | '{' | '}'));
+        if word.is_empty()
+            || is_shell_assignment(word)
+            || matches!(
+                word,
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "time"
+            )
+        {
+            words.next();
+            continue;
+        }
+        break;
+    }
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let first = first.trim_matches(|ch| matches!(ch, '"' | '\'' | '{' | '}'));
+    if matches!(first, "builtin" | "command") {
+        let Some(second) = words.next() else {
+            return false;
+        };
+        let second = second.trim_matches(|ch| matches!(ch, '"' | '\'' | '{' | '}'));
+        return matches!(second, "cd" | "pushd" | "popd");
+    }
+    matches!(first, "cd" | "pushd" | "popd")
+}
+
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,6 +1654,7 @@ pub fn show(
         response.request_focus();
     }
 
+    out.cwd_command = std::mem::take(&mut st.cwd_command);
     (out, response)
 }
 
@@ -2421,6 +2537,37 @@ pub const RELEASE: u16 = MOUSE_RELEASE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The follow trigger only needs to know "may this have changed the cwd".
+    /// False positives cost one probe; the words are never used as a path.
+    #[test]
+    fn directory_commands_are_recognised_without_trusting_their_words() {
+        for line in [
+            "cd /tmp",
+            " cd ..",
+            "FOO=bar cd /tmp",
+            "builtin cd /tmp",
+            "command cd /tmp",
+            "cd /tmp && ls",
+            "cd /tmp; ls",
+            "pushd /tmp",
+            "popd",
+            "if true; then cd /tmp; fi",
+        ] {
+            assert!(looks_like_directory_command(line), "missed {line:?}");
+        }
+        for line in [
+            "echo cd /tmp",
+            "grep cd file",
+            "cdrom /tmp",
+            "sudo cd /tmp",
+            "git commit -m 'cd /tmp'",
+            "printf 'pushd'",
+        ] {
+            assert!(!looks_like_directory_command(line), "false positive {line:?}");
+        }
+    }
+
 
     /// Typing is followed until Enter, which files the line in the history and
     /// starts a new one; Backspace and Ctrl+C take it back.

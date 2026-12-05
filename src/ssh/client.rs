@@ -620,54 +620,71 @@ impl Connection {
     /// deliberately modest: SSH has no "where is your shell" request, so the
     /// only source is `/proc`, and the process layout around it is a guess.
     ///
-    /// Two earlier versions of this were wrong in ways only a real server
-    /// showed. `pgrep -P $PPID` assumed every channel of one connection hangs
-    /// off the same remote process; an exec channel gets its own
-    /// `sshd: user@notty`, so the search always came back empty. Reading the
-    /// `sshd: user@pts/N` process directly then returned `/` for a shell that
-    /// had `cd`-ed elsewhere: that process is `sshd`, not the shell, and only
-    /// the shell's own `cwd` moves.
+    /// This walks the sshd process tree carefully. On this server the exec
+    /// channel and the pty share the interactive `sshd` process, so the shell
+    /// is a sibling of this script. Servers that give the exec channel its own
+    /// `sshd: user@notty` put both under the same `[priv]`, so the second pass
+    /// looks there. Reading an `sshd` process's own `cwd` is never enough:
+    /// only the shell process moves.
     ///
-    /// So: find a session of this user that is not this one, and look for a
-    /// shell below it. If there is none, there is no answer - a wrong directory
-    /// drags the file pane somewhere the user never was, which is worse than
-    /// not following at all.
-    pub async fn probe_cwd(&self) -> Option<String> {
+    /// Returns **all** unique candidates. The caller accepts one only when
+    /// exactly one exists: another login of the same user has a different
+    /// `[priv]`, but a wrong directory still drags the file pane somewhere the
+    /// user never was, which is worse than not following.
+    pub async fn probe_cwd(&self) -> Vec<String> {
         let user = self.username.replace('"', "").replace('\\', "");
         // `\0` is spelled out through `{:?}` style escaping below: the script
         // runs under `sh`, where a literal NUL cannot appear in a string.
+        //
+        // Every candidate is printed, not just the newest: with two sessions
+        // for the same user, guessing which one is ours can make the file pane
+        // jump to another shell. The caller accepts only a unique answer.
         let script = format!(
-            r#"u="{user}"; me=$$; myppid=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
-best=""; best_t=0
+            r#"u="{user}"; me=$$; parent=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
+# The exec channel can share the interactive sshd process, in which case the
+# shell is a sibling of this script. On servers that give the exec channel its
+# own `sshd: user@notty`, it is a sibling under the same `[priv]` instead.
+for s in /proc/[0-9]*; do
+  sp=${{s#/proc/}}
+  [ "$sp" = "$me" ] && continue
+  spp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
+  [ "$spp" = "$parent" ] || continue
+  child=$(tr '\000' ' ' < "$s/cmdline" 2>/dev/null) || continue
+  case "$child" in *sftp-server*) continue;; esac
+  cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
+  case "$cwd" in /*) printf '%s\n' "$cwd";; esac
+done
+grand=$(awk '{{print $4}}' /proc/$parent/stat 2>/dev/null) || exit 0
 for d in /proc/[0-9]*; do
   pid=${{d#/proc/}}
+  [ "$pid" = "$parent" ] && continue
   [ "$pid" = "$me" ] && continue
-  [ "$pid" = "$myppid" ] && continue
+  pp=$(awk '{{print $4}}' "$d/stat" 2>/dev/null) || continue
+  [ "$pp" = "$grand" ] || continue
   cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null) || continue
-  case "$cmd" in *"sshd: $u@"*) ;; *) continue;; esac
-  # Any live process under that session: while a command runs the shell itself
-  # is gone and the command carries the folder. `sshd`'s own `cwd` never moves,
-  # so the session process is never the answer.
+  case "$cmd" in *"sshd: $u@pts/"*) ;; *) continue;; esac
   for s in /proc/[0-9]*; do
     sp=${{s#/proc/}}
-    pp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
-    [ "$pp" = "$pid" ] || continue
+    spp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
+    [ "$spp" = "$pid" ] || continue
+    child=$(tr '\000' ' ' < "$s/cmdline" 2>/dev/null) || continue
+    case "$child" in *sftp-server*) continue;; esac
     cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
-    case "$cwd" in /*) ;; *) continue;; esac
-    t=$(stat -c %Y "$s" 2>/dev/null) || t=0
-    if [ "$t" -gt "$best_t" ]; then best_t=$t; best=$cwd; fi
+    case "$cwd" in /*) printf '%s\n' "$cwd";; esac
   done
 done
-[ -n "$best" ] && printf '%s\n' "$best"
 true"#
         );
-        let result = self.exec(&script).await.ok()?;
-        let text = result.stdout_text();
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with('/') && !line.contains('\u{0}'))?;
-        (line.len() < 4096).then(|| line.to_string())
+        let Ok(result) = self.exec(&script).await else {
+            return Vec::new();
+        };
+        let mut unique = std::collections::BTreeSet::new();
+        for line in result.stdout_text().lines().map(str::trim) {
+            if line.starts_with('/') && line.len() < 4096 && !line.contains('\u{0}') {
+                unique.insert(line.to_string());
+            }
+        }
+        unique.into_iter().collect()
     }
 
     /// The connection's SFTP subsystem, opened once and shared by every caller.

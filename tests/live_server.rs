@@ -221,6 +221,8 @@ fn dir_entry(path: &str) -> sftp::Entry {
         size: 0,
         mtime: 0,
         mode: 0,
+        owner: String::new(),
+        group: String::new(),
     }
 }
 

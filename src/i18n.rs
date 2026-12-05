@@ -199,7 +199,15 @@ fn zh(key: &'static str) -> &'static str {
         "Side" => "侧边",
         "Side puts the open tabs in a column beside the session list, which trades width for a line of terminal height." =>
             "侧边会把打开的标签排在会话列表旁边的一列里，用一点宽度换回一行终端高度。",
-        "File list columns" => "文件列表列宽",
+        "File list columns" => "文件列表列",
+        "Collapse the side tab bar to icons until hovered" =>
+            "侧边标签栏折叠为图标，悬停时展开",
+        "Expanded width" => "展开宽度",
+        "Name is always shown. Other columns can be added; columns that do not fit are hidden with a note." =>
+            "名称始终显示。其他列可以加入；放不下的列会隐藏并给出提示。",
+        "File browser side" => "文件浏览器位置",
+        "{0} columns hidden; widen the panel to show them" =>
+            "还有 {0} 列被隐藏，拉宽面板可显示",
         "Name width" => "名称列宽",
         "Size width" => "大小列宽",
         "The column can also be widened by dragging its edge in the file list." =>
@@ -479,6 +487,8 @@ fn zh(key: &'static str) -> &'static str {
         "Follow the terminal's directory" => "跟随终端的目录",
         "Follow is on, but this shell has not reported its directory yet." =>
             "跟随已开启，但这个 shell 还没有上报它所在的目录。",
+        "Follow is on, but this shell's current directory could not be read." =>
+            "跟随已开启，但读不到这个 shell 当前的目录。",
         "How to enable it" => "如何启用",
         "Following the terminal's directory - click to stop" => "正在跟随终端目录，点击停止",
         "Go to this path" => "前往这个路径",
@@ -909,6 +919,11 @@ mod tests {
             "Sepia",
             "OLED",
             "Move this panel to the other side",
+            "File browser side",
+            "Collapse the side tab bar to icons until hovered",
+            "Expanded width",
+            "Name is always shown. Other columns can be added; columns that do not fit are hidden with a note.",
+            "{0} columns hidden; widen the panel to show them",
             "Fullscreen",
             "Focus mode",
             // Split views and the tab's own menu.

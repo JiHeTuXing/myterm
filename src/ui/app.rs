@@ -99,12 +99,41 @@ pub struct Pane {
     /// The directory learned by probing `/proc` over the connection - the
     /// no-server-configuration fallback for shells that never send OSC 7.
     pub probed_cwd: Option<String>,
-    /// When `/proc` was last probed, so follow mode polls on a 2 s rhythm.
+    /// When `/proc` was last probed. The probe is one-shot: on follow
+    /// activation and after a committed cd/pushd/popd, never a steady poll.
     pub probed_at: Option<std::time::Instant>,
     /// The in-flight probe, whose answer arrives on a later frame.
     probe_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>,
+    /// A directory command was committed; wait for the shell's prompt before
+    /// asking /proc. Cleared by a fresh OSC 7 report.
+    cwd_check: Option<CwdCheck>,
+    /// Prefer the /proc answer over an OSC 7 that has not changed since a
+    /// directory command. Cleared as soon as OSC 7 reports a new directory.
+    prefer_probe: bool,
+    /// One initial lookup per follow activation / dock opening, but only when
+    /// the shell has never sent OSC 7.
+    follow_checked: bool,
+    /// Force the next probe past the normal interval.
+    force_probe: bool,
+    /// A verification probe (follow activation) may fall back to a fresh
+    /// OSC 7 report if /proc cannot answer. A probe after `cd` may not: that
+    /// report is the suspect one.
+    probe_fallback_osc7: bool,
+    /// Last output and OSC 7 generations, for the quiet/newness tests.
+    last_output_tick: u64,
+    last_output_at: std::time::Instant,
+    last_cwd_tick: u64,
+    last_cwd_at: Option<std::time::Instant>,
     /// The view still has to be given a shell channel.
     wants_shell: bool,
+}
+
+/// A committed directory command waiting for its prompt.
+#[derive(Clone, Copy)]
+struct CwdCheck {
+    at: std::time::Instant,
+    output_tick: u64,
+    cwd_tick: u64,
 }
 
 impl Pane {
@@ -136,6 +165,15 @@ impl Pane {
             probed_cwd: None,
             probed_at: None,
             probe_rx: None,
+            cwd_check: None,
+            prefer_probe: false,
+            follow_checked: false,
+            force_probe: false,
+            probe_fallback_osc7: false,
+            last_output_tick: 0,
+            last_output_at: std::time::Instant::now(),
+            last_cwd_tick: 0,
+            last_cwd_at: None,
             // A shell tab - SSH or local - wants one. A transfer tab rides the
             // same transport but has nothing to type into, and asking for a
             // shell there would open a session nobody can see.
@@ -145,6 +183,22 @@ impl Pane {
             // "connecting", and its keystrokes dropped into no backend.
             wants_shell: matches!(session.protocol, Protocol::Ssh | Protocol::Local),
         }
+    }
+
+    /// Record that a directory-changing command was just committed.
+    fn request_cwd_check(&mut self) {
+        let (output_tick, cwd_tick) = {
+            let emu = self.emu.lock().unwrap();
+            (emu.output_tick, emu.cwd_tick)
+        };
+        self.cwd_check = Some(CwdCheck {
+            at: std::time::Instant::now(),
+            output_tick,
+            cwd_tick,
+        });
+        self.prefer_probe = true;
+        self.force_probe = false;
+        self.probe_fallback_osc7 = false;
     }
 }
 
@@ -650,6 +704,10 @@ pub struct App {
     /// The panel visibilities stashed when focus mode was entered, restored
     /// on exit. `None` unless focus mode is on.
     focus_saved: Option<FocusSaved>,
+    /// Whether the pointer is currently over the auto-collapsing side strip.
+    /// One frame behind by design: the panel has to be drawn before egui can
+    /// answer what the pointer is over.
+    tab_side_hovered: bool,
     /// Whether focus mode is forcing the status bar away.
     ///
     /// A flag of its own rather than a write to `config.show_statusbar`: that
@@ -750,6 +808,10 @@ pub struct App {
     layout_signature: u64,
 }
 
+/// Width of the side tab strip while it is collapsed to icons.
+const TAB_SIDE_COLLAPSED_WIDTH: f32 = 48.0;
+
+
 impl App {
     /// Build the shell from the eframe creation context.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -830,6 +892,7 @@ impl App {
             bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
+            tab_side_hovered: false,
             focus_hides_statusbar: false,
             grid,
             spacing,
@@ -1026,6 +1089,7 @@ impl App {
                     let mut browser = Browser::new();
                     browser.follow_cwd = seed.0;
                     browser.set_column_widths(seed.1, seed.2);
+                    browser.set_columns(self.store.config.browser_column_kinds());
                     // The same seed `fresh_browser` installs: a browser made
                     // here must not come back in a different order.
                     browser.set_sorts(seed.3, seed.4);
@@ -3018,10 +3082,17 @@ impl eframe::App for App {
             // Clamped here as well as at the drag: `config.toml` is a text
             // file a hand edit can put anything into, and a width of 4000
             // would leave the terminal a sliver.
-            let width = if self.store.config.tab_side_width.is_finite() {
+            let expanded_width = if self.store.config.tab_side_width.is_finite() {
                 self.store.config.tab_side_width.clamp(120.0, 320.0)
             } else {
                 168.0
+            };
+            let auto_collapse = self.store.config.tab_side_auto_collapse;
+            let collapsed = auto_collapse && !self.tab_side_hovered;
+            let width = if collapsed {
+                TAB_SIDE_COLLAPSED_WIDTH
+            } else {
+                expanded_width
             };
             // Docked inside the session list when both are shown, so the two
             // read as one column. With the list hidden the strip still has to
@@ -3034,26 +3105,50 @@ impl eframe::App for App {
             } else {
                 egui::Panel::left("tab-side")
             };
-            let shown = panel
-                .frame(egui::Frame::new().fill(surface).inner_margin(Margin {
-                    top: 6,
-                    bottom: 6,
-                    left: 4,
-                    right: 4,
-                }))
-                .resizable(true)
-                .min_size(120.0)
-                .default_size(width)
-                .show(ui, |ui| self.tab_side_bar(ui));
-            // Same rule as the session list: write the width when the drag
-            // ends, never while it is in progress. A width that changes for
-            // any other reason is not a choice, so only a release counts.
-            let dragged = shown.response.rect.width().clamp(120.0, 320.0);
-            if ui.input(|i| i.pointer.any_released())
-                && (dragged - self.store.config.tab_side_width).abs() > 2.0
-            {
-                self.store.config.tab_side_width = dragged;
-                self.dirty = true;
+            let frame = egui::Frame::new().fill(surface).inner_margin(Margin {
+                top: 6,
+                bottom: 6,
+                left: 4,
+                right: 4,
+            });
+            let shown = if auto_collapse {
+                // Exact width, no egui resize state: the collapsed/expanded
+                // width is decided here, not remembered by the panel under a
+                // stale 48px value. The expanded width is in Settings.
+                panel
+                    .frame(frame)
+                    .exact_size(width)
+                    .show(ui, |ui| self.tab_side_bar(ui, !collapsed))
+            } else {
+                panel
+                    .frame(frame)
+                    .resizable(true)
+                    .min_size(120.0)
+                    .default_size(width)
+                    .show(ui, |ui| self.tab_side_bar(ui, false))
+            };
+            if auto_collapse {
+                let hovered = shown.response.hovered()
+                    || ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|pos| shown.response.rect.contains(pos));
+                if hovered != self.tab_side_hovered {
+                    self.tab_side_hovered = hovered;
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                self.tab_side_hovered = false;
+                // Same rule as the session list: write the width when the drag
+                // ends, never while it is in progress. A width that changes for
+                // any other reason is not a choice, so only a release counts.
+                let dragged = shown.response.rect.width().clamp(120.0, 320.0);
+                if ui.input(|i| i.pointer.any_released())
+                    && (dragged - self.store.config.tab_side_width).abs() > 2.0
+                {
+                    self.store.config.tab_side_width = dragged;
+                    self.dirty = true;
+                }
             }
         }
 
@@ -3465,6 +3560,9 @@ impl App {
                 && !focusing
             {
                 tab.show_browser = true;
+                for pane in &mut tab.panes {
+                    pane.follow_checked = false;
+                }
             }
             // The transport is up, so a password typed at a prompt for this
             // session is the password that works - this is the first moment
@@ -4028,6 +4126,14 @@ impl App {
             pane.probed_cwd = None;
             pane.probed_at = None;
             pane.probe_rx = None;
+            pane.cwd_check = None;
+            pane.prefer_probe = false;
+            pane.follow_checked = false;
+            pane.force_probe = false;
+            pane.probe_fallback_osc7 = false;
+            pane.last_cwd_tick = 0;
+            pane.last_cwd_at = None;
+            pane.last_output_tick = 0;
             // Only a shell tab asks for a shell. An SCP tab is a transfer over
             // the same transport; leaving this set would have `pump_panes` open
             // a shell on it the moment the connection appeared - a session
@@ -4324,7 +4430,15 @@ impl App {
                 if let Some(browser) = seeded {
                     tab.browser = Some(browser);
                 }
+                let opening = !tab.show_browser;
                 tab.show_browser = !tab.show_browser;
+                if opening {
+                    // Re-run the initial no-OSC7 lookup; a dock that was closed
+                    // may have missed every directory report.
+                    for pane in &mut tab.panes {
+                        pane.follow_checked = false;
+                    }
+                }
                 // The user has just said what they want, and that outranks the
                 // session's stored preference: without this, closing the panel
                 // on a live tab would have `poll_connections` open it again on
@@ -5239,7 +5353,7 @@ impl App {
     /// things the horizontal tab does - status dot, protocol, title, view
     /// count, unread mark and close chip - so switching position does not
     /// change what the strip tells you.
-    fn tab_side_bar(&mut self, ui: &mut Ui) {
+    fn tab_side_bar(&mut self, ui: &mut Ui, compact: bool) {
         if self.tabs.is_empty() {
             return;
         }
@@ -5266,12 +5380,14 @@ impl App {
                     let (response, close_button) = side_tab_row(
                         ui,
                         &short,
+                        &title,
                         tab.session.protocol.icon(),
                         dot,
                         index == self.active,
                         index,
                         views,
                         news,
+                        compact,
                     );
                     if close_button.clicked() {
                         menu_action = Some((index, TabMenuAction::CloseTabHere));
@@ -5285,10 +5401,13 @@ impl App {
                     response.context_menu(|ui| menu(ui, &mut menu_action));
                 }
                 ui.add_space(4.0);
-                if theme::ghost(ui, t!("+ New session"))
-                    .on_hover_text(t!("New session"))
-                    .clicked()
-                {
+                let new_session = if compact {
+                    theme::ghost(ui, "+").on_hover_text(t!("New session"))
+                } else {
+                    theme::ghost(ui, t!("+ New session"))
+                        .on_hover_text(t!("New session"))
+                };
+                if new_session.clicked() {
                     select = Some(usize::MAX);
                 }
             });
@@ -5533,51 +5652,49 @@ impl App {
         // Both used to live inside the panel they hid, so hiding either one
         // removed the only way back and the panel stayed gone until the next
         // launch. This row is drawn before the panels and is never hidden.
+        let sessions = self.sidebar_visible();
+        let session_switch_right = self.store.config.sidebar_on_right;
+        let dock_switch_right = !self.store.config.sftp_on_left;
+        let show_dock = dock_kind == TabKind::Terminal
+            && self.tabs[index].session.protocol.is_remote();
+        let mut toggle_sidebar = false;
+        let mut swap_dock = false;
         ui.horizontal(|ui| {
-            // The session list's switch lives in the sidebar header while the
-            // list is visible. Only draw the fallback switch here when the
-            // sidebar is hidden; otherwise there are two controls for one
-            // action, and on a right-docked list this one sits on the far left
-            // of the window - the placement the original report called out.
-            let sessions = self.sidebar_visible();
-            if !sessions
-                && theme::ghost(ui, "\u{2261}")
-                    .on_hover_text(t!("Show the session list"))
-                    .clicked()
-            {
-                self.toggle_sidebar();
+            // Each panel's fallback switch sits on that panel's own edge. The
+            // sidebar's hide control lives in its header while it is visible;
+            // the SFTP dock keeps its switch here whether it is open or not.
+            if !sessions && !session_switch_right && session_list_switch(ui) {
+                toggle_sidebar = true;
             }
-            // The dock is the tab itself on an SFTP session - there is no panel
-            // to show or hide - and a local shell has no server to browse, so
-            // the switch only appears on a remote tab that can really open one.
-            // On a local tab it used to draw, press and do nothing.
-            // Only a terminal tab has a dock that can be shown and hidden: an
-            // SFTP tab *is* the browser, and an SCP tab draws one without a
-            // switch, so a switch there pressed and did nothing.
-            if dock_kind == TabKind::Terminal && self.tabs[index].session.protocol.is_remote() {
-                let (icon, tip) = if dock_shown {
-                    ("\u{2630}", t!("Hide the file browser"))
-                } else {
-                    ("\u{1f4c1}", t!("Show the file browser"))
-                };
-                if theme::ghost(ui, icon)
-                    .on_hover_text(tip)
-                    .on_hover_text(t!("Toggle SFTP browser\tCtrl+Shift+B"))
-                    .clicked()
-                {
-                    toggle_dock = true;
-                }
-                if has_browser && dock_shown
-                    && theme::ghost(ui, "\u{21c4}")
-                        .on_hover_text(t!("Move this panel to the other side"))
-                        .clicked()
-                {
-                    // Where it docks is the other half of the same decision.
-                    self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
-                    self.dirty = true;
-                }
+            if show_dock && !dock_switch_right {
+                let (toggle, swap) = browser_switch(ui, dock_shown, has_browser);
+                toggle_dock |= toggle;
+                swap_dock |= swap;
+            }
+            if (!sessions && session_switch_right) || (show_dock && dock_switch_right) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Outermost first in a right-to-left layout: the session
+                    // list's switch sits at the window edge, the file browser's
+                    // just inside it.
+                    if !sessions && session_switch_right && session_list_switch(ui) {
+                        toggle_sidebar = true;
+                    }
+                    if show_dock && dock_switch_right {
+                        let (toggle, swap) = browser_switch(ui, dock_shown, has_browser);
+                        toggle_dock |= toggle;
+                        swap_dock |= swap;
+                    }
+                });
             }
         });
+        if toggle_sidebar {
+            self.toggle_sidebar();
+            ui.ctx().request_repaint();
+        }
+        if swap_dock {
+            self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
+            self.dirty = true;
+        }
         if toggle_dock {
             self.toggle_browser_for(index);
         }
@@ -5921,6 +6038,13 @@ impl App {
                 )
             })
             .inner;
+
+        if out.cwd_command {
+            // The command line said cd/pushd/popd. Wait for the shell to print
+            // its prompt, then ask /proc once unless a fresh OSC 7 arrives.
+            view.request_cwd_check();
+            ui.ctx().request_repaint();
+        }
 
         // The chip that names this view and closes it floats over the grid, so
         // it costs the terminal none of its rows. Its hit target is registered
@@ -6300,6 +6424,7 @@ impl App {
             self.store.config.browser_name_width,
             self.store.config.browser_size_width,
         );
+        browser.set_columns(self.store.config.browser_column_kinds());
         browser.set_sorts(
             crate::ui::browser::Sort::from_config(
                 &self.store.config.browser_sort_remote,
@@ -6318,9 +6443,24 @@ impl App {
     fn set_follow_everywhere(&mut self, following: bool) {
         self.store.config.sftp_follow_cwd = following;
         for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.follow_checked = false;
+                pane.cwd_check = None;
+                pane.prefer_probe = false;
+                pane.probe_fallback_osc7 = false;
+            }
             if let Some(browser) = tab.browser.as_mut() {
                 browser.follow_cwd = following;
                 browser.follow_changed = false;
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn apply_columns_everywhere(&mut self, columns: Vec<crate::config::BrowserColumn>) {
+        for tab in &mut self.tabs {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.set_columns(columns.clone());
             }
         }
         self.dirty = true;
@@ -6351,40 +6491,105 @@ impl App {
     /// it follows the view the keyboard is in: switching views is how the user
     /// says which shell the file pane should track.
     fn follow_cwd_tick(&mut self, index: usize) {
+        const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+        const FALLBACK: std::time::Duration = std::time::Duration::from_secs(1);
         let pane = self.tabs[index].focused;
-        let (osc7_cwd, osc7_reported) = {
+        let (osc7_cwd, cwd_tick, output_tick) = {
             let emu = self.tabs[index].panes[pane].emu.lock().unwrap();
-            (emu.cwd.clone(), emu.cwd_reported)
+            (emu.cwd.clone(), emu.cwd_tick, emu.output_tick)
         };
         let running = self.tabs[index].panes[pane]
             .status
             .lock()
             .unwrap()
             .is_live();
-        // Shells that never send OSC 7 are still followed: poll /proc over the
-        // same connection every two seconds while follow mode is on.
-        //
-        // The question is "has this shell reported a directory", not "has the
-        // tick moved". A reconnect resets the screen and advances the tick, so
-        // the old test switched the fallback off for good at exactly the moment
-        // it was needed again - follow-the-terminal stayed dead after the user
-        // reconnected.
-        let wants_probe = !osc7_reported
-            && running
-            && self.tabs[index].show_browser
-            && self.tabs[index].follow_cwd_enabled();
-        if wants_probe {
-            self.poll_probed_cwd(index, pane);
+        let show = self.tabs[index].show_browser;
+        let follow_on = show && running && self.tabs[index].follow_cwd_enabled();
+        let now = std::time::Instant::now();
+        {
+            let pane = &mut self.tabs[index].panes[pane];
+            if pane.last_output_tick != output_tick {
+                pane.last_output_tick = output_tick;
+                pane.last_output_at = now;
+            }
+            if pane.last_cwd_tick != cwd_tick {
+                pane.last_cwd_tick = cwd_tick;
+                pane.last_cwd_at = Some(now);
+                // A new OSC 7 report is fresher than the /proc snapshot taken
+                // after an older cd. Let the report win again.
+                pane.prefer_probe = false;
+                // A reset screen also advances the tick. Treat it like a new
+                // shell: a no-OSC7 shell gets its one initial lookup again.
+                pane.follow_checked = false;
+            }
+            if let Some(check) = pane.cwd_check {
+                if cwd_tick != check.cwd_tick {
+                    pane.cwd_check = None;
+                    pane.prefer_probe = false;
+                } else {
+                    let quiet = output_tick != check.output_tick
+                        && now.duration_since(pane.last_output_at) >= QUIET;
+                    if quiet || now.duration_since(check.at) >= FALLBACK {
+                        pane.cwd_check = None;
+                        pane.force_probe = true;
+                        pane.prefer_probe = true;
+                    }
+                }
+            }
+            // One lookup when follow is turned on or the dock opens, but only
+            // for a shell that has never reported OSC 7. A shell that does
+            // report is trusted until a cd gives us a reason to re-check it.
+            if follow_on && !pane.follow_checked {
+                pane.follow_checked = true;
+                // A fresh OSC 7 is trusted. A missing *or old* report is
+                // verified once: the user's report was a `/root` report from
+                // login still on screen while the shell had later moved.
+                let stale = pane
+                    .last_cwd_at
+                    .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(2));
+                if osc7_cwd.is_none() || stale {
+                    pane.force_probe = true;
+                    pane.prefer_probe = true;
+                    pane.probe_fallback_osc7 = osc7_cwd.is_some();
+                }
+            }
         }
-        let cwd = osc7_cwd.or_else(|| self.tabs[index].panes[pane].probed_cwd.clone());
-        let reported = osc7_reported || self.tabs[index].panes[pane].probed_cwd.is_some();
+        // Poll an in-flight probe every frame, not only while `force_probe` is
+        // set: the forced call starts the worker and clears the flag, so the
+        // answer would otherwise never be read (the browser stayed on the old
+        // directory even though the probe had returned the new one).
+        let (force, in_flight) = {
+            let pane = &self.tabs[index].panes[pane];
+            (pane.force_probe, pane.probe_rx.is_some())
+        };
+        if follow_on && (force || in_flight) {
+            self.poll_probed_cwd(index, pane, force);
+        }
 
-        // Whether the directory is new is the browser's business: it remembers
-        // the last one it walked to, so a still shell does not re-list its
-        // folder every frame - and a user who browsed elsewhere while the shell
-        // sat still is not dragged back on the next one.
+        let pane = &self.tabs[index].panes[pane];
+        let prefer = pane.prefer_probe;
+        let probed = pane.probed_cwd.clone();
+        let fallback = pane.probe_fallback_osc7;
+        // While the one-shot check is in flight, "not reported yet" is not a
+        // failure; suppress the hint until it actually comes back empty.
+        let checking = pane.cwd_check.is_some() || pane.probe_rx.is_some() || pane.force_probe;
+        let cwd = if prefer {
+            match probed {
+                Some(path) => Some(path),
+                // A verification probe that cannot read /proc must not throw
+                // away a working OSC 7 report. A cd-triggered probe may not
+                // fall back: that report is the one suspected of being stale.
+                None if fallback && !checking => osc7_cwd.clone(),
+                None => None,
+            }
+        } else {
+            osc7_cwd.or(probed)
+        };
+        let has_cwd = cwd.is_some();
+        let reported = has_cwd || checking;
+
         let tab = &mut self.tabs[index];
-        let follow = tab.show_browser && tab.follow_cwd_enabled() && reported;
+        let follow = tab.show_browser && tab.follow_cwd_enabled() && has_cwd;
         let conn = if follow {
             tab.conn.lock().unwrap().clone()
         } else {
@@ -6394,18 +6599,15 @@ impl App {
             browser.note_cwd_reported(reported);
             if let (Some(cwd), Some(conn)) = (cwd, conn) {
                 // One rule, in one place: `follow` decides whether this report
-                // means a move. A second "is it the same folder" test here used
-                // `browser.path`, which only advances on a successful listing -
-                // so after a failed one this said "already there" and the pane
-                // never retried.
+                // means a move.
                 browser.follow(&conn, cwd);
             }
         }
     }
 
-    /// Ask the connection where one view's shell is, at most every 2 s.
-    /// The answer lands in that view's `probed_cwd` on a later frame.
-    fn poll_probed_cwd(&mut self, index: usize, pane: usize) {
+    /// Ask the connection where one view's shell is. Forced probes ignore the
+    /// 2 s floor; the answer lands in that view's `probed_cwd` on a later frame.
+    fn poll_probed_cwd(&mut self, index: usize, pane: usize, force: bool) {
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         // An answer from the probe spawned on an earlier frame, if it is in.
         // `None` is an answer too - a shell with no readable `/proc`, a server
@@ -6440,12 +6642,14 @@ impl App {
             return;
         }
         let now = std::time::Instant::now();
-        if self.tabs[index].panes[pane]
-            .probed_at
-            .is_some_and(|at| now.duration_since(at) < INTERVAL)
+        if !force
+            && self.tabs[index].panes[pane]
+                .probed_at
+                .is_some_and(|at| now.duration_since(at) < INTERVAL)
         {
             return;
         }
+        self.tabs[index].panes[pane].force_probe = false;
         self.tabs[index].panes[pane].probed_at = Some(now);
         let Some(conn) = self.tabs[index].conn.lock().unwrap().clone() else {
             return;
@@ -6453,7 +6657,9 @@ impl App {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.tabs[index].panes[pane].probe_rx = Some(rx);
         self.runtime.clone().spawn(async move {
-            let cwd = conn.probe_cwd().await;
+            let mut paths = conn.probe_cwd().await;
+            // Two sessions for the same user: do not guess which shell is ours.
+            let cwd = if paths.len() == 1 { paths.pop() } else { None };
             let _ = tx.send(cwd);
         });
     }
@@ -6807,12 +7013,14 @@ fn seeded_browser(config: &crate::config::Config) -> Browser {
 fn side_tab_row(
     ui: &mut Ui,
     title: &str,
+    full_title: &str,
     icon: &str,
     dot: Color32,
     selected: bool,
     index: usize,
     views: usize,
     news: bool,
+    compact: bool,
 ) -> (Response, Response) {
     let v = ui.visuals().clone();
     let (accent, muted, text) = (theme::accent(ui), theme::muted(ui), v.text_color());
@@ -6823,7 +7031,17 @@ fn side_tab_row(
         Pos2::new(rect.right() - 20.0, rect.center().y - 8.5),
         Vec2::splat(17.0),
     );
-    let close_button = ui.interact(close, ui.id().with(("side-tab-close", index)), Sense::click());
+    // Collapsed to icons there is no room for a close chip; return a hover
+    // response that still carries the context menu the caller attaches.
+    let close_button = if compact {
+        ui.interact(
+            Rect::from_min_size(rect.center(), Vec2::ZERO),
+            ui.id().with(("side-tab-close", index)),
+            Sense::hover(),
+        )
+    } else {
+        ui.interact(close, ui.id().with(("side-tab-close", index)), Sense::click())
+    };
     let lit = response.hovered() || close_button.hovered();
     let radius = egui::CornerRadius::same(7);
 
@@ -6835,6 +7053,28 @@ fn side_tab_row(
     } else if lit {
         ui.painter()
             .rect_filled(rect, radius, v.widgets.hovered.weak_bg_fill);
+    }
+
+    if compact {
+        // One icon, a status dot and the selection bar. The title is in the
+        // tooltip; the row is still clickable and carries its context menu.
+        ui.painter().text(
+            Pos2::new(rect.center().x + 3.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(14.0),
+            if selected { text } else { muted },
+        );
+        ui.painter()
+            .circle_filled(Pos2::new(rect.left() + 7.0, rect.center().y), 2.8, dot);
+        if news {
+            ui.painter().circle_filled(
+                Pos2::new(rect.right() - 6.0, rect.top() + 6.0),
+                2.5,
+                accent,
+            );
+        }
+        return (response.on_hover_text(full_title), close_button);
     }
 
     let mut x = rect.left() + 9.0;
@@ -6896,7 +7136,36 @@ fn side_tab_row(
         FontId::proportional(9.5),
         if hovered { text } else { muted },
     );
-    (response, close_button)
+    (response.on_hover_text(full_title), close_button)
+}
+
+fn session_list_switch(ui: &mut Ui) -> bool {
+    theme::ghost(ui, "\u{2261}")
+        .on_hover_text(t!("Show the session list"))
+        .clicked()
+}
+
+/// The file browser's hide/show switch, plus the swap-side control when the
+/// dock has something in it. Returns `(toggle, swap)`.
+fn browser_switch(ui: &mut Ui, dock_shown: bool, has_browser: bool) -> (bool, bool) {
+    // A folder, not another hamburger: the session-list fallback beside it
+    // already uses the three-line glyph, and two identical icons were easy to
+    // confuse when both panels were docked on the same side.
+    let (icon, tip) = if dock_shown {
+        ("\u{1f4c2}", t!("Hide the file browser"))
+    } else {
+        ("\u{1f4c1}", t!("Show the file browser"))
+    };
+    let toggle = theme::ghost(ui, icon)
+        .on_hover_text(tip)
+        .on_hover_text(t!("Toggle SFTP browser\tCtrl+Shift+B"))
+        .clicked();
+    let swap = has_browser
+        && dock_shown
+        && theme::ghost(ui, "\u{21c4}")
+            .on_hover_text(t!("Move this panel to the other side"))
+            .clicked();
+    (toggle, swap)
 }
 
 fn tab_button(
@@ -7241,6 +7510,7 @@ impl App {
                         self.store.config.browser_name_width,
                         self.store.config.browser_size_width,
                     );
+                    let list_were = self.store.config.browser_column_kinds();
                     // The suggestion switch is stored on every pane, seeded
                     // when the pane was made. Reading it only there meant
                     // unticking it changed nothing until the next tab - which
@@ -7266,6 +7536,10 @@ impl App {
                     );
                     if columns_are != columns_were {
                         self.apply_column_widths_everywhere(columns_are.0, columns_are.1);
+                    }
+                    let list_are = self.store.config.browser_column_kinds();
+                    if list_are != list_were {
+                        self.apply_columns_everywhere(list_are);
                     }
                     if self.store.config.history_suggest != suggest_was {
                         let suggest = self.store.config.history_suggest;
@@ -8540,6 +8814,78 @@ mod tests {
         );
     }
 
+    /// A directory command must be able to re-check a shell that already sent
+    /// OSC 7 once. The old gate (`!cwd_reported`) disabled /proc for ever after
+    /// the first report, which is exactly how a stale `/root` stayed on screen
+    /// while the terminal sat in `/data/lmz/log`.
+    #[test]
+    fn a_directory_command_probes_even_after_an_osc7_report() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        {
+            let mut emu = app.tabs[0].panes[0].emu.lock().unwrap();
+            emu.feed(b"\x1b]7;file://host/root\x07");
+            assert!(emu.cwd_reported);
+        }
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_none(),
+            "a reporting shell must not be probed on every frame"
+        );
+
+        app.tabs[0].panes[0].request_cwd_check();
+        app.tabs[0].panes[0]
+            .cwd_check
+            .as_mut()
+            .expect("check queued")
+            .at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_some(),
+            "the cd fallback was disabled by the old OSC 7 report"
+        );
+        assert!(app.tabs[0].panes[0].prefer_probe);
+    }
+
+    /// Enabling follow must verify an OSC 7 report that is old, not just one
+    /// that is absent. This is the reported case: `/root` from login was still
+    /// on screen while the shell had already moved.
+    #[test]
+    fn an_old_osc7_report_is_verified_when_follow_is_enabled() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+        {
+            let mut emu = app.tabs[0].panes[0].emu.lock().unwrap();
+            emu.feed(b"\x1b]7;file://host/root\x07");
+        }
+        app.tabs[0].panes[0].follow_checked = false;
+        app.tabs[0].panes[0].last_cwd_tick = 1;
+        app.tabs[0].panes[0].last_cwd_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_some(),
+            "an old report was trusted without verification"
+        );
+        assert!(app.tabs[0].panes[0].probe_fallback_osc7);
+    }
+
     /// Follow-the-terminal is a setting, not a per-pane flag: turning it on in
     /// one tab records it, so the next tab and the next run start following.
     #[test]
@@ -8801,6 +9147,7 @@ mod tests {
             bookmarks_query: String::new(),
             fullscreen: false,
             focus_saved: None,
+            tab_side_hovered: false,
             focus_hides_statusbar: false,
             grid: Grid::default(),
             spacing: 0.0,

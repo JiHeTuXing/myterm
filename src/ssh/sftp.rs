@@ -32,6 +32,10 @@ pub struct Entry {
     pub size: u64,
     pub mtime: i64,
     pub mode: u32,
+    /// Owner name and id, in the same `name (id)` shape as the properties
+    /// window. Empty when the server did not report either half.
+    pub owner: String,
+    pub group: String,
 }
 
 impl Entry {
@@ -99,13 +103,20 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
         } else {
             entry.path()
         };
+        let mode = mode_bits(&meta);
+        let size = meta.len();
+        let mtime = to_unix(meta.modified());
+        let owner = named(meta.user, meta.uid);
+        let group = named(meta.group, meta.gid);
         out.push(Entry {
-            mtime: to_unix(meta.modified()),
-            mode: mode_bits(&meta),
-            size: meta.len(),
+            mtime,
+            mode,
+            size,
             name,
             path,
             kind,
+            owner,
+            group,
         });
     }
     sort_entries(&mut out);
