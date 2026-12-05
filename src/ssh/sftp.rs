@@ -81,12 +81,20 @@ pub fn sort_entries(entries: &mut [Entry]) {
 
 /// List a remote directory.
 pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
+    // A server can return an arbitrarily large directory. The UI cannot show
+    // more than a screen at once, and an unbounded Vec here is a remote OOM
+    // lever; the same cap the workspace HTTP API uses is enough for a person.
+    const MAX_ENTRIES: usize = 10_000;
     let read = sftp
         .read_dir(path)
         .await
         .with_context(|| format!("listing {path}"))?;
     let mut out = Vec::new();
     for entry in read {
+        if out.len() >= MAX_ENTRIES {
+            log::warn!("listing {path}: stopping at {MAX_ENTRIES} entries");
+            break;
+        }
         let name = entry.file_name();
         if name == "." || name == ".." {
             continue;

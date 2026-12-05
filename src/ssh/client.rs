@@ -957,6 +957,7 @@ async fn actor(
                     }
                     Some(Command::StartWorkspace { config, reply }) => {
                         *workspace_error.lock().unwrap() = None;
+                        let mut control_forward = None;
                         let result = async {
                             if workspace_service.is_some() { bail!("this connection already has a shared workspace") }
                             if !config.enabled { bail!("workspace sharing is disabled") }
@@ -973,6 +974,7 @@ async fn actor(
                                 let port = if config.remote_port == 0 { u16::try_from(port)? } else { config.remote_port };
                                 if port == 0 { bail!("sshd did not allocate a workspace port") }
                                 remote_targets.lock().unwrap().insert(port, ("127.0.0.1".into(), service.port));
+                                control_forward = Some(port);
                                 service.info.url = format!("http://127.0.0.1:{port}");
                             }
                             if config.mount {
@@ -1025,6 +1027,12 @@ async fn actor(
                         }.await;
                         if result.is_err() {
                             *workspace_error.lock().unwrap() = result.as_ref().err().map(|err| format!("{err:#}"));
+                            if let Some(port) = control_forward {
+                                remote_targets.lock().unwrap().remove(&port);
+                                let _ = handle
+                                    .cancel_tcpip_forward("127.0.0.1", u32::from(port))
+                                    .await;
+                            }
                             for path in mounted_paths.drain(..).rev() {
                                 let _ = run_exec(&mut handle, &unmount_command(&path)).await;
                             }
