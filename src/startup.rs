@@ -334,9 +334,59 @@ fn input_method_probe_child(
         let code = if im.is_null() {
             4
         } else {
-            (xlib.XCloseIM)(im);
-            0
+            // Exercise the call that actually froze the field build: winit's
+            // `send_xim_spot` is a synchronous XSetICValues to the XIM server.
+            // A server can answer XOpenIM and still be wedged here, so opening
+            // an input method is not enough evidence that IME is usable.
+            //
+            // This runs in the short-lived helper under `alarm(5)`; if the
+            // call does not answer, the alarm kills the helper and the GUI
+            // starts without XIM instead of blocking on its first composition.
+            let style = (x11_dl::xlib::XIMPreeditNothing | x11_dl::xlib::XIMStatusNothing) as libc::c_ulong;
+            let root = (xlib.XDefaultRootWindow)(display);
+            let ic = (xlib.XCreateIC)(
+                im,
+                x11_dl::xlib::XNInputStyle_0.as_ptr() as *const _,
+                style,
+                x11_dl::xlib::XNClientWindow_0.as_ptr() as *const _,
+                root,
+                ptr::null_mut::<()>(),
+            );
+            if ic.is_null() {
+                // No context of this style is not evidence that the server is
+                // dead; winit may still create one with a style this probe did
+                // not ask for. Keep IME and let the GUI try.
+                0
+            } else {
+                let spot = x11_dl::xlib::XPoint { x: 0, y: 0 };
+                let attrs = (xlib.XVaCreateNestedList)(
+                    0,
+                    x11_dl::xlib::XNSpotLocation_0.as_ptr() as *const _,
+                    &spot,
+                    ptr::null_mut::<()>(),
+                );
+                if attrs.is_null() {
+                    // Allocation failed in the helper, not in the server.
+                    0
+                } else {
+                    // The return value is an XIM error string, but a reply of
+                    // any kind proves the server is answering. A hang never
+                    // reaches this line; alarm(5) ends the helper.
+                    (xlib.XSetICValues)(
+                        ic,
+                        x11_dl::xlib::XNPreeditAttributes_0.as_ptr() as *const _,
+                        attrs,
+                        ptr::null_mut::<()>(),
+                    );
+                    (xlib.XFree)(attrs as *mut _);
+                    (xlib.XDestroyIC)(ic);
+                    0
+                }
+            }
         };
+        if !im.is_null() {
+            (xlib.XCloseIM)(im);
+        }
         (xlib.XCloseDisplay)(display);
         code
     }
