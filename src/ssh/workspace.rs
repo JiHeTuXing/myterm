@@ -263,6 +263,15 @@ impl LocalSftp {
         let resolved = match fs::canonicalize(&out) {
             Ok(path) => path,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink also reports NotFound. Canonicalizing its
+                // parent would then create the link's target on `open`, which
+                // can be outside the root. Reject the link itself.
+                if fs::symlink_metadata(&out)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(StatusCode::PermissionDenied);
+                }
                 let parent = out.parent().unwrap_or(&self.root);
                 let name = out.file_name().ok_or(StatusCode::NoSuchFile)?;
                 fs::canonicalize(parent)
@@ -1287,5 +1296,23 @@ fn append_log(snapshot: &mut JobSnapshot, stderr: bool, bytes: &[u8]) {
     if log.len() > MAX_LOG {
         log.drain(..log.len() - MAX_LOG);
         *truncated = true;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dangling_symlink_cannot_be_created_outside_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("new-file"), root.path().join("escape"))
+            .unwrap();
+        let sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        assert!(
+            sftp.path("/escape").is_err(),
+            "a dangling link was accepted as a create target"
+        );
     }
 }

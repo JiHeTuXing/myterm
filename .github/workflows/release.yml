@@ -55,11 +55,10 @@ jobs:
         # `bash`, not the executable bit: a checkout on a filesystem or a merge
         # that loses the mode should not turn this check into exit 126.
         #
-        # A real round-trip regression must fail the build. An environment
-        # problem must not: the script exits 77 when Xvfb or cc is missing, and
-        # this step maps that to a warning. Anything else - including "Xvfb
-        # started but never answered" - still fails, so a broken harness gets
-        # fixed instead of being ignored.
+        # A real round-trip regression must fail the build, and so must a
+        # broken harness: the tools above are installed explicitly, so exit 77
+        # means the check could not run. It is not mapped to a warning - that
+        # would let the regression guard disappear silently.
         run: |
           # Exit 77 means the harness could not run. In this job the tools are
           # installed explicitly above, so a missing dependency is a broken

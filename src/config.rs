@@ -1961,9 +1961,10 @@ fn keep_config_backup(path: &Path, backup: &Path) {
     if std::fs::read(backup).ok().as_deref() == Some(current.as_slice()) {
         return;
     }
-    if let Err(err) = atomic_write(backup, &current) {
-        log::warn!("could not update {}: {err}", backup.display());
-    }
+    // Do not fsync from the startup thread: a dead home directory would keep
+    // the window from ever appearing. The persistence worker writes the same
+    // bytes and the next launch can still recover from the previous copy.
+    crate::persist::submit(backup.to_path_buf(), current, "config backup");
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2684,9 +2685,14 @@ scp_direction = "download"
         )
         .unwrap();
 
-        // The first load writes the backup.
+        // The first load queues the backup; wait for the worker before
+        // corrupting the live file.
         let first = Store::load_from(dir.path(), false);
         assert_eq!(first.config.theme, Theme::Retro);
+        assert!(crate::persist::flush_path(
+            &dir.path().join("config.toml.bak"),
+            std::time::Duration::from_secs(10)
+        ));
 
         std::fs::write(
             dir.path().join("config.toml"),
