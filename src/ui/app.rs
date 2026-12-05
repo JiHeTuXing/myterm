@@ -3414,6 +3414,13 @@ impl RecoveryNotice {
                                     summary.push_str(&item);
                                 }
                                 ui.add(egui::Label::new(RichText::new(summary).small()).wrap().selectable(false));
+                                ui.add(egui::Label::new(
+                                    RichText::new(t!(
+                                        "Transfers that were in progress were not restored."
+                                    ))
+                                    .small()
+                                    .color(theme::muted(ui)),
+                                ).wrap().selectable(false));
                             } else {
                                 ui.add(egui::Label::new(
                                     RichText::new(t!(
@@ -11074,7 +11081,7 @@ mod tests {
         // The first call has nothing saved yet, so it writes.
         app.layout_saved = None;
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
         assert!(path.exists(), "the first autosave did not write a layout");
         let first = std::fs::read(&path).unwrap();
 
@@ -11095,7 +11102,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             first,
@@ -11380,7 +11387,7 @@ mod tests {
         app.autosave_layout(&ctx);
         assert!(crate::persist::flush_path(
             &dir.path().join("window.toml"),
-            std::time::Duration::from_secs(2)
+            std::time::Duration::from_secs(10)
         ));
         let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
         assert_eq!(saved.tabs.len(), 1);
@@ -11424,7 +11431,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             before,

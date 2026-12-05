@@ -626,6 +626,12 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
         }
 
         let stalled = since.elapsed();
+        // A long paste, a font atlas rebuild or a CPU-heavy unlock is work,
+        // not a freeze. Ten seconds of user space was too eager; give it a
+        // minute before writing a report nobody asked for.
+        if class == Class::Busy && stalled < Duration::from_secs(60) {
+            continue;
+        }
         // Probe only when a restart is possibly on the table, and at most every
         // few seconds: opening a connection is cheap but not free, and the
         // answer is what separates "this client is wedged" from "the server is".
@@ -788,13 +794,6 @@ fn restart_if_still_waiting(
         })
         .flatten(),
     };
-    let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
-    if !matches!(layout, Some(Ok(()))) {
-        // The layout is a convenience. A read-only or hung settings directory
-        // must not turn a recoverable freeze into a permanent one; the next
-        // process falls back to window.toml.
-        log::warn!("could not save the recovery layout; restarting without it");
-    }
     if !valid() || !probe_x_server() { return; }
     // A server grab can end just as the probe completes. Let the old
     // connection make progress before committing to a restart.
@@ -810,6 +809,18 @@ fn restart_if_still_waiting(
     // replace a working window; one budget entry may be left behind.
     if !valid() {
         return;
+    }
+
+    // Write the layout only after the restart has actually been reserved.
+    // Doing it first left a recovery file behind when the budget refused the
+    // restart, so the next ordinary launch tried to restore a layout that was
+    // never going to be restarted.
+    let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
+    if !matches!(layout, Some(Ok(()))) {
+        // The layout is a convenience. A read-only or hung settings directory
+        // must not turn a recoverable freeze into a permanent one; the next
+        // process falls back to window.toml.
+        log::warn!("could not save the recovery layout; restarting without it");
     }
 
     recovery::mark_recovering();
