@@ -179,6 +179,12 @@ pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
                 if let Some(value) = args.get(index) {
                     use std::fmt::Write;
                     let _ = write!(out, "{value}");
+                } else {
+                    // Keep the placeholder visible instead of silently
+                    // deleting it: a translation with the wrong arity is a
+                    // bug, and an empty gap is harder to diagnose than `{9}`.
+                    log::warn!("translation {key:?} has no argument {index}");
+                    out.push_str(&rest[start..=start + end]);
                 }
             }
             // Not an index: a `{}`-style or named placeholder we leave alone.
@@ -850,7 +856,7 @@ mod tests {
         );
         // A stray brace is copied through instead of panicking.
         assert_eq!(trf("literal { } brace", &[]), "literal { } brace");
-        assert_eq!(trf("missing {9} arg", &[&"x"]), "missing  arg");
+        assert_eq!(trf("missing {9} arg", &[&"x"]), "missing {9} arg");
     }
 
     #[test]
