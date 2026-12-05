@@ -22,6 +22,7 @@ pub mod icon;
 pub mod instance;
 pub mod jumpserver;
 pub mod line_drawing;
+pub mod persist;
 pub mod recovery;
 pub mod session_state;
 #[cfg(unix)]

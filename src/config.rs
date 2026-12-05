@@ -1486,36 +1486,60 @@ impl Store {
 
     pub fn save(&self) -> Result<()> {
         if !self.config_write_blocked {
-            write_toml(&self.config_path, &self.config)?;
+            atomic_write(&self.config_path, &self.config_bytes()?)?;
         }
-        match &self.access {
-            // Never turn a locked, corrupt, or unreadable vault into an empty database.
-            SessionsAccess::Locked | SessionsAccess::Unavailable => Ok(()),
-            // Nothing to say yet: no sessions and no folders. Writing here
-            // would create an empty file just because a setting was changed.
-            // An empty folder counts as something to say - it is the whole
-            // reason it is stored.
+        if let Some(bytes) = self.sessions_bytes()? {
+            atomic_write(&self.sessions_path, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Queue settings and sessions for the background writer.
+    ///
+    /// Serialization and encryption stay here, where the key already lives;
+    /// only the fsync and rename move off the UI thread. Errors that can be
+    /// detected before the write still surface immediately.
+    pub fn save_async(&self) -> Result<()> {
+        if !self.config_write_blocked {
+            crate::persist::submit(
+                self.config_path.clone(),
+                self.config_bytes()?,
+                "settings",
+            );
+        }
+        if let Some(bytes) = self.sessions_bytes()? {
+            crate::persist::submit(self.sessions_path.clone(), bytes, "sessions");
+        }
+        Ok(())
+    }
+
+    fn config_bytes(&self) -> Result<Vec<u8>> {
+        Ok(toml::to_string_pretty(&self.config)
+            .context("serialising settings")?
+            .into_bytes())
+    }
+
+    /// The exact bytes to write for the session file, or `None` when this
+    /// state must not be written (locked vault, corrupt file, or an empty
+    /// database that has never existed).
+    fn sessions_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let text = match &self.access {
+            SessionsAccess::Locked | SessionsAccess::Unavailable => return Ok(None),
             SessionsAccess::Plain
                 if self.needs_encryption_prompt()
                     || (self.sessions.is_empty()
                         && self.folders.is_empty()
                         && !self.sessions_path.exists()) =>
             {
-                Ok(())
+                return Ok(None);
             }
-            _ => self.write_sessions(),
-        }
-    }
-
-    fn write_sessions(&self) -> Result<()> {
-        let text = self.session_text()?;
-        match &self.access {
-            SessionsAccess::Plain => atomic_write(&self.sessions_path, text.as_bytes()),
-            SessionsAccess::Encrypted(key) => {
-                atomic_write(&self.sessions_path, &key.seal(text.as_bytes())?)
-            }
-            _ => anyhow::bail!("Saved sessions are not writable"),
-        }
+            _ => self.session_text()?,
+        };
+        Ok(Some(match &self.access {
+            SessionsAccess::Plain => text.as_bytes().to_vec(),
+            SessionsAccess::Encrypted(key) => key.seal(text.as_bytes())?,
+            _ => return Ok(None),
+        }))
     }
 
     fn parse_sessions(bytes: &[u8]) -> Result<(Vec<Session>, Vec<String>)> {

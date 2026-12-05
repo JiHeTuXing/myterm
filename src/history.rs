@@ -73,6 +73,22 @@ impl History {
         self.save_to(&crate::config::store_dir())
     }
 
+    /// Queue the history for the background writer.
+    ///
+    /// The revision is still tracked by the caller; this only removes the
+    /// `sync_all` from the UI thread.
+    pub fn save_async(&self) -> std::io::Result<()> {
+        self.save_async_to(&crate::config::store_dir())
+    }
+
+    pub(crate) fn save_async_to(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = toml::to_string(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        crate::persist::submit(dir.join(FILE), text.into_bytes(), "history");
+        Ok(())
+    }
+
     pub(crate) fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let text = toml::to_string(self)

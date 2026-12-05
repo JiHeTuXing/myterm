@@ -95,6 +95,9 @@ pub struct Pane {
     pub backend: Arc<Mutex<Option<Backend>>>,
     pub status: Arc<Mutex<Status>>,
     pub view: term_widget::State,
+    /// Shell output waiting for the UI to feed the emulator. Bounded: a
+    /// reader that outruns a frame waits, which is the backpressure.
+    term_rx: Option<tokio::sync::mpsc::Receiver<TermEvent>>,
     pub bell_seen: u64,
     /// The directory learned by probing `/proc` over the connection - the
     /// no-server-configuration fallback for shells that never send OSC 7.
@@ -161,6 +164,7 @@ impl Pane {
             backend: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(Status::Connecting)),
             view,
+            term_rx: None,
             bell_seen: 0,
             probed_cwd: None,
             probed_at: None,
@@ -592,7 +596,6 @@ impl std::ops::DerefMut for Tab {
 /// without keeping the tab borrowed.
 #[derive(Clone)]
 struct PaneHandles {
-    emu: Arc<Mutex<Emulator>>,
     backend: Arc<Mutex<Option<Backend>>>,
     status: Arc<Mutex<Status>>,
 }
@@ -1195,18 +1198,18 @@ impl App {
         let conn = tab.conn.lock().unwrap().clone();
         let connect_error = tab.connect_error.lock().unwrap().clone();
         let handles = PaneHandles {
-            emu: view.emu.clone(),
             backend: view.backend.clone(),
             status: view.status.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
+        let (sink, term_rx) = Self::term_sink(&ctx);
+        view.term_rx = Some(term_rx);
 
         match conn {
             Some(conn) => {
                 view.wants_shell = false;
                 *handles.status.lock().unwrap() = Status::Running;
                 let runtime = self.runtime.clone();
-                let sink = Self::sink_for_handles(&handles, ctx.clone());
                 runtime.spawn(async move {
                     let command = non_empty(&session.startup_command);
                     match conn
@@ -1323,6 +1326,59 @@ impl App {
         ));
     }
 
+    /// Drain shell output into the emulators on the UI thread.
+    ///
+    /// Every pane is pumped, including background tabs and views that are not
+    /// currently visible: they share the SSH connection, and leaving one
+    /// channel full would eventually stall the reader for the others. The
+    /// per-pane chunk cap keeps one `yes` from starving the rest.
+    fn pump_term_output(&mut self) {
+        const MAX_CHUNKS_PER_PANE: usize = 16;
+        let mut wake = false;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                let mut finished = false;
+                {
+                    let Some(rx) = pane.term_rx.as_mut() else {
+                        continue;
+                    };
+                    for _ in 0..MAX_CHUNKS_PER_PANE {
+                        match rx.try_recv() {
+                            Ok(TermEvent::Data(bytes)) => {
+                                let responses = pane.emu.lock().unwrap().feed(&bytes);
+                                if !responses.is_empty() {
+                                    if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
+                                        backend.send(responses);
+                                    }
+                                }
+                                wake = true;
+                            }
+                            Ok(TermEvent::Closed { exit }) => {
+                                *pane.status.lock().unwrap() = Status::Closed(exit);
+                                wake = true;
+                                finished = true;
+                                break;
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if finished {
+                    pane.term_rx = None;
+                }
+            }
+        }
+        if wake {
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn pump_panes(&mut self) {
         let mut pending = Vec::new();
         let mut local = Vec::new();
@@ -1377,12 +1433,12 @@ impl App {
         let (cols, rows) = (tab.session.cols, tab.session.rows);
         let script = crate::ui::app::non_empty(&tab.session.startup_script);
         let handles = PaneHandles {
-            emu: view.emu.clone(),
             backend: view.backend.clone(),
             status: view.status.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
-        let sink = Self::sink_for_handles(&handles, ctx.clone());
+        let (sink, term_rx) = Self::term_sink(&ctx);
+        view.term_rx = Some(term_rx);
         match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
             Ok(handle) => {
                 // The script runs the same way it does over SSH: typed into the
@@ -1820,26 +1876,14 @@ impl App {
         landed
     }
 
-    fn sink_for_handles(handles: &PaneHandles, ctx: Context) -> TermSink {
-        let emu = handles.emu.clone();
-        let backend = handles.backend.clone();
-        let status = handles.status.clone();
-        TermSink::new(move |event| {
-            match event {
-                TermEvent::Data(bytes) => {
-                    let responses = emu.lock().unwrap().feed(&bytes);
-                    if !responses.is_empty() {
-                        if let Some(backend) = backend.lock().unwrap().as_ref() {
-                            backend.send(responses);
-                        }
-                    }
-                }
-                TermEvent::Closed { exit } => {
-                    *status.lock().unwrap() = Status::Closed(exit);
-                }
-            }
-            ctx.request_repaint();
-        })
+    /// A bounded output channel for one view.
+    ///
+    /// The reader waits when the UI has not drained; it never takes the
+    /// emulator lock on the connection task. 256 chunks is several megabytes
+    /// of headroom while still bounding a runaway `yes`.
+    fn term_sink(ctx: &Context) -> (TermSink, tokio::sync::mpsc::Receiver<TermEvent>) {
+        let ctx = ctx.clone();
+        TermSink::bounded_with_wake(256, move || ctx.request_repaint())
     }
 
     /// Connect the tab's transport.
@@ -1856,25 +1900,29 @@ impl App {
         let conn_slot = tab.conn.clone();
         let error_slot = tab.connect_error.clone();
         let want_shell = matches!(session.protocol, Protocol::Ssh);
+        let Some(ctx) = self.ctx.clone() else { return };
         // The first view starts as soon as the transport is up.
         let first = tab.panes.first_mut().map(|pane| {
             pane.wants_shell = false;
-            PaneHandles {
-                emu: pane.emu.clone(),
-                backend: pane.backend.clone(),
-                status: pane.status.clone(),
-            }
+            let (sink, rx) = Self::term_sink(&ctx);
+            pane.term_rx = Some(rx);
+            (
+                PaneHandles {
+                    backend: pane.backend.clone(),
+                    status: pane.status.clone(),
+                },
+                sink,
+            )
         });
         let runtime = self.runtime.clone();
         let prompter = self.prompter.clone();
-        let Some(ctx) = self.ctx.clone() else { return };
         runtime.spawn(async move {
             let opts = ConnectOptions::from_session(&session, prompter);
             let conn = match Connection::connect(opts).await {
                 Ok(conn) => conn,
                 Err(err) => {
                     let message = format!("{err:#}");
-                    if let Some(pane) = &first {
+                    if let Some((pane, _)) = &first {
                         *pane.status.lock().unwrap() = Status::Failed(message.clone());
                     }
                     *error_slot.lock().unwrap() = Some(message);
@@ -1920,15 +1968,14 @@ impl App {
                 // never connected: no live dot, no close confirmation, and
                 // `poll_connections` could not notice the transport dying
                 // because it only ever demotes a `Running` tab.
-                if let Some(pane) = &first {
+                if let Some((pane, _)) = &first {
                     *pane.status.lock().unwrap() = Status::Running;
                 }
                 ctx.request_repaint();
                 return;
             }
-            let Some(pane) = first else { return };
+            let Some((pane, sink)) = first else { return };
             *pane.status.lock().unwrap() = Status::Running;
-            let sink = Self::sink_for_handles(&pane, ctx.clone());
             let command = non_empty(&session.startup_command);
             match conn
                 .shell(session.cols, session.rows, &session.term, command, sink)
@@ -2898,6 +2945,7 @@ impl eframe::App for App {
         // A view split off while its tab was still handshaking joins the
         // session once there is a transport to ride on.
         self.pump_panes();
+        self.pump_term_output();
         self.take_dropped_files(ctx);
         self.tick_lock(ctx);
         // Worker answers are not tied to a painted dock. A hidden browser, a
@@ -3218,7 +3266,7 @@ impl eframe::App for App {
         if self.focus_saved.is_some() {
             self.toggle_focus_mode();
         }
-        if let Err(err) = self.store.save() {
+        if let Err(err) = self.store.save_async() {
             log::warn!("saving settings: {err}");
         }
         // Both are already written on timers while the window is open; this is
@@ -3234,13 +3282,19 @@ impl eframe::App for App {
         if self.store.config.restore_tabs {
             let state = self.window_state();
             if !state.tabs.is_empty() {
-                if let Err(err) = state.save_to(self.store.directory()) {
+                if let Err(err) = state.save_to_async(self.store.directory()) {
                     log::warn!("saving the window layout: {err}");
                 }
             }
         }
-        if let Err(err) = self.history.lock().unwrap().save() {
+        if let Err(err) = self.history.lock().unwrap().save_async() {
             log::warn!("saving the command history: {err}");
+        }
+        // The writer thread is detached; give it a bounded chance to finish
+        // rather than either waiting forever on a dead disk or dropping the
+        // last snapshot on every normal quit.
+        if !crate::persist::flush(std::time::Duration::from_secs(3)) {
+            log::warn!("persistence did not finish within 3s; exiting anyway");
         }
     }
 }
@@ -4488,16 +4542,11 @@ impl App {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        let Some(text) = term_widget::clipboard_text() else {
-            return;
-        };
-        // This path sends bytes directly, not `Event::Paste`; mark the line so
-        // a token pasted into a command is not filed in plaintext history.
-        tab.pane_mut().view.note_paste();
-        let state = tab.emu.lock().unwrap().state();
-        let bytes = crate::terminal::InputEncoder(state).paste(&text);
-        if let Some(backend) = tab.backend.lock().unwrap().as_ref() {
-            backend.send(bytes);
+        // The read is asynchronous; `term_widget::show` polls it and sends
+        // the bytes. Waiting here was the old two-second UI freeze.
+        tab.pane_mut().view.request_clipboard();
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
         }
     }
 
@@ -7736,7 +7785,7 @@ impl App {
             .settings_saved
             .is_none_or(|at| now.duration_since(at) >= SETTINGS_QUIET);
         if self.dirty && due {
-            if let Err(err) = self.store.save() {
+            if let Err(err) = self.store.save_async() {
                 log::warn!("saving settings: {err}");
                 self.storage_error = Some(format!(
                     "{}: {err}",
@@ -7799,7 +7848,7 @@ impl App {
             return;
         }
         let revision = history.revision();
-        if let Err(err) = history.save() {
+        if let Err(err) = history.save_async() {
             log::warn!("saving the command history: {err}");
         }
         drop(history);
@@ -7862,7 +7911,7 @@ impl App {
             self.layout_saved = Some(now);
             return;
         }
-        match state.save_to(self.store.directory()) {
+        match state.save_to_async(self.store.directory()) {
             Ok(()) => {
                 self.layout_signature = signature;
                 self.layout_saved = Some(now);
@@ -9719,28 +9768,30 @@ mod tests {
         app.launch(session);
 
         assert_eq!(app.tabs.len(), 1, "the tab is open");
-        let tab = &app.tabs[0];
-        assert!(
-            matches!(
-                *tab.panes[0].status.lock().unwrap(),
-                Status::Running
-            ),
-            "a local tab is live as soon as it is opened, with no transport to dial"
-        );
-        let backend = tab.panes[0].backend.lock().unwrap();
-        let backend = backend.as_ref().expect("a local backend");
-        assert!(
-            matches!(backend, Backend::Local(_)),
-            "a local tab must not be attached to SSH"
-        );
-        // Send the command the way the widget does, then let the reader thread
-        // deliver the shell's answer.
-        backend.send(b"echo LOCAL_OK_$((6*7))\n".to_vec());
-        let _ = backend;
+        {
+            let tab = &app.tabs[0];
+            assert!(
+                matches!(
+                    *tab.panes[0].status.lock().unwrap(),
+                    Status::Running
+                ),
+                "a local tab is live as soon as it is opened, with no transport to dial"
+            );
+            let backend = tab.panes[0].backend.lock().unwrap();
+            let backend = backend.as_ref().expect("a local backend");
+            assert!(
+                matches!(backend, Backend::Local(_)),
+                "a local tab must not be attached to SSH"
+            );
+            // Send the command the way the widget does, then let the reader thread
+            // deliver the shell's answer.
+            backend.send(b"echo LOCAL_OK_$((6*7))\n".to_vec());
+        }
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut text = String::new();
         while std::time::Instant::now() < deadline {
+            app.pump_term_output();
             text = app.tabs[0].pane().emu.lock().unwrap().all_text();
             if text.contains("LOCAL_OK_42") {
                 break;
@@ -10998,6 +11049,7 @@ mod tests {
         // The first call has nothing saved yet, so it writes.
         app.layout_saved = None;
         app.autosave_layout(&ctx);
+        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
         assert!(path.exists(), "the first autosave did not write a layout");
         let first = std::fs::read(&path).unwrap();
 
@@ -11018,6 +11070,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
+        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             first,
@@ -11300,6 +11353,7 @@ mod tests {
         session.host = "test.example".into();
         app.new_tab(session);
         app.autosave_layout(&ctx);
+        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
         let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
         assert_eq!(saved.tabs.len(), 1);
 
@@ -11342,6 +11396,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
+        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             before,

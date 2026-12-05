@@ -133,6 +133,15 @@ impl WindowState {
             .map_err(|err| std::io::Error::other(err.to_string()))
     }
 
+    /// Queue the layout for the background writer.
+    pub(crate) fn save_to_async(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = toml::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        crate::persist::submit(dir.join(FILE), text.into_bytes(), "window layout");
+        Ok(())
+    }
+
     /// Drop the layout, which is what "start clean" means.
     pub fn clear() {
         let _ = std::fs::remove_file(store_dir().join(FILE));

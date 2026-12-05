@@ -160,17 +160,103 @@ pub enum TermEvent {
     Closed { exit: Option<u32> },
 }
 
-/// Callback invoked from the connection task when a channel produces output.
+/// A destination for shell output.
+///
+/// Callback sinks remain for tests and for callers that already own a worker.
+/// The UI uses a bounded channel so a server that prints faster than a frame
+/// can be drawn applies backpressure to the transport instead of growing an
+/// unbounded queue or holding the emulator lock on the reader thread.
 #[derive(Clone)]
-pub struct TermSink(Arc<dyn Fn(TermEvent) + Send + Sync + 'static>);
+pub enum TermSink {
+    Callback(Arc<dyn Fn(TermEvent) + Send + Sync + 'static>),
+    Channel {
+        tx: tokio::sync::mpsc::Sender<TermEvent>,
+        wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+    },
+}
 
 impl TermSink {
     pub fn new(f: impl Fn(TermEvent) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+        Self::Callback(Arc::new(f))
+    }
+
+    /// A bounded sink and the receiver the UI drains every frame.
+    pub fn bounded(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<TermEvent>) {
+        Self::bounded_with_wake(capacity, || {})
+    }
+
+    /// A bounded sink that wakes the UI after each accepted chunk.
+    ///
+    /// Without the wake an idle window would not know a reader had something
+    /// ready; the old callback called `request_repaint` from the reader, and
+    /// that is the one part of the callback worth keeping.
+    pub fn bounded_with_wake(
+        capacity: usize,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, tokio::sync::mpsc::Receiver<TermEvent>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        (
+            Self::Channel {
+                tx,
+                wake: Some(Arc::new(wake)),
+            },
+            rx,
+        )
     }
 
     pub fn emit(&self, event: TermEvent) {
-        (self.0)(event);
+        match self {
+            Self::Callback(callback) => callback(event),
+            Self::Channel { tx, wake } => {
+                if tx.try_send(event).is_ok() {
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                } else {
+                    log::warn!("terminal output queue is full; a reader is applying backpressure");
+                }
+            }
+        }
+    }
+
+    /// Send output, waiting for room when the UI has not drained yet. SSH
+    /// callers use this from their channel task; the receiver's bounded queue
+    /// is what ultimately backpressures the remote side.
+    pub async fn send(&self, event: TermEvent) -> bool {
+        match self {
+            Self::Callback(callback) => {
+                callback(event);
+                true
+            }
+            Self::Channel { tx, wake } => {
+                if tx.send(event).await.is_err() {
+                    return false;
+                }
+                if let Some(wake) = wake {
+                    wake();
+                }
+                true
+            }
+        }
+    }
+
+    /// The blocking equivalent for the local PTY reader thread.
+    pub fn blocking_send(&self, event: TermEvent) -> bool {
+        match self {
+            Self::Callback(callback) => {
+                callback(event);
+                true
+            }
+            Self::Channel { tx, wake } => {
+                if tx.blocking_send(event).is_err() {
+                    return false;
+                }
+                if let Some(wake) = wake {
+                    wake();
+                }
+                true
+            }
+        }
     }
 }
 
@@ -1079,8 +1165,12 @@ async fn open_shell(
             tokio::select! {
                 msg = channel.wait() => {
                     match msg {
-                        Some(ChannelMsg::Data { data }) => sink.emit(TermEvent::Data(data.to_vec())),
-                        Some(ChannelMsg::ExtendedData { data, .. }) => sink.emit(TermEvent::Data(data.to_vec())),
+                        Some(ChannelMsg::Data { data }) => {
+                            if !sink.send(TermEvent::Data(data.to_vec())).await { break }
+                        }
+                        Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            if !sink.send(TermEvent::Data(data.to_vec())).await { break }
+                        }
                         Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
                         Some(ChannelMsg::Close) | None => break,
                         Some(_) => {}
@@ -1102,7 +1192,7 @@ async fn open_shell(
                 }
             }
         }
-        sink.emit(TermEvent::Closed { exit });
+        let _ = sink.send(TermEvent::Closed { exit }).await;
     });
 
     Ok(TerminalHandle { tx })
@@ -1628,5 +1718,22 @@ mod tests {
 
         // Nothing to answer.
         assert!(!is_plain_password_prompt(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_bounded_sink_waits_instead_of_growing() {
+        let (sink, mut rx) = TermSink::bounded(1);
+        assert!(sink.send(TermEvent::Data(b"one".to_vec())).await);
+        let waiting = sink.clone();
+        let blocked = tokio::spawn(async move {
+            waiting
+                .send(TermEvent::Data(b"two".to_vec()))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished(), "the second send did not wait");
+        rx.recv().await.expect("first chunk");
+        assert!(blocked.await.unwrap());
+        assert!(matches!(rx.recv().await, Some(TermEvent::Data(bytes)) if bytes == b"two"));
     }
 }

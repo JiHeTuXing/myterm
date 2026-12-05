@@ -273,12 +273,16 @@ impl PtyHandle {
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => sink.emit(crate::ssh::client::TermEvent::Data(buf[..n].to_vec())),
+                    Ok(n) => {
+                        if !sink.blocking_send(crate::ssh::client::TermEvent::Data(buf[..n].to_vec())) {
+                            break;
+                        }
+                    }
                 }
             }
             alive_out.store(false, Ordering::SeqCst);
             let exit = reap(pid_out.load(Ordering::SeqCst));
-            sink.emit(crate::ssh::client::TermEvent::Closed { exit });
+            let _ = sink.blocking_send(crate::ssh::client::TermEvent::Closed { exit });
         });
 
         // Input and resize. One thread so the writes and the window size stay

@@ -100,6 +100,10 @@ pub struct State {
     /// still kept alive every frame.
     ime_spot: Option<Rect>,
     ime_composing: bool,
+    /// A clipboard read in flight. The worker may be slow or wedged, but the
+    /// UI never waits for it: the result is polled on a later frame.
+    clipboard_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    clipboard_deadline: Option<std::time::Instant>,
     /// Expected glyph advances, kept so that every cell can be dropped back
     /// onto its own column.
     guesses: Guesses,
@@ -172,6 +176,8 @@ impl Default for State {
             ime: Composition::default(),
             ime_spot: None,
             ime_composing: false,
+            clipboard_rx: None,
+            clipboard_deadline: None,
             guesses: Guesses::default(),
             line: String::new(),
             line_origin: None,
@@ -197,6 +203,46 @@ impl State {
     /// they have to say so explicitly.
     pub fn note_paste(&mut self) {
         self.pasted = true;
+    }
+
+    /// Start reading the clipboard without waiting for the owner to answer.
+    pub(crate) fn request_clipboard(&mut self) {
+        if self.clipboard_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-clipboard".into())
+            .spawn(move || {
+                let text = arboard::Clipboard::new()
+                    .ok()
+                    .and_then(|mut clip| clip.get_text().ok());
+                let _ = tx.send(text);
+            });
+        if spawned.is_ok() {
+            self.clipboard_rx = Some(rx);
+            self.clipboard_deadline = Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            );
+        }
+    }
+
+    /// Return a finished clipboard read, if one is ready. Never blocks.
+    pub(crate) fn poll_clipboard(&mut self) -> Option<String> {
+        let deadline = self.clipboard_deadline?;
+        if std::time::Instant::now() >= deadline {
+            self.clipboard_rx = None;
+            self.clipboard_deadline = None;
+            return None;
+        }
+        let text = match self.clipboard_rx.as_ref()?.try_recv() {
+            Ok(text) => text,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.clipboard_rx = None;
+        self.clipboard_deadline = None;
+        text
     }
 }
 
@@ -1382,24 +1428,26 @@ pub fn show(
     }
     let term_state = emu.lock().unwrap().state();
 
+    // A clipboard read started by a previous frame may have landed. The UI
+    // never waits for `arboard`: a slow owner used to park the whole window
+    // for two seconds.
+    if let Some(text) = st.poll_clipboard() {
+        st.note_paste();
+        type_into(emu, backend, InputEncoder(term_state).paste(&text));
+    }
+
     // ---- pointer --------------------------------------------------------
     let pointer = ui.input(|i| i.pointer.clone());
     let hover = response.hover_pos();
     if response.middle_clicked() {
-        if let Some(text) = clipboard_text() {
-            st.note_paste();
-            type_into(emu, backend, InputEncoder(term_state).paste(&text));
-        }
+        st.request_clipboard();
     }
 
     let modifiers = ui.input(|i| i.modifiers);
     // Right-click pastes when the setting says so; Shift+right-click is the
     // way back to the menu, which is why the menu keeps working either way.
     if style.right_click_paste && !modifiers.shift && response.secondary_clicked() {
-        if let Some(text) = clipboard_text() {
-            st.note_paste();
-            type_into(emu, backend, InputEncoder(term_state).paste(&text));
-        }
+        st.request_clipboard();
     }
     // A press belongs to us only when it started inside the grid; a release
     // belongs to us whenever we are still holding our own drag state.
@@ -2192,41 +2240,6 @@ fn type_report(
     }
 }
 
-/// Read the system clipboard (used by middle-click and Shift+Insert).
-/// What the clipboard holds, or `None` if it could not be read in time.
-///
-/// The read runs on a helper thread with a deadline.
-///
-/// arboard's X11 path opens its own connection and waits up to four seconds
-/// *per format* for the clipboard owner to answer, trying several formats.
-/// A clipboard owner that is slow, hung or exiting (or a large paste arriving
-/// in INCR chunks) parks the caller for up to ~24 seconds. Every caller here is
-/// the UI thread, so a stuck clipboard used to freeze the whole window - and
-/// the window looks alive, because the compositor keeps the last frame.
-///
-/// Two seconds covers any healthy clipboard and bounds the worst case to
-/// something a user reads as "the paste did not happen" rather than "the
-/// program died".
-pub fn clipboard_text() -> Option<String> {
-    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
-    let (tx, rx) = std::sync::mpsc::channel();
-    // `arboard::Clipboard::new()` may itself create an X connection, so it
-    // belongs on the helper thread too.
-    std::thread::Builder::new()
-        .name("myterm-clipboard".into())
-        .spawn(move || {
-            let text = arboard::Clipboard::new()
-                .ok()
-                .and_then(|mut clip| clip.get_text().ok());
-            // The receiver may have given up already; that is the point.
-            let _ = tx.send(text);
-        })
-        .ok()?;
-    // The thread is left to finish on its own: it only reads, and killing it
-    // mid-D-Bus-call would be worse than letting it run out its own timeout.
-    rx.recv_timeout(DEADLINE).ok().flatten()
-}
-
 // ---------------------------------------------------------------------------
 // Keyboard
 // ---------------------------------------------------------------------------
@@ -2356,10 +2369,8 @@ fn keyboard_events(
                         }
                     }
                 } else if paste_shortcut {
-                    if let Some(text) = clipboard_text() {
-                        st.note_paste();
-                        bytes.extend(encoder.paste(&text));
-                    }
+                    // Start the read; the result is pasted on a later frame.
+                    st.request_clipboard();
                 } else if let Some(seq) = map_key(key, mods, text_seen, &encoder) {
                     bytes.extend(seq);
                 } else {
@@ -4183,6 +4194,19 @@ mod tests {
         }
         assert_eq!(bars, 2, "the two rows of blocks were not both painted");
         assert_eq!(words, 1, "the row of letters was not painted");
+    }
+
+    #[test]
+    fn a_clipboard_read_is_polled_not_awaited() {
+        let mut state = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.clipboard_rx = Some(rx);
+        state.clipboard_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        assert_eq!(state.poll_clipboard(), None);
+        tx.send(Some("pasted".to_string())).unwrap();
+        assert_eq!(state.poll_clipboard().as_deref(), Some("pasted"));
+        assert!(state.clipboard_rx.is_none());
     }
 
     /// A touchpad sends many small point deltas; they must not each become a
