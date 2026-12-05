@@ -294,7 +294,6 @@ mod tests {
         let name = name(&dir);
         let ordinary = Args::try_parse_from(["myterm"]).unwrap();
         let owner = window(&name, &ordinary);
-        let standby = window(&name, &ordinary);
         let threads: Vec<_> = (0..8)
             .map(|i| {
                 let name = name.clone();
@@ -334,24 +333,33 @@ mod tests {
             (0..8).map(|i| format!("Asset {i}")).collect::<Vec<_>>()
         );
         assert!(owner.try_recv().is_none());
-        assert!(standby.try_recv().is_none());
+
+        // A normal launch while the owner is alive is forwarded too; there is
+        // no second full window to take over the endpoint.
+        let normal = Args::try_parse_from(["myterm"]).unwrap();
+        assert!(matches!(
+            Instance::start_at(&name, &normal).unwrap(),
+            Launch::Forwarded
+        ));
         drop(owner);
-        // Wait for the already-open manual window to acquire ownership.
+
+        // Once the owner has gone, the endpoint is free for a fresh window.
         let deadline = std::time::Instant::now() + HANDOFF_TIMEOUT;
-        loop {
-            let _guard = standby._runtime.enter();
-            if ClientOptions::new().open(&name).is_ok() {
-                break;
+        let reopened = loop {
+            match Instance::start_at(&name, &ordinary).unwrap() {
+                Launch::Window(Some(instance)) => break instance,
+                Launch::Window(None) | Launch::Forwarded => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        };
         let args = Args::try_parse_from(["myterm", "--jumpserver", "--host=gateway"]).unwrap();
         assert!(matches!(
             Instance::start_at(&name, &args).unwrap(),
             Launch::Forwarded
         ));
-        assert!(standby
+        assert!(reopened
             .requests
             .recv_timeout(HANDOFF_TIMEOUT)
             .unwrap()
