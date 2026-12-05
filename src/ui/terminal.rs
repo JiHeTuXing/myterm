@@ -88,6 +88,18 @@ pub struct State {
     /// does" without knowing how the id is derived.
     pub focused_id: Option<egui::Id>,
     ime: Composition,
+    /// The last spot sent to the IME server, and whether a composition was
+    /// active on the previous frame.
+    ///
+    /// Every new spot is a synchronous `XSetICValues` to fcitx with no
+    /// deadline. Typing a Latin character moves the terminal cursor, and the
+    /// old code sent the new spot on every move, so a half-dead fcitx froze the
+    /// UI one keypress after it stopped answering. The spot only matters while
+    /// a composition (candidate window) is up, so hold it steady otherwise and
+    /// refresh it when a composition starts or ends. The IME context itself is
+    /// still kept alive every frame.
+    ime_spot: Option<Rect>,
+    ime_composing: bool,
     /// Expected glyph advances, kept so that every cell can be dropped back
     /// onto its own column.
     guesses: Guesses,
@@ -155,6 +167,8 @@ impl Default for State {
             connected_focus: false,
             focused_id: None,
             ime: Composition::default(),
+            ime_spot: None,
+            ime_composing: false,
             guesses: Guesses::default(),
             line: String::new(),
             line_origin: None,
@@ -1189,6 +1203,8 @@ pub fn show(
     st.focused_id = Some(response.id);
     if !focused || response.gained_focus() {
         st.ime = Composition::default();
+        st.ime_spot = None;
+        st.ime_composing = false;
     }
     // The cells live inside a rounded well: the padding keeps the first column
     // off the border and the radius keeps the corner from cutting glyphs.
@@ -1468,7 +1484,15 @@ pub fn show(
             );
         }
         if focused && ui.memory(|mem| mem.owns_ime_events(response.id)) {
-            ime_output(ui, cells, term.cursor(), style, &st.ime);
+            ime_output(
+                ui,
+                cells,
+                term.cursor(),
+                style,
+                &st.ime,
+                &mut st.ime_spot,
+                &mut st.ime_composing,
+            );
         }
         if focused {
             // Whether the caret sits on a plain shell prompt. Asked while the
@@ -1610,12 +1634,23 @@ fn suggestions(
     }
 }
 
+/// Whether this frame should send a new IME spot.
+///
+/// Sending one is a synchronous `XSetICValues`; typing a Latin character moves
+/// the terminal cursor but must not turn into one XIM round trip. Only the
+/// first focus, a running composition, and the frame it ends need a new spot.
+fn ime_spot_needs_sending(spot: Option<Rect>, composing: bool, was_composing: bool) -> bool {
+    spot.is_none() || composing || was_composing
+}
+
 fn ime_output(
     ui: &Ui,
     cells: Rect,
     (row, col): (u16, u16),
     style: &Style<'_>,
     composition: &Composition,
+    spot: &mut Option<Rect>,
+    was_composing: &mut bool,
 ) {
     let cell = style.grid.cell;
     let origin = Pos2::new(
@@ -1679,6 +1714,15 @@ fn ime_output(
         );
         painter.galley(at, galley, rgb(style.palette.foreground));
     }
+    let composing = !composition.text.is_empty();
+    // A new spot is only needed when the candidate window is (or was) up, and
+    // when the terminal has just gained focus. Send one on the transition and
+    // keep the old one while ordinary typing moves the cursor.
+    if ime_spot_needs_sending(*spot, composing, *was_composing) {
+        *spot = Some(cursor);
+    }
+    *was_composing = composing;
+    let reported = spot.unwrap_or(cursor);
     let to_global = ui
         .ctx()
         .layer_transform_to_global(ui.layer_id())
@@ -1689,8 +1733,8 @@ fn ime_output(
             // egui-winit 0.36 forwards `rect`, not `cursor_rect`, to winit.
             // Sending the entire terminal made Windows exclude the whole
             // screen when positioning IME UI on every keyboard event.
-            rect: to_global * cursor,
-            cursor_rect: to_global * cursor,
+            rect: to_global * reported,
+            cursor_rect: to_global * reported,
             should_interrupt_composition: false,
         });
     });
@@ -3060,6 +3104,18 @@ mod tests {
             ctx.memory(|mem| mem.focused()),
             Some(egui::Id::new("other-input"))
         );
+    }
+
+    #[test]
+    fn a_plain_keystroke_does_not_send_a_new_ime_spot() {
+        // `XSetICValues` has no deadline. Moving the spot for a Latin
+        // keystroke turned every character into a round trip to fcitx, and a
+        // stopped fcitx froze the window one key after it stopped answering.
+        let spot = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 16.0)));
+        assert!(!ime_spot_needs_sending(spot, false, false));
+        assert!(ime_spot_needs_sending(None, false, false));
+        assert!(ime_spot_needs_sending(spot, true, false));
+        assert!(ime_spot_needs_sending(spot, false, true));
     }
 
     #[test]
