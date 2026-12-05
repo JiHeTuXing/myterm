@@ -8886,6 +8886,39 @@ mod tests {
         assert!(app.tabs[0].panes[0].probe_fallback_osc7);
     }
 
+    /// An answer that arrives on a later frame must be read even though the
+    /// forced probe that started it already cleared `force_probe`. The old
+    /// tick only called the poll while `force_probe` was set, so the receiver
+    /// kept the answer and the browser stayed on the previous directory.
+    #[test]
+    fn an_in_flight_probe_answer_is_read_without_force() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Some("/tmp".to_string())).unwrap();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        app.tabs[0].panes[0].force_probe = false;
+
+        app.follow_cwd_tick(0);
+
+        assert_eq!(
+            app.tabs[0].panes[0].probed_cwd.as_deref(),
+            Some("/tmp"),
+            "the probe answer was never read"
+        );
+        assert!(
+            app.tabs[0].panes[0].probe_rx.is_none(),
+            "the consumed receiver must not stay in flight"
+        );
+    }
+
     /// Follow-the-terminal is a setting, not a per-pane flag: turning it on in
     /// one tab records it, so the next tab and the next run start following.
     #[test]
