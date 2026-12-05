@@ -1708,8 +1708,11 @@ fn capture_main_thread_stack() -> Option<Vec<usize>> {
 mod tests {
     use super::*;
 
-    /// `MYTERM_HOME` is process-wide; the report tests must not interleave.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// `MYTERM_HOME` is process-wide; the report tests must not interleave,
+    /// and the recovery tests write through the same variable.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner())
+    }
 
     /// The counter only ever moves forward, and the watcher sees every frame.
     #[test]
@@ -2120,7 +2123,7 @@ mod tests {
     /// is the only place that can say why nothing happened.
     #[test]
     fn a_refused_restart_is_explained_in_the_report() {
-        let _env = ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: this test owns the variable for its duration.
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
@@ -2146,7 +2149,7 @@ mod tests {
     /// a test run does not write into the user's data directory.
     #[test]
     fn the_report_directory_follows_myterm_home() {
-        let _env = ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: this test is the only one touching this variable, and the
         // default test harness runs it on its own thread.
@@ -2173,7 +2176,7 @@ mod tests {
 
     #[test]
     fn a_startup_report_says_it_is_the_first_frame() {
-        let _env = ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
         let report = write_report_with(
@@ -2193,7 +2196,7 @@ mod tests {
 
     #[test]
     fn a_requested_dump_says_so_and_does_not_claim_a_stall() {
-        let _env = ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
         let report = write_report_with(

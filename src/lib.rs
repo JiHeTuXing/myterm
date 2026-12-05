@@ -35,6 +35,14 @@ pub mod util;
 pub mod watchdog;
 mod vault;
 
+/// Serialises tests that rewrite process-wide environment variables.
+///
+/// `MYTERM_HOME` is read by both the watchdog and the recovery layer; a test
+/// in one module must not overwrite the sandbox of a test in the other while
+/// it is writing a report.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Things every binary and UI module needs.
 pub mod prelude {
     pub use crate::config::{Config, Protocol, Session, Store};

@@ -608,11 +608,10 @@ mod tests {
 
     /// `MYTERM_HOME` is process-wide, so tests that set it must not run at the
     /// same time: the harness runs them on separate threads by default, and
-    /// two sandboxes then interleave into one directory.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// two sandboxes then interleave into one directory. The lock is shared
+    /// with the watchdog tests, which write reports through the same variable.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV.lock().unwrap_or_else(|err| err.into_inner())
+        crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// A healthy event loop is never a stall, no matter how long the counter
