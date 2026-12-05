@@ -990,7 +990,10 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize>
         .inner_margin(2);
     let mut picked = None;
     track.show(ui, |ui| {
-        ui.horizontal(|ui| {
+        // Four Chinese labels do not fit a narrow settings pane in one line.
+        // Wrapping keeps the control inside its frame instead of painting the
+        // last choice over the border.
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (index, label) in labels.iter().enumerate() {
                 if ui.selectable_label(index == selected, *label).clicked() {

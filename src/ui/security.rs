@@ -211,6 +211,13 @@ fn security_note(ui: &mut Ui) {
             .small()
             .color(theme::tones(ui).3),
     );
+    ui.label(
+        RichText::new(tl!(
+            "Command history is stored separately and is not covered by this password."
+        ))
+        .small()
+        .color(theme::tones(ui).3),
+    );
 }
 
 fn encryption_switch(ui: &mut Ui, enabled: &mut bool) {
