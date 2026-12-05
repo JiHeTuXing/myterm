@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(session.protocol, Protocol::Sftp);
         assert_eq!(session.port, 2222);
         assert_eq!(session.username, "JMS-token@domain");
-        assert_eq!(session.password, "-token+/=\"&");
+        assert_eq!(session.password.as_str(), "-token+/=\"&");
         assert!(session.jumpserver);
         assert!(!session.use_agent);
         assert!(!session.auto_tunnels);
