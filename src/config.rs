@@ -1975,10 +1975,10 @@ mod vault_tests {
 name = "kylin"
 folder = ""
 protocol = "ssh"
-host = "203.0.113.10"
+host = "192.0.2.10"
 port = 22
 username = "root"
-password = "REDACTED-SECRET"
+password = "test-password"
 save_password = true
 private_key = ""
 use_agent = false
@@ -2019,7 +2019,7 @@ scp_direction = "download"
         layout.id = resolved.id.clone();
         assert_eq!(
             store.saved_password(&layout).as_deref(),
-            Some("REDACTED-SECRET"),
+            Some("test-password"),
             "an upgraded launch must not ask for this password"
         );
     }
@@ -2119,12 +2119,14 @@ scp_direction = "download"
     /// would name a directory that does not exist.
     #[test]
     fn the_settings_path_is_shown_from_the_home_directory() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner());
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .ok();
+        let dir = store_dir();
         let shown = store_dir_display();
         if let Some(home) = home {
-            if store_dir().starts_with(&home) {
+            if dir.starts_with(&home) {
                 assert!(
                     shown.starts_with("~/"),
                     "a home path should be shortened: {shown}"
@@ -2132,8 +2134,10 @@ scp_direction = "download"
                 assert!(!shown.contains(&home), "the home directory leaked: {shown}");
             }
         }
-        // Whatever the shape, it names the settings directory.
-        assert!(shown.ends_with(APP_NAME) || shown == "~", "{shown}");
+        // Whatever the shape, it names the settings directory. It is not always
+        // `myterm`: a test or an operator can point MYTERM_HOME elsewhere.
+        let leaf = dir.file_name().and_then(|name| name.to_str()).unwrap_or(APP_NAME);
+        assert!(shown.ends_with(leaf) || shown == "~", "{shown}");
     }
 
     #[test]

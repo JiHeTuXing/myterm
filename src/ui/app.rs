@@ -469,9 +469,15 @@ impl Tab {
             shift(&mut node.second);
         }
         shift(&mut self.root);
-        // Focus what took the closed view's place in the list: its neighbour
-        // to the left, or the first view when it was the leftmost one.
-        self.focused = index.saturating_sub(1).min(self.panes.len() - 1);
+        // Closing a view that did not have the keyboard must leave the
+        // keyboard where it was; the neighbour rule is only for the view that
+        // was actually focused.
+        let was_focused = self.focused;
+        self.focused = match was_focused.cmp(&index) {
+            std::cmp::Ordering::Less => was_focused,
+            std::cmp::Ordering::Greater => was_focused - 1,
+            std::cmp::Ordering::Equal => index.saturating_sub(1).min(self.panes.len() - 1),
+        };
         // With one view left there is nothing to broadcast to.
         if self.panes.len() < 2 {
             self.broadcast = false;
@@ -913,8 +919,11 @@ impl App {
                 }
             }
         }
-        crate::watchdog::record_startup_facts();
+        // Publish the layout before the synchronous X diagnostics below. If
+        // those hang, the watchdog's recovery file must already contain the
+        // tabs it is about to replace.
         app.publish_recovery();
+        crate::watchdog::record_startup_facts();
         cc.egui_ctx.request_repaint();
         app
     }
@@ -1201,6 +1210,25 @@ impl App {
         // `logic` runs before `ui`, so the list was still there when the
         // browser looked at it.
         ctx.input_mut(|i| i.raw.dropped_files.clear());
+        // A fresh dock starts at "/", which is usually not writable. A drop on
+        // the terminal means "here", so seed it from the focused shell before
+        // the upload is queued.
+        let shell_cwd = {
+            let pane = tab.panes.get(tab.focused).or_else(|| tab.panes.first());
+            pane.and_then(|pane| {
+                pane.emu
+                    .lock()
+                    .unwrap()
+                    .cwd
+                    .clone()
+                    .or_else(|| pane.probed_cwd.clone())
+            })
+        };
+        if let Some(cwd) = shell_cwd {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.seed_remote_path(cwd);
+            }
+        }
         let count = dropped.len();
         for path in dropped {
             if let Some(browser) = tab.browser.as_mut() {
@@ -1234,7 +1262,13 @@ impl App {
                 // filled - and a local tab never fills one.
                 if matches!(tab.session.protocol, Protocol::Local) {
                     local.push((index, pane));
-                } else if tab.conn.lock().unwrap().is_some() {
+                } else if tab.conn.lock().unwrap().is_some()
+                    || tab.connect_error.lock().unwrap().is_some()
+                {
+                    // A split made while the handshake was running has no
+                    // connection to ride on yet. It still has to hear about a
+                    // failed handshake; otherwise it stays "connecting" for
+                    // ever. `start_pane` turns the stored error into Failed.
                     pending.push((index, pane));
                 }
             }
@@ -1533,10 +1567,27 @@ impl App {
                 continue;
             };
             let (index, tab) = tab;
-            if !was_live || !tab.session.protocol.is_remote() {
+            if !was_live {
                 continue;
             }
-            if tab.session.password.is_empty() {
+            if tab.session.protocol == Protocol::Local {
+                let focused = tab.focused;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    for pane in &mut tab.panes {
+                        pane.wants_shell = true;
+                    }
+                }
+                self.start_local_pane(index, focused);
+                notice.attempted += 1;
+                continue;
+            }
+            if !tab.session.protocol.is_remote() {
+                continue;
+            }
+            if tab.session.password.is_empty()
+                && tab.session.private_key.is_empty()
+                && !tab.session.use_agent
+            {
                 notice.no_password += 1;
             } else if self.restart_tab_with(index, false) {
                 notice.attempted += 1;
@@ -1595,6 +1646,7 @@ impl App {
     /// is worse than not reconnecting at all.
     fn restore(&mut self, state: crate::session_state::WindowState) -> Vec<Option<usize>> {
         let mut landed = Vec::new();
+        let wanted_active = state.active;
         for tab_state in state.tabs {
             // A remote tab with no host cannot be connected, so restoring it
             // only brings back something that reads "restored from the previous
@@ -1678,7 +1730,17 @@ impl App {
             }
         }
         if !self.tabs.is_empty() {
-            self.active = state.active.min(self.tabs.len() - 1);
+            // Resolve the saved active tab through the landing table: a dropped
+            // hostless tab before it would otherwise shift the keyboard onto
+            // the next tab, not the one the user was looking at.
+            let active = landed
+                .get(wanted_active)
+                .copied()
+                .flatten()
+                .or_else(|| landed.iter().flatten().copied().next())
+                .unwrap_or(0)
+                .min(self.tabs.len() - 1);
+            self.active = active;
             self.tabs[self.active].pane_mut().view.want_focus = true;
         }
         landed
@@ -2742,6 +2804,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Count UI-thread progress even when eframe skips drawing a frame.
         self.heartbeat.beat();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            crate::watchdog::request_exit();
+        }
         // Everything that starts a transfer spawns onto the runtime, and a drop
         // handled here is one of them: `take_dropped_files` queues an upload
         // the moment a file lands on the window. Tokio panics outside a runtime
@@ -2761,30 +2826,21 @@ impl eframe::App for App {
         self.pump_panes();
         self.take_dropped_files(ctx);
         self.tick_lock(ctx);
+        // Worker answers are not tied to a painted dock. A hidden browser, a
+        // tab that is not on screen, or a drop that arrived in `logic` still
+        // has to finish; poll every browser here and keep a frame scheduled
+        // while something is in flight.
+        let queue = self.queue.clone();
+        for tab in &mut self.tabs {
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.poll_background(&queue);
+            }
+        }
+        if self.background_work() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if self.queue.active() > 0 && !self.show_transfers {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-        // The same for a docked browser's own transfers: the frame that notices
-        // a finished upload is the one that re-reads the folder, so without a
-        // repaint while one is in flight the new file did not appear until the
-        // user clicked something.
-        if self.tabs.iter().any(|tab| {
-            tab.browser
-                .as_ref()
-                .is_some_and(Browser::has_active_jobs)
-        }) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
-        // A native dialog answers on a worker thread. Nothing else asks for a
-        // frame while it is open, so without this the answer sat unread until
-        // the next click - the download looked like it had done nothing.
-        if self.tabs.iter().any(|tab| {
-            tab.browser
-                .as_ref()
-                .is_some_and(Browser::waiting_for_dialog)
-        }) || self.saving_log.is_some()
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
         // A session that is supposed to be running is worth another look even
         // while nobody types: a peer that dies outright can leave the shell
@@ -2815,10 +2871,17 @@ impl eframe::App for App {
         // `from_gray(148)`, egui's untouched default, beside a correctly
         // themed dialog. Panels inherit a style from their parent `Ui`, so
         // setting it here reaches every one of them.
-        ui.set_style(theme::style_for(
+        let style = theme::style_for(
             self.store.config.theme,
             self.store.config.font_size,
-        ));
+        );
+        // The root `Ui` covers the panels; dialogs are `Window`s drawn on the
+        // `Context` and otherwise keep egui's default dark scroll bars and
+        // widget colours beside a light window (the black scrollbar in
+        // Settings). Set both.
+        ui.set_style(style.clone());
+        ctx.set_style_of(egui::Theme::Dark, style.clone());
+        ctx.set_style_of(egui::Theme::Light, style);
 
         self.poll_export_dialog();
         self.sync_config(&ctx);
@@ -3013,9 +3076,20 @@ impl eframe::App for App {
         // modal already swallows input; drawing it here means the session
         // underneath cannot be read either.
         self.lock_screen(&ctx);
+        // A worker started by a click in this frame will not be polled by
+        // `logic` again unless something asks for another frame. Schedule one
+        // here as well; `logic` covers workers started outside `ui`.
+        if self.background_work() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        crate::watchdog::mark_first_drawn();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop the watchdog before the synchronous saves below. A slow fsync on
+        // a network home must not make the watcher exec `--recover` and reopen
+        // the window the user just closed.
+        crate::watchdog::request_exit();
         // A quit from inside focus mode would otherwise persist the hidden
         // panels, and the next launch would start with everything gone.
         if self.focus_saved.is_some() {
@@ -3145,6 +3219,24 @@ struct SavingLog {
     body: Option<Result<String, String>>,
     rx: std::sync::mpsc::Receiver<Result<String, String>>,
     pending: crate::ui::file_dialog::Pending,
+    /// The dialog answer, kept while the buffer worker is still busy. Polling
+    /// the dialog only when the body was ready meant a cancel waited for the
+    /// whole walk.
+    answer: Option<crate::ui::file_dialog::Answer>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The file write runs on a worker too; a large log on a dead mount must
+    /// not freeze the frame anymore than the buffer walk did.
+    writer: Option<std::sync::mpsc::Receiver<(String, Result<(), String>)>>,
+}
+
+impl Drop for SavingLog {
+    fn drop(&mut self) {
+        // Cancelled dialog, closed tab or a second export: stop walking the
+        // scrollback. Without this the worker kept taking the emulator lock in
+        // 256-row chunks for a file nobody would ever write.
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The screen-lock prompt: what has been typed, and whether it was refused.
@@ -3285,6 +3377,20 @@ fn tab_number(key: egui::Key) -> Option<Shortcut> {
 }
 
 impl App {
+    /// Whether a worker or transfer still has an answer to deliver.
+    ///
+    /// Browser dialogs, local reads, drop checks and transfers all finish on
+    /// another thread. Both `logic` and `ui` must keep a frame scheduled, or
+    /// the answer waits for the next click.
+    fn background_work(&self) -> bool {
+        self.saving_log.is_some()
+            || self.tabs.iter().any(|tab| {
+                tab.browser
+                    .as_ref()
+                    .is_some_and(Browser::has_pending_work)
+            })
+    }
+
     fn poll_prompts(&mut self) {
         if self.pending.is_some() {
             return;
@@ -3315,6 +3421,7 @@ impl App {
         // Read before the loop borrows `self.tabs`: focus mode hides the panels
         // on purpose, and the reopen below must not fight it.
         let focusing = self.focus_saved.is_some();
+        let runtime = self.runtime.clone();
         let mut password_landed = false;
         for tab in &mut self.tabs {
             let slot = tab.conn.lock().unwrap().clone();
@@ -3354,6 +3461,18 @@ impl App {
             }
             if !lost {
                 continue;
+            }
+            // The transport is gone. Take it out of the slot so the Connect
+            // card can appear and a split cannot open a shell on the corpse;
+            // ask the actor to hang up, and drop the remote listing/dialog
+            // state that belonged to it.
+            if let Some(dead) = tab.conn.lock().unwrap().take() {
+                let _ = runtime.spawn(async move {
+                    dead.close().await;
+                });
+            }
+            if let Some(browser) = tab.browser.as_mut() {
+                browser.reset_after_reconnect();
             }
             for pane in &mut tab.panes {
                 let mut status = pane.status.lock().unwrap();
@@ -3553,6 +3672,7 @@ impl App {
         if quit {
             // A clean quit: the layout and the saved sessions are written on
             // the way out, exactly as the window's own close button does.
+            crate::watchdog::request_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -3850,6 +3970,9 @@ impl App {
         }
         tab.monitor.stop();
         tab.monitor = Monitor::new();
+        if let Some(browser) = tab.browser.as_mut() {
+            browser.reset_after_reconnect();
+        }
         *tab.connect_error.lock().unwrap() = None;
         // A tab whose password came from the layout - which is to say, never -
         // or which was restored before the saved sessions were unlocked, picks
@@ -3955,7 +4078,7 @@ impl App {
     /// Grow or shrink the terminal font by one point, within sane limits.
     fn zoom_font(&mut self, delta: i32) {
         let size = self.store.config.font_size + delta as f32;
-        self.store.config.font_size = size.clamp(8.0, 40.0);
+        self.store.config.font_size = size.clamp(8.0, 32.0);
         self.dirty = true;
     }
 
@@ -3983,6 +4106,8 @@ impl App {
         // held `emu` for the whole walk, stopping the SSH reader as well. The
         // text is captured at click time, as before.
         let emu = std::sync::Arc::clone(&pane.emu);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("myterm-export".into())
@@ -3990,13 +4115,29 @@ impl App {
                 let mut out = String::new();
                 let mut cursor = None;
                 loop {
-                    let chunk = match emu.lock() {
-                        Ok(mut emu) => emu.export_chunk(&mut cursor, 256),
+                    if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let (chunk, stale) = match emu.lock() {
+                        Ok(mut emu) => {
+                            let chunk = emu.export_chunk(&mut cursor, 256);
+                            let stale = cursor
+                                .as_ref()
+                                .is_some_and(|cursor| emu.export_stale(cursor));
+                            (chunk, stale)
+                        }
                         Err(_) => {
                             let _ = tx.send(Err(t!("The terminal buffer is unavailable").to_string()));
                             return;
                         }
                     };
+                    if stale {
+                        let _ = tx.send(Err(t!(
+                            "Terminal output changed during export; try again"
+                        )
+                        .to_string()));
+                        return;
+                    }
                     out.push_str(&chunk.0);
                     if chunk.1 {
                         let _ = tx.send(Ok(out));
@@ -4024,6 +4165,9 @@ impl App {
                     extension: "log",
                 },
             ),
+            answer: None,
+            cancel,
+            writer: None,
         });
     }
 
@@ -4033,6 +4177,50 @@ impl App {
         let Some(mut saving) = self.saving_log.take() else {
             return;
         };
+        if saving.writer.is_some() {
+            let received = saving
+                .writer
+                .as_ref()
+                .expect("checked above")
+                .try_recv();
+            match received {
+                Ok((path, Ok(()))) => {
+                    self.notice = Some((
+                        t!("Saved {0}", path).to_string(),
+                        std::time::Instant::now(),
+                    ));
+                    return;
+                }
+                Ok((path, Err(err))) => {
+                    self.notice = Some((
+                        t!("Could not write {0}: {1}", path, err).to_string(),
+                        std::time::Instant::now(),
+                    ));
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.saving_log = Some(saving);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.notice = Some((
+                        t!("The terminal buffer is unavailable").to_string(),
+                        std::time::Instant::now(),
+                    ));
+                    return;
+                }
+            }
+        }
+        if saving.answer.is_none() {
+            saving.answer = saving.pending.poll();
+        }
+        if matches!(saving.answer, Some(crate::ui::file_dialog::Answer::Save(_))) {
+            // Wait for the buffer worker while keeping the answer.
+        } else if saving.answer.is_some() {
+            // Cancelled (or an answer that is not a save path): drop the
+            // SavingLog, which sets the worker's cancel flag.
+            return;
+        }
         if saving.body.is_none() {
             match saving.rx.try_recv() {
                 Ok(body) => saving.body = Some(body),
@@ -4056,29 +4244,33 @@ impl App {
                 return;
             }
         };
-        match saving.pending.poll() {
-            None => {
-                saving.body = Some(Ok(body));
-                self.saving_log = Some(saving);
-            }
-            Some(crate::ui::file_dialog::Answer::Save(path)) => {
-                match std::fs::write(&path, body.as_bytes()) {
-                    Ok(()) => {
-                        self.notice = Some((
-                            t!("Saved {0}", path.display().to_string()).to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    }
-                    Err(err) => {
-                        self.notice = Some((
-                            t!("Could not write {0}: {1}", path.display().to_string(), err.to_string())
-                                .to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    }
-                }
-            }
-            Some(_) => {}
+        let Some(crate::ui::file_dialog::Answer::Save(path)) = saving.answer.take() else {
+            // The buffer finished before the dialog; wait for its answer.
+            saving.body = Some(Ok(body));
+            self.saving_log = Some(saving);
+            return;
+        };
+        let target = path.display().to_string();
+        let write_path = path.clone();
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("myterm-export-write".into())
+            .spawn(move || {
+                // Atomic write: a cancelled/failed export must not truncate an
+                // existing log.
+                let result = crate::config::atomic_write(&write_path, body.as_bytes())
+                    .map_err(|err| err.to_string());
+                let _ = write_tx.send((target, result));
+            });
+        if let Err(err) = spawned {
+            self.notice = Some((
+                t!("Could not write {0}: {1}", path.display().to_string(), err.to_string())
+                    .to_string(),
+                std::time::Instant::now(),
+            ));
+        } else {
+            saving.writer = Some(write_rx);
+            self.saving_log = Some(saving);
         }
     }
 
@@ -4151,12 +4343,15 @@ impl App {
 
     /// Paste the clipboard into one tab's focused view.
     fn paste_into(&mut self, index: usize) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         let Some(text) = term_widget::clipboard_text() else {
             return;
         };
+        // This path sends bytes directly, not `Event::Paste`; mark the line so
+        // a token pasted into a command is not filed in plaintext history.
+        tab.pane_mut().view.note_paste();
         let state = tab.emu.lock().unwrap().state();
         let bytes = crate::terminal::InputEncoder(state).paste(&text);
         if let Some(backend) = tab.backend.lock().unwrap().as_ref() {
@@ -4380,6 +4575,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 if actions.close {
+                    crate::watchdog::request_exit();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 ui.advance_cursor_after_rect(bar);
@@ -5316,16 +5512,16 @@ impl App {
         // removed the only way back and the panel stayed gone until the next
         // launch. This row is drawn before the panels and is never hidden.
         ui.horizontal(|ui| {
-            // The session list's switch, in every layout: a side tab strip,
-            // a hidden list, the welcome screen with no tabs at all.
+            // The session list's switch lives in the sidebar header while the
+            // list is visible. Only draw the fallback switch here when the
+            // sidebar is hidden; otherwise there are two controls for one
+            // action, and on a right-docked list this one sits on the far left
+            // of the window - the placement the original report called out.
             let sessions = self.sidebar_visible();
-            if theme::ghost(ui, "\u{2261}")
-                .on_hover_text(if sessions {
-                    t!("Hide the session list")
-                } else {
-                    t!("Show the session list")
-                })
-                .clicked()
+            if !sessions
+                && theme::ghost(ui, "\u{2261}")
+                    .on_hover_text(t!("Show the session list"))
+                    .clicked()
             {
                 self.toggle_sidebar();
             }
@@ -5834,6 +6030,9 @@ impl App {
         // is still drawing.
         if zoom_request != 0 {
             self.zoom_font(zoom_request);
+            // The grid was already painted at the old size this frame; without
+            // a repaint the new font is not visible until another event.
+            ui.ctx().request_repaint();
         }
         if out.restart {
             // The notice is per view, the restart is per tab: a sibling that is
@@ -6212,9 +6411,10 @@ impl App {
                 return;
             };
             self.tabs[index].panes[pane].probe_rx = None;
-            if answer.is_some() {
-                self.tabs[index].panes[pane].probed_cwd = answer;
-            }
+            // An answer of `None` is also an answer: the server declined to
+            // confirm a directory. Keeping the old `/a` left follow on a path
+            // the shell had left.
+            self.tabs[index].panes[pane].probed_cwd = answer;
             return;
         }
         let now = std::time::Instant::now();
@@ -8658,6 +8858,40 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// The shortcut filter must not eat an Alt chord it did not bind. Alt+B
+    /// and Alt+F are readline word motions; the terminal has to see both the
+    /// key and its Text event.
+    #[test]
+    fn an_unbound_alt_chord_is_left_for_the_shell() {
+        use egui::Event;
+        let (app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        ctx.begin_pass(egui::RawInput {
+            events: vec![
+                Event::Key {
+                    key: egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: alt,
+                },
+                Event::Text("b".into()),
+            ],
+            ..Default::default()
+        });
+        let taken = app.take_shortcuts(&ctx);
+        assert!(taken.is_empty(), "Alt+B is not a myterm shortcut");
+        let left = ctx.input(|i| i.events.clone());
+        assert!(left.iter().any(|event| matches!(event, Event::Key { key: egui::Key::B, .. })));
+        assert!(left.iter().any(|event| matches!(event, Event::Text(text) if text == "b")));
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+    }
+
     /// The `ssh` line a tab copies must reach the same host as the session
     /// without carrying the password or the key's contents along.
     #[test]
@@ -8832,23 +9066,23 @@ mod tests {
 
         let mut saved = app.store.config.new_session(Protocol::Ssh);
         saved.name = "prod".into();
-        saved.host = "203.0.113.10".into();
+        saved.host = "192.0.2.10".into();
         saved.username = "root".into();
         assert!(saved.password.is_empty(), "the bookmark starts without one");
         app.store.sessions.push(saved);
 
         let wanted = app.store.sessions[0].clone();
-        app.remember_password(&wanted, "REDACTED-SECRET");
+        app.remember_password(&wanted, "test-password");
 
         assert_eq!(
-            app.store.sessions[0].password, "REDACTED-SECRET",
+            app.store.sessions[0].password, "test-password",
             "the bookmark has to hold the password that worked"
         );
         assert!(app.dirty, "and the file has to be written");
 
         // What was stored is what a later connect looks up.
         let want = app.store.sessions[0].clone();
-        assert_eq!(app.store.saved_password(&want).as_deref(), Some("REDACTED-SECRET"));
+        assert_eq!(app.store.saved_password(&want).as_deref(), Some("test-password"));
     }
 
     /// A password saved for one bookmark is not found for another.
@@ -8939,14 +9173,14 @@ mod tests {
         let uid = app.tabs[index].panes[0].uid;
 
         // Round one: the account password.
-        app.hold_password(uid, wanted.clone(), "REDACTED-SECRET".into());
+        app.hold_password(uid, wanted.clone(), "test-password".into());
         // Round two: a one-time code, for the same connection.
         app.hold_password(uid, wanted.clone(), "918273".into());
 
         let held = app.pending_password.as_ref().expect("a secret is held");
         assert_eq!(held.0, uid);
         assert_eq!(
-            held.2, "REDACTED-SECRET",
+            held.2, "test-password",
             "the second factor overwrote the account password"
         );
     }
@@ -9257,8 +9491,8 @@ mod tests {
         assert!(app.store.sessions.is_empty());
         let mut session = app.store.config.new_session(Protocol::Ssh);
         session.name = "kylin".into();
-        session.host = "203.0.113.10".into();
-        session.password = "REDACTED-SECRET".into();
+        session.host = "192.0.2.10".into();
+        session.password = "test-password".into();
         app.store.sessions.push(session);
         assert_eq!(app.store.sessions.len(), 1);
         assert!(app.store.sessions_writable(), "a fresh store is writable");

@@ -93,6 +93,28 @@ impl Class {
         matches!(self, Class::EventLoop)
     }
 
+    /// Whether a blocked syscall is the kind a restart can actually clear.
+    ///
+    /// `fsync`/`read`/`openat` on a sick disk are storage waits; replacing the
+    /// process loses every session and comes back to the same disk. The
+    /// graphics/lock waits (`futex`, DRM `ioctl`) are the ones a fresh process
+    /// can escape.
+    pub(crate) fn can_restart_after_block(self) -> bool {
+        let Class::Blocked { syscall } = self else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            syscall == libc::SYS_futex as i64
+                || syscall == libc::SYS_ioctl as i64
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = syscall;
+            false
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Class::EventLoop => "event loop",
@@ -155,19 +177,40 @@ pub fn decide(
                 Decision::Report
             }
         }
-        // Waiting on something that is not the X connection: cutting the
-        // socket would fix nothing. A short block is a lock, a portal call or
-        // a dead peer and may still finish; one that has lasted past the
-        // longer grace period gets one process restart, because otherwise a
-        // Mesa fence or a futex is a permanent freeze too.
-        Class::Blocked { .. } => {
-            if auto && stalled >= BLOCKED_RESTART_AFTER && !loop_guard {
+        // Waiting on a descriptor that is not this process's X socket. It may
+        // be the input method, a DRI fence or a fifo. Cutting the X socket
+        // cannot help, but after the longer grace period a process restart is
+        // the only way out - provided a fresh X probe says the server itself
+        // is alive. An unconfirmed wait used to be report-only, which left a
+        // runtime XIM wait frozen for ever.
+        Class::WaitingOnX {
+            confirmed: false, ..
+        } => {
+            if auto
+                && stalled >= BLOCKED_RESTART_AFTER
+                && probe == Some(true)
+                && !loop_guard
+            {
                 Decision::Restart
             } else {
                 Decision::Report
             }
         }
-        Class::WaitingOnX { .. } | Class::Busy | Class::Unknown => Decision::Report,
+        // `Blocked` (futex, Mesa swap_buffers, a dead pipe) gets the same
+        // treatment, also only when the X server still answers new clients.
+        Class::Blocked { .. } => {
+            if class.can_restart_after_block()
+                && auto
+                && stalled >= BLOCKED_RESTART_AFTER
+                && probe == Some(true)
+                && !loop_guard
+            {
+                Decision::Restart
+            } else {
+                Decision::Report
+            }
+        }
+        Class::Busy | Class::Unknown => Decision::Report,
         Class::EventLoop => Decision::Nothing,
     }
 }
@@ -235,6 +278,27 @@ pub fn recover_path() -> std::path::PathBuf {
     store_dir().join(RECOVER_FILE)
 }
 
+/// Where `myterm --dump-state` leaves its request.
+///
+/// A file instead of a signal: an older myterm has no SIGUSR1 handler, and a
+/// recycled pid can belong to any process; a signal would kill it. The watch
+/// loop and the startup guard poll this file.
+pub fn dump_request_path() -> std::path::PathBuf {
+    store_dir().join("dump.request")
+}
+
+/// Ask the instance with `pid` for a state dump.
+pub fn request_dump(pid: u32) -> std::io::Result<std::path::PathBuf> {
+    let path = dump_request_path();
+    // The timestamp lets a target ignore a request left behind by a process
+    // that died before it could handle it. Without it, a future process that
+    // reused the pid could write a report nobody asked for.
+    let body = format!("{pid}\n{}\n", now_secs());
+    crate::config::atomic_write(&path, body.as_bytes())
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    Ok(path)
+}
+
 /// Whether a `--recover` launch has a file to consume.
 pub fn has_recover_file() -> bool {
     recover_path().is_file()
@@ -278,7 +342,12 @@ pub fn write_recovery_file(report: Option<&std::path::Path>) -> std::io::Result<
     let file = RecoveryFile {
         at,
         report: report.map(|path| path.display().to_string()),
-        safe_mode: true,
+        // An automatic restart does not decide that XIM is broken: the
+        // replacement probes it before winit reads XMODIFIERS. Forcing safe
+        // mode here disabled Chinese input after every X stall, including
+        // stalls that had nothing to do with the input method. The field stays
+        // for old recovery files and for an explicit `--safe-mode` retry.
+        safe_mode: false,
         active: snapshot.state.active,
         tabs,
     };
@@ -291,8 +360,13 @@ pub fn write_recovery_file(report: Option<&std::path::Path>) -> std::io::Result<
 /// Read and remove the recovery file, so a second restart does not replay it.
 pub fn take_recovery_file() -> Option<RecoveryFile> {
     let path = recover_path();
-    let data = std::fs::read(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
+    // Claim the file with a rename before reading it. Two recovery launches
+    // used to read the same file before either removed it and both restored
+    // the layout; a rename is atomic, so only one can win.
+    let claim = path.with_file_name(format!("recover.take-{}", std::process::id()));
+    std::fs::rename(&path, &claim).ok()?;
+    let data = std::fs::read(&claim).ok()?;
+    let _ = std::fs::remove_file(&claim);
     match toml::from_slice::<RecoveryFile>(&data) {
         Ok(file) => Some(file),
         Err(err) => {
@@ -327,10 +401,11 @@ fn restart_times(path: &std::path::Path, now: u64) -> std::io::Result<Vec<u64>> 
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    text.lines()
-        .map(|line| line.trim().parse::<u64>().map_err(std::io::Error::other))
-        .filter(|at| at.as_ref().map_or(true, |at| now.saturating_sub(*at) <= RESTART_WINDOW.as_secs()))
-        .collect()
+    Ok(text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .filter(|at| now.saturating_sub(*at) <= RESTART_WINDOW.as_secs())
+        .collect())
 }
 
 fn now_secs() -> u64 {
@@ -340,9 +415,18 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Fail closed if the restart history cannot be checked.
+/// Fail open if the restart history cannot be read: a corrupt or unreadable
+/// history is not evidence that the limit was reached. The old fail-closed
+/// behavior made the first confirmed stall abort the process (core-on-stall
+/// defaults on) even when no restart had ever happened.
 pub fn loop_guard() -> bool {
-    restart_times(&history_path(), now_secs()).map_or(true, |times| times.len() >= RESTART_LIMIT)
+    match restart_times(&history_path(), now_secs()) {
+        Ok(times) => times.len() >= RESTART_LIMIT,
+        Err(err) => {
+            log::warn!("could not read the restart history: {err}; allowing recovery");
+            false
+        }
+    }
 }
 
 /// Reserve one restart, keeping the limit consistent across instances.
@@ -437,6 +521,7 @@ fn install_panic_handler() {
 fn build_restart_argv() {
     let path = CString::new("/proc/self/exe").expect("/proc/self/exe cannot contain NUL");
     let mut argv: Vec<CString> = std::env::args_os()
+        .filter(|arg| arg.to_string_lossy() != "--safe-mode")
         .map(|arg| {
             use std::os::unix::ffi::OsStrExt;
             CString::new(arg.as_os_str().as_bytes())
@@ -696,17 +781,42 @@ mod tests {
     /// A wait on something that is not the X connection is never cut: the fd
     /// could be a pipe, a portal, or an input method.
     #[test]
-    fn an_unconfirmed_wait_is_never_restarted() {
+    fn an_unconfirmed_wait_gets_a_late_restart() {
         assert_eq!(
             decide(
-                Duration::from_secs(600),
+                Duration::from_secs(20),
                 Class::WaitingOnX { fd: None, confirmed: false },
                 false,
                 Some(true),
                 true,
                 false
             ),
-            Decision::Report
+            Decision::Report,
+            "before the grace period an unidentified descriptor is not cut"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(31),
+                Class::WaitingOnX { fd: None, confirmed: false },
+                false,
+                Some(true),
+                true,
+                false
+            ),
+            Decision::Restart,
+            "a runtime XIM/Mesa wait on an unidentified fd must not freeze for ever"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(600),
+                Class::WaitingOnX { fd: None, confirmed: false },
+                false,
+                Some(false),
+                true,
+                false
+            ),
+            Decision::Report,
+            "a server-wide stall is not a reason to restart"
         );
     }
 
@@ -722,7 +832,7 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(20),
-                Class::Blocked { syscall: 202 },
+                Class::Blocked { syscall: libc::SYS_futex as i64 },
                 false,
                 None,
                 true,
@@ -734,14 +844,38 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(31),
-                Class::Blocked { syscall: 202 },
+                Class::Blocked { syscall: libc::SYS_futex as i64 },
                 false,
-                None,
+                Some(true),
                 true,
                 false
             ),
             Decision::Restart,
             "a long futex/Mesa wait is just as permanent as an X wait"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(31),
+                Class::Blocked { syscall: libc::SYS_futex as i64 },
+                false,
+                Some(false),
+                true,
+                false
+            ),
+            Decision::Report,
+            "a server-wide stall must not be restarted blindly"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(600),
+                Class::Blocked { syscall: libc::SYS_fsync as i64 },
+                false,
+                Some(true),
+                true,
+                false
+            ),
+            Decision::Report,
+            "a storage wait must not cost every session"
         );
     }
 
@@ -751,9 +885,9 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::Blocked { syscall: 202 },
+                Class::Blocked { syscall: libc::SYS_futex as i64 },
                 false,
-                None,
+                Some(true),
                 true,
                 true
             ),
@@ -816,8 +950,8 @@ mod tests {
         write_recovery_file(Some(std::path::Path::new("/tmp/stall-1.txt"))).unwrap();
         assert!(has_recover_file());
         assert!(
-            requests_safe_mode(),
-            "the replacement must be told to start without XIM"
+            !requests_safe_mode(),
+            "an automatic restart must let the startup probe decide about XIM"
         );
 
         let file = take_recovery_file().expect("a recovery file");
@@ -826,7 +960,7 @@ mod tests {
         assert!(file.tabs[0].live, "the connected tab must reconnect");
         assert_eq!(file.tabs[0].state.session.host, "example.test");
         assert_eq!(file.report.as_deref(), Some("/tmp/stall-1.txt"));
-        assert!(file.safe_mode, "an automatic restart must not park in XOpenIM again");
+        assert!(!file.safe_mode, "an automatic restart must let the startup probe decide");
         assert!(!has_recover_file(), "consumed files must not replay");
 
         unsafe { std::env::remove_var("MYTERM_HOME") };
@@ -905,12 +1039,15 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_restart_history_refuses_a_restart() {
+    fn corrupt_restart_history_is_repaired_not_fatal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
         std::fs::write(&path, "truncated").unwrap();
-        assert!(record_restart_at(&path, now_secs()).is_err());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "truncated");
+        // A corrupt line is ignored, and the new restart is still recorded:
+        // the history is advisory and must not block recovery.
+        assert!(record_restart_at(&path, now_secs()).is_ok());
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.trim().parse::<u64>().is_ok(), "history not rewritten: {text:?}");
     }
 
     /// The guard forgets restarts older than its window, so a machine that

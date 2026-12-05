@@ -186,6 +186,9 @@ enum Loaded {
         /// moved and `loading` stayed set for good.
         requested: String,
         path: String,
+        /// Which request this answers. Path equality alone lets two refreshes
+        /// of the same folder land out of order.
+        generation: u64,
         result: Result<Vec<Entry>, String>,
     },
     /// A local folder read on a worker thread.
@@ -204,7 +207,11 @@ enum Loaded {
         entries: Vec<LocalEntry>,
     },
     /// A path typed into the local address bar, checked off-thread.
-    LocalDir { path: PathBuf, is_dir: bool },
+    LocalDir {
+        path: PathBuf,
+        is_dir: bool,
+        generation: u64,
+    },
     /// A local filesystem action failed on its worker.
     LocalError(String),
     /// A dropped path and the answer to "is this a folder?".
@@ -214,6 +221,12 @@ enum Loaded {
         path: PathBuf,
         is_dir: bool,
     },
+    /// A folder upload plan built on a worker.
+    ///
+    /// Walking a folder for per-file progress rows is filesystem work; doing it
+    /// in `ui()` froze the frame on a slow or dead mount. The jobs are already
+    /// in the queue when this arrives; the browser only has to track them.
+    UploadJobs(Vec<Job>),
     /// A delete, a rename or a folder created out of sight: read it again.
     Changed,
 }
@@ -393,8 +406,20 @@ pub struct Browser {
     /// same directory looked like "already there" and follow mode never tried
     /// again.
     pub requested: Option<String>,
+    /// Which refresh this answers. Two reads of one folder - a delete
+    /// followed by the refresh it triggers - can finish out of order.
+    remote_generation: u64,
     /// Bumped on every local refresh; only the newest answer is applied.
     local_generation: u64,
+    /// Bumped when the user asks the address bar to open a path.
+    local_check_generation: u64,
+    /// Worker jobs that will send a `Loaded` message.
+    ///
+    /// The browser is often not on screen (a hidden dock, another tab), but a
+    /// local read, a drop check or a mkdir still has to finish. The app polls
+    /// this counter from `logic` and schedules a frame until it reaches zero;
+    /// otherwise the answer sat in the channel until the user clicked.
+    pending_workers: usize,
     /// The folder whose listing failed, why, and when to try again.
     ///
     /// Follow mode re-offers the shell's directory every frame. Without a
@@ -507,7 +532,10 @@ impl Browser {
             follow_cwd: false,
             follow_changed: false,
             requested: None,
+            remote_generation: 0,
             local_generation: 0,
+            local_check_generation: 0,
+            pending_workers: 0,
             failed: None,
             swap_side: false,
             follow_available: false,
@@ -621,6 +649,8 @@ impl Browser {
         }
         self.path_buffer = path.clone();
         self.loading = true;
+        self.remote_generation = self.remote_generation.wrapping_add(1);
+        let generation = self.remote_generation;
         // The rows on screen belong to the folder being left. Dropping them
         // means a slow listing shows an empty pane with a spinner instead of
         // the old folder's files sitting under the new path, which looks like
@@ -649,11 +679,13 @@ impl Browser {
                 Ok((resolved, entries)) => Loaded::Remote {
                     requested: asked,
                     path: resolved,
+                    generation,
                     result: Ok(entries),
                 },
                 Err(err) => Loaded::Remote {
                     requested: asked,
                     path,
+                    generation,
                     result: Err(err),
                 },
             });
@@ -726,6 +758,8 @@ impl Browser {
     fn check_local_path(&mut self, path: PathBuf) {
         let tx = self.tx.clone();
         let answer = path.clone();
+        self.local_check_generation = self.local_check_generation.wrapping_add(1);
+        let generation = self.local_check_generation;
         let spawned = std::thread::Builder::new()
             .name("myterm-local-path".into())
             .spawn(move || {
@@ -733,10 +767,13 @@ impl Browser {
                 let _ = tx.send(Loaded::LocalDir {
                     path: answer,
                     is_dir,
+                    generation,
                 });
             });
         if let Err(err) = spawned {
             log::warn!("could not check the local path: {err}");
+        } else {
+            self.worker_started();
         }
     }
 
@@ -755,7 +792,14 @@ impl Browser {
 
     /// Create a folder on a worker and re-read the pane when it lands.
     fn create_local_folder(&mut self, name: String) {
+        if !is_plain_name(&name) {
+            self.error = Some(t!("Use a plain file name without a path").to_string());
+            return;
+        }
         self.local_generation = self.local_generation.wrapping_add(1);
+        self.local_check_generation = self.local_check_generation.wrapping_add(1);
+        self.selected_local.clear();
+        self.anchor_local = None;
         let generation = self.local_generation;
         let path = self.local_path.clone();
         let tx = self.tx.clone();
@@ -777,23 +821,38 @@ impl Browser {
             });
         if let Err(err) = spawned {
             self.error = Some(t!("create folder failed: {0}", err.to_string()).to_string());
+        } else {
+            self.worker_started();
         }
     }
 
     /// Rename a local entry on a worker and re-read the pane when it lands.
     fn rename_local(&mut self, from: String, name: String) {
+        if !is_plain_name(&name) {
+            self.error = Some(t!("Use a plain file name without a path").to_string());
+            return;
+        }
         let from = PathBuf::from(from);
         let Some(parent) = from.parent().map(Path::to_path_buf) else {
             return;
         };
         let target = parent.join(&name);
         self.local_generation = self.local_generation.wrapping_add(1);
+        self.local_check_generation = self.local_check_generation.wrapping_add(1);
+        self.selected_local.clear();
+        self.anchor_local = None;
         let generation = self.local_generation;
         let path = self.local_path.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("myterm-local-rename".into())
             .spawn(move || {
+                if target.exists() {
+                    let _ = tx.send(Loaded::LocalError(
+                        t!("A file or folder with that name already exists").to_string(),
+                    ));
+                    return;
+                }
                 let result = std::fs::rename(&from, &target);
                 let message = match result {
                     Ok(()) => Loaded::Local {
@@ -809,6 +868,37 @@ impl Browser {
             });
         if let Err(err) = spawned {
             self.error = Some(t!("rename failed: {0}", err.to_string()).to_string());
+        } else {
+            self.worker_started();
+        }
+    }
+
+    /// Forget remote state that belonged to a transport that has gone away.
+    ///
+    /// A dead `Connection` left in the slot hid the Connect card and kept the
+    /// old listing, `loading` flag and in-flight dialog answers alive. The
+    /// local pane is independent and is left alone.
+    pub fn reset_after_reconnect(&mut self) {
+        self.loading = false;
+        self.requested = None;
+        self.remote_generation = self.remote_generation.wrapping_add(1);
+        self.failed = None;
+        self.booted = false;
+        self.entries.clear();
+        self.selected.clear();
+        self.anchor = None;
+        self.saving = None;
+        self.uploading = None;
+        self.conn_for_job = None;
+        self.dirty_remote = true;
+    }
+
+    /// Point a fresh dock at the shell's directory before the first listing.
+    pub fn seed_remote_path(&mut self, path: String) {
+        if self.path == "/" {
+            self.path = path;
+            self.requested = None;
+            self.dirty_remote = true;
         }
     }
 
@@ -824,8 +914,12 @@ impl Browser {
     /// delete pressed in the meantime must not act on them.
     pub fn refresh_local(&mut self) {
         self.local_generation = self.local_generation.wrapping_add(1);
+        self.local_check_generation = self.local_check_generation.wrapping_add(1);
         self.selected_local.clear();
         self.anchor_local = None;
+        // Do not leave folder A's rows under folder B's path while the worker
+        // reads B: Delete/Upload index into this vec.
+        self.local.clear();
         self.local_booted = true;
         self.local_buffer = self.local_path.to_string_lossy().into_owned();
         let path = self.local_path.clone();
@@ -847,7 +941,37 @@ impl Browser {
             });
         if let Err(err) = spawned {
             log::warn!("could not read the local folder: {err}");
+        } else {
+            self.worker_started();
         }
+    }
+
+    /// Count a worker that will send `Loaded` when it finishes.
+    fn worker_started(&mut self) {
+        self.pending_workers = self.pending_workers.saturating_add(1);
+    }
+
+    fn worker_finished(&mut self) {
+        self.pending_workers = self.pending_workers.saturating_sub(1);
+    }
+
+    /// Whether a worker or transfer is still going to change this pane.
+    pub fn has_pending_work(&self) -> bool {
+        self.pending_workers > 0
+            || self.loading
+            || self.has_active_jobs()
+            || self.waiting_for_dialog()
+    }
+
+    /// Process worker answers without drawing anything.
+    ///
+    /// `logic` calls this for every browser, including a hidden dock and a tab
+    /// that is not on screen. Waiting until the dock is drawn meant a dropped
+    /// file or a finished local read could sit in the channel indefinitely.
+    pub fn poll_background(&mut self, queue: &Queue) {
+        self.poll();
+        self.poll_jobs();
+        self.poll_file_dialogs(queue);
     }
 
     fn poll(&mut self) {
@@ -856,8 +980,12 @@ impl Browser {
                 Loaded::Remote {
                     requested,
                     path,
+                    generation,
                     result,
                 } => {
+                    if generation != self.remote_generation {
+                        continue;
+                    }
                     // Only the answer to the newest request may write the pane.
                     // Two listings can be in flight - a `cd` in the shell while
                     // the user double-clicks a folder - and an older, slower
@@ -874,6 +1002,8 @@ impl Browser {
                             self.path = path.clone();
                             self.path_buffer = path;
                             self.entries = entries;
+                            self.selected.clear();
+                            self.anchor = None;
                             self.error = None;
                             self.failed = None;
                         }
@@ -886,6 +1016,8 @@ impl Browser {
                             // skipped rather than fired at a server that has
                             // already answered.
                             self.entries.clear();
+                            self.selected.clear();
+                            self.anchor = None;
                             self.error = Some(err.clone());
                             self.failed = Some((requested.clone(), err, Instant::now()));
                         }
@@ -896,6 +1028,7 @@ impl Browser {
                     generation,
                     entries,
                 } => {
+                    self.worker_finished();
                     // A listing for a folder the user has already left is
                     // stale: showing it would put one folder's files under
                     // another folder's path. Of two reads of the *same* folder
@@ -903,9 +1036,22 @@ impl Browser {
                     // delete comes back and the file reappears.
                     if path == self.local_path && generation == self.local_generation {
                         self.local = entries;
+                        // A selection made while the read was in flight names
+                        // rows in the old listing; clear it when the new one
+                        // lands.
+                        self.selected_local.clear();
+                        self.anchor_local = None;
                     }
                 }
-                Loaded::LocalDir { path, is_dir } => {
+                Loaded::LocalDir {
+                    path,
+                    is_dir,
+                    generation,
+                } => {
+                    self.worker_finished();
+                    if generation != self.local_check_generation {
+                        continue;
+                    }
                     if is_dir {
                         self.open_local(path);
                     } else {
@@ -913,13 +1059,25 @@ impl Browser {
                         self.local_buffer = self.local_path.to_string_lossy().into_owned();
                     }
                 }
-                Loaded::LocalError(err) => self.error = Some(err),
+                Loaded::LocalError(err) => {
+                    self.worker_finished();
+                    self.error = Some(err);
+                }
                 Loaded::DropUpload {
                     conn,
                     queue,
                     path,
                     is_dir,
-                } => self.upload_path(&conn, &queue, path, is_dir),
+                } => {
+                    self.worker_finished();
+                    self.upload_path(&conn, &queue, path, is_dir);
+                }
+                Loaded::UploadJobs(jobs) => {
+                    self.worker_finished();
+                    for job in jobs {
+                        self.track(job);
+                    }
+                }
                 Loaded::Changed => self.dirty_remote = true,
             }
         }
@@ -1008,14 +1166,36 @@ impl Browser {
             });
         if let Err(err) = spawned {
             log::warn!("could not check the dropped path: {err}");
+        } else {
+            self.worker_started();
         }
     }
 
     fn upload_path(&mut self, conn: &Connection, queue: &Queue, path: PathBuf, is_dir: bool) {
         let into = self.path.clone();
         if is_dir {
-            for job in queue.upload_files(conn.clone(), path, into, true) {
-                self.track(job);
+            // `upload_files` walks the tree to build one progress row per file
+            // and then uses `tokio::spawn`; that is filesystem work plus a
+            // runtime call, so it must not run inside a plain `ui()` thread
+            // without a runtime context.
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                self.error = Some(t!("upload failed: the async runtime is not available").to_string());
+                return;
+            };
+            let conn = conn.clone();
+            let queue = queue.clone();
+            let tx = self.tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("myterm-upload-plan".into())
+                .spawn(move || {
+                    let _guard = handle.enter();
+                    let jobs = queue.upload_files(conn, path, into, true);
+                    let _ = tx.send(Loaded::UploadJobs(jobs));
+                });
+            if let Err(err) = spawned {
+                self.error = Some(t!("upload failed: {0}", err.to_string()).to_string());
+            } else {
+                self.worker_started();
             }
         } else {
             self.track(queue.upload(conn.clone(), path, into, false));
@@ -1354,12 +1534,7 @@ impl Browser {
 
     /// Draw the browser. `conn` is `None` for a purely local browser.
     pub fn ui(&mut self, ui: &mut Ui, conn: Option<&Connection>, queue: &Queue) {
-        self.poll();
-        self.poll_jobs();
-        // Answers from the dialogs that were started on a worker thread. The
-        // UI never waits for one: the frame that asked for it ends, the menu
-        // closes, and the download is queued whenever the user answers.
-        self.poll_file_dialogs(queue);
+        self.poll_background(queue);
         // The room the whole dock has, measured once before anything is laid
         // out. A pane's own `available_height` inside a top-down layout answers
         // "as tall as the contents ask", which is the number the tables were
@@ -1751,14 +1926,24 @@ impl Browser {
                     bar.refresh = true;
                 }
                 // The arrow is the direction the file travels: down into the
-                // local pane, up into the remote one.
-                if theme::ghost(ui, t!("\u{2193}"))
+                // local pane, up into the remote one. Disable it when the
+                // source pane has no selection; the old unconditional ghost
+                // button looked active and did nothing.
+                if ui
+                    .add_enabled_ui(!self.selected.is_empty(), |ui| {
+                        theme::ghost(ui, t!("\u{2193}"))
+                    })
+                    .inner
                     .on_hover_text(t!("Download the selected remote item"))
                     .clicked()
                 {
                     bar.download = true;
                 }
-                if theme::ghost(ui, t!("\u{2191}"))
+                if ui
+                    .add_enabled_ui(!self.selected_local.is_empty(), |ui| {
+                        theme::ghost(ui, t!("\u{2191}"))
+                    })
+                    .inner
                     .on_hover_text(t!("Upload the selected local item"))
                     .clicked()
                 {
@@ -1876,12 +2061,41 @@ impl Browser {
             }
         }
 
-        ui.add_sized(
+        let filter_response = ui.add_sized(
             [ui.available_width(), 24.0],
             egui::TextEdit::singleline(&mut self.filter)
                 .hint_text(t!("\u{2315} Filter by name"))
                 .vertical_align(egui::Align::Center),
         );
+        if filter_response.changed() {
+            self.retain_visible_selection();
+        }
+    }
+
+    /// Drop selections that the current filter hides.
+    ///
+    /// Delete/Upload act on selection indices, not on the visible rows; leaving
+    /// a hidden row selected meant a confirmation could delete a file the user
+    /// could no longer see.
+    fn retain_visible_selection(&mut self) {
+        let remote: HashSet<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.matches_filter(&entry.name))
+            .map(|(index, _)| index)
+            .collect();
+        self.selected.retain(|index| remote.contains(index));
+        self.anchor = self.anchor.filter(|index| remote.contains(index));
+        let local: HashSet<usize> = self
+            .local
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.matches_filter(&entry.name))
+            .map(|(index, _)| index)
+            .collect();
+        self.selected_local.retain(|index| local.contains(index));
+        self.anchor_local = self.anchor_local.filter(|index| local.contains(index));
     }
 
     fn remote_table(&mut self, ui: &mut Ui, connected: bool) -> RemoteCmd {
@@ -2558,6 +2772,8 @@ impl Browser {
                     });
                 if let Err(err) = spawned {
                     log::warn!("could not start the delete: {err}");
+                } else {
+                    self.worker_started();
                 }
                 self.selected_local.clear();
                 self.anchor_local = None;
@@ -2654,7 +2870,8 @@ impl Browser {
 
         let name = buffer.trim().to_string();
         self.prompt = None;
-        if name.is_empty() {
+        if !is_plain_name(&name) {
+            self.error = Some(t!("Use a plain file name without a path").to_string());
             return;
         }
         match prompt {
@@ -3170,6 +3387,16 @@ fn open_in_explorer(path: &Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+fn is_plain_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !Path::new(name).is_absolute()
 }
 
 fn read_dir(path: &Path) -> Vec<LocalEntry> {
@@ -3726,6 +3953,7 @@ mod tests {
         tx.send(Loaded::Remote {
             requested: "/var/www".into(),
             path: "/srv/www".into(),
+            generation: 0,
             result: Ok(vec![folder("inside")]),
         })
         .unwrap();
@@ -3753,6 +3981,7 @@ mod tests {
         tx.send(Loaded::Remote {
             requested: "/missing".into(),
             path: "/missing".into(),
+            generation: 0,
             result: Err("no such directory".into()),
         })
         .unwrap();
@@ -3797,6 +4026,7 @@ mod tests {
         tx.send(Loaded::Remote {
             requested: "/old".into(),
             path: "/old".into(),
+            generation: 0,
             result: Ok(vec![folder("from-old")]),
         })
         .unwrap();
@@ -3812,6 +4042,7 @@ mod tests {
         tx.send(Loaded::Remote {
             requested: "/new".into(),
             path: "/new".into(),
+            generation: 0,
             result: Ok(vec![folder("from-new")]),
         })
         .unwrap();
@@ -4265,5 +4496,50 @@ mod tests {
             false,
         );
         assert_eq!(browser.pending_columns, Some((NAME_MAX, SIZE_MIN)));
+    }
+
+    /// A worker that will send a `Loaded` message must keep a frame scheduled;
+    /// the dock may be hidden while the answer is still coming.
+    #[test]
+    fn background_work_keeps_a_frame_scheduled_until_it_finishes() {
+        let mut browser = Browser::new();
+        assert!(!browser.has_pending_work());
+        browser.worker_started();
+        assert!(
+            browser.has_pending_work(),
+            "a pending worker was not reported"
+        );
+        browser.worker_finished();
+        assert!(!browser.has_pending_work());
+    }
+
+    /// Planning a folder upload must not call `tokio::spawn` on a plain thread
+    /// with no runtime. The old code did, panicked, and left the folder
+    /// unuploaded.
+    #[test]
+    fn a_folder_upload_plan_runs_with_a_runtime_handle() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _entered = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        std::fs::write(dir.path().join("folder/two.txt"), b"y").unwrap();
+
+        let mut browser = Browser::new();
+        let conn = crate::ssh::client::Connection::test_dead();
+        let queue = Queue::new();
+        browser.upload_path(&conn, &queue, dir.path().to_path_buf(), true);
+        assert!(browser.has_pending_work(), "the plan worker was not counted");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while browser.pending_workers > 0 && Instant::now() < deadline {
+            browser.poll_background(&queue);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(browser.pending_workers, 0, "the upload plan never returned");
+        assert!(
+            !browser.jobs.is_empty(),
+            "a folder with two files produced no tracked jobs"
+        );
     }
 }

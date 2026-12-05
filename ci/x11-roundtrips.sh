@@ -47,6 +47,10 @@ if ! command -v xdotool >/dev/null 2>&1; then
   echo "xdotool not installed; cannot drive the repaint phase" >&2
   exit 77
 fi
+if ! command -v xwininfo >/dev/null 2>&1; then
+  echo "xwininfo not installed (package x11-utils); cannot verify the window" >&2
+  exit 77
+fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
@@ -161,8 +165,8 @@ if command -v xdotool >/dev/null 2>&1; then
     REPAINT_PID=$!
     wait "$REPAINT_PID" 2>/dev/null || true
   else
-    echo "note: no myterm window found; measuring the idle window only" >&2
-    sleep 20
+    echo "FAIL: no myterm window appeared; the startup check would be vacuous" >&2
+    exit 1
   fi
 else
   # Not a degraded pass: the per-frame regression this check exists for only
@@ -176,6 +180,7 @@ REPAINT_MARK=$(wc -l <"$WORK/counts.txt")
 echo "counts before repaint: $IDLE_MARK lines; after: $REPAINT_MARK lines"
 
 python3 - "$WORK/counts.txt" <<'PY'
+import re
 import sys
 path = sys.argv[1]
 lines = open(path).read().splitlines()
@@ -183,7 +188,13 @@ lines = open(path).read().splitlines()
 blocks, current = [], None
 for line in lines:
     if line.startswith("---"):
-        current = {"header": line, "ops": {}, "driver": {}}
+        match = re.search(r"t=([0-9.]+)s", line)
+        current = {
+            "header": line,
+            "ops": {},
+            "driver": {},
+            "t": float(match.group(1)) if match else 0.0,
+        }
         blocks.append(current)
     elif current is not None and "  " in line:
         parts = line.strip().split()
@@ -197,12 +208,13 @@ for line in lines:
                     current["driver"][op] = int(count)
         elif parts and parts[0] == "GetProperty":
             current["ops"][("atom", int(parts[2]))] = int(parts[3])
-# Ignore the first two blocks (startup, where the first frame legitimately
-# reads geometry). Keep every block after that: a block is only printed when
-# the shim's five-second interval elapses, so each one is complete. Dropping
-# the last one as "partial" against a short run left zero samples, which used
-# to pass as a silent exit rather than a failure.
-steady = blocks[2:]
+# Ignore everything before t=25s. A cold runner can take 8-12s to draw the
+# first frame; blocks[2:] began at 10s and counted the first frame's legitimate
+# geometry reads as a regression. Each block is complete because the shim
+# prints on a five-second timer.
+steady = [block for block in blocks if block.get("t", 0.0) >= 25.0]
+if not steady:
+    steady = blocks[2:]
 if not steady:
     print("FAIL: no steady-state samples were recorded", file=sys.stderr)
     sys.exit(1)

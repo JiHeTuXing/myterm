@@ -294,7 +294,7 @@ fn zh(key: &'static str) -> &'static str {
         "Listen" => "监听",
         "to" => "到",
         "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light." =>
-            "默认是 Modern。Plain 为中性灰，Retro 是暖黑底琥珀字，Paper 为浅色。",
+            "默认是「现代」。『朴素』为中性灰，『复古』是暖黑底琥珀字，『纸张』为浅色。",
         "Hide the file browser" => "隐藏文件浏览器",
         "Strip side" => "标签栏位置",
         "Session list side" => "书签栏位置",
@@ -364,6 +364,29 @@ fn zh(key: &'static str) -> &'static str {
         "Report: {0}" => "报告：{0}",
         // --- keyboard shortcuts --------------------------------------------
         "Keyboard shortcuts" => "键盘快捷键",
+        "Modern" => "现代",
+        "Plain" => "朴素",
+        "Retro" => "复古",
+        "Paper" => "纸张",
+        "Window" => "窗口",
+        "Reset" => "重置",
+        "Find in terminal" => "在终端中查找",
+        "Zoom in" => "放大",
+        "Zoom out" => "缩小",
+        "Reset zoom" => "重置缩放",
+        "Toggle sidebar" => "显示或隐藏会话列表",
+        "Copy" => "复制",
+        "Paste" => "粘贴",
+        "Next tab" => "下一个标签页",
+        "Previous tab" => "上一个标签页",
+        "Local (L)" => "本地 (L)",
+        "Remote (R)" => "远程 (R)",
+        "Dynamic (D)" => "动态 (D)",
+        "Choose the client folder" => "选择本地文件夹",
+        "Select a file to upload" => "选择要上传的文件",
+        "Export the terminal buffer" => "导出终端缓冲区",
+        "Saved {0}" => "已保存 {0}",
+        "Could not write {0}: {1}" => "无法写入 {0}：{1}",
         "Right-click pastes (Shift+right-click opens the menu)" =>
             "右键粘贴（Shift+右键打开菜单）",
         // --- send to terminals ---------------------------------------------
@@ -583,8 +606,11 @@ fn zh(key: &'static str) -> &'static str {
         "download failed: {0}" => "下载失败：{0}",
         "create folder failed: {0}" => "新建文件夹失败：{0}",
         "rename failed: {0}" => "重命名失败：{0}",
+        "Use a plain file name without a path" => "请使用不带路径的纯文件名",
+        "A file or folder with that name already exists" => "同名文件或文件夹已存在",
         "The terminal buffer is unavailable" => "终端缓冲区不可用",
         "Could not read the terminal buffer: {0}" => "无法读取终端缓冲区：{0}",
+        "Terminal output changed during export; try again" => "导出期间终端输出发生变化，请重试",
         "+{0} more" => "还有 {0} 项",
         "Follow terminal" => "跟随终端",
         "Make the file browser follow the terminal's working directory" => {
@@ -911,7 +937,10 @@ mod tests {
             "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again.",
             "The terminal buffer is unavailable",
             "Could not read the terminal buffer: {0}",
+            "Terminal output changed during export; try again",
             "rename failed: {0}",
+            "Use a plain file name without a path",
+            "A file or folder with that name already exists",
             "Reconnect attempts started: {0}",
             "No saved password: {0}",
             "Tabs not restored: {0}",
@@ -925,6 +954,21 @@ mod tests {
                 continue;
             }
             assert_ne!(tr(key), key, "{key:?} has no Chinese translation");
+        }
+        set(Lang::En);
+    }
+
+    #[test]
+    fn every_shortcut_label_has_a_chinese_translation() {
+        let _guard = LOCK.lock().unwrap();
+        set(Lang::Zh);
+        for command in crate::shortcuts::Command::ALL {
+            let label = command.label();
+            assert_ne!(
+                tr(label),
+                label,
+                "shortcut label {label:?} has no Chinese translation"
+            );
         }
         set(Lang::En);
     }

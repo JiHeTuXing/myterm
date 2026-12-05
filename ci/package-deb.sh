@@ -72,15 +72,15 @@ install -m 644 LICENSE "$PKG_ROOT/usr/share/doc/myterm/LICENSE"
 install -m 644 README-build.md "$PKG_ROOT/usr/share/doc/myterm/README.md"
 install -m 644 NOTICE "$PKG_ROOT/usr/share/doc/myterm/NOTICE"
 
-INSTALLED_SIZE="$(du -sk "$PKG_ROOT" | cut -f1)"
+INSTALLED_SIZE=$(( $(du -sk "$PKG_ROOT" | cut -f1) + $(du -sk "$BIN" | cut -f1) ))
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
 Package: myterm
 Version: ${DEB_VERSION}
 Architecture: ${DEB_ARCH}
 Maintainer: myterm <noreply@example.invalid>
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1 | libgcc1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxrandr2, libxi6, libgl1 | libgl1-mesa-glx
-Recommends: libegl1 | libegl1-mesa, xdg-desktop-portal, xdg-utils, fonts-dejavu-core, fonts-noto-cjk
+Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1 | libgcc1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxrandr2, libxi6, libgl1 | libgl1-mesa-glx, libegl1 | libegl1-mesa
+Recommends: xdg-desktop-portal, xdg-utils, fonts-dejavu-core, fonts-noto-cjk
 Section: net
 Priority: optional
 Homepage: https://github.com/JiHeTuXing/myterm

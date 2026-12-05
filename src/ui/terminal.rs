@@ -171,6 +171,17 @@ impl Default for State {
     }
 }
 
+impl State {
+    /// Mark the current line as pasted, so Enter does not file it.
+    ///
+    /// The application's Ctrl+Shift+V, middle-click and Shift+Insert paths send
+    /// bytes directly to the shell; they do not arrive as `Event::Paste`, so
+    /// they have to say so explicitly.
+    pub fn note_paste(&mut self) {
+        self.pasted = true;
+    }
+}
+
 /// A physical wheel notch in egui's `Point` units.
 ///
 /// `Line` events are one notch each; touchpads send many small `Point` deltas
@@ -451,6 +462,19 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
                 }
             }
         }
+        // A Chinese/IME commit is typing too, but it does not arrive as a
+        // `Text` event. Without this arm every IME-entered command was sent to
+        // the shell and never reached the history or the suggestions.
+        egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+            if st.line_origin.is_none() && !text.is_empty() {
+                st.line_origin = caret_origin(emu);
+            }
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    st.line.push(ch);
+                }
+            }
+        }
         egui::Event::Key {
             key,
             pressed: true,
@@ -516,6 +540,18 @@ fn caret_origin(emu: &Arc<Mutex<Emulator>>) -> Option<(u16, u16, u16)> {
     Some((row, col, cols))
 }
 
+/// Whether `seen` looks like a shell completion of `typed`.
+///
+/// The common case is a completed first token: `kvi --flag` becomes
+/// `kvirsh --flag`. Requiring the tail to survive prevents a redrawn/masked
+/// prompt from being mistaken for a command.
+fn line_was_completed(typed: &str, seen: &str) -> bool {
+    let Some((first, rest)) = typed.split_once(' ') else {
+        return false;
+    };
+    !first.is_empty() && !rest.is_empty() && seen.starts_with(first) && seen.ends_with(rest)
+}
+
 /// File the finished line and clear the buffer.
 ///
 /// The buffer is only an estimate of what the shell's line editor holds - a Tab
@@ -547,13 +583,24 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
         })
         .and_then(|origin| term.typed_since(origin))
         .unwrap_or_default();
-    // The screen only wins when it carries everything the buffer holds and
-    // more: that is a completion having appended to the line. An empty or
-    // shorter answer means the echo has not arrived yet, or the shell redrew -
-    // the buffer is then the only account of what was typed, and dropping the
-    // command would be worse than recording a stale fragment.
-    let line = if seen.starts_with(typed.as_str()) {
+    // An echo-off prompt (sudo, ssh, mysql) leaves the screen unchanged. The
+    // buffer still holds the password, but filing it would put a secret in the
+    // plaintext history file and the history window. A genuinely slow echo is
+    // worth losing one command from the history; a password is not.
+    if origin.is_some() && seen.trim().is_empty() && !typed.trim().is_empty() {
+        drop(term);
+        return;
+    }
+    // The screen only wins when it carries what the buffer holds, or when a
+    // completion changed the first token but kept the rest of the line. A
+    // masked or redrawn prompt does not; with an origin present that means the
+    // line was not echoed and must not be filed (a password prompt looks
+    // exactly like this). Without an origin the buffer is the only account.
+    let line = if seen.starts_with(typed.as_str()) || line_was_completed(&typed, &seen) {
         seen
+    } else if origin.is_some() {
+        drop(term);
+        return;
     } else {
         typed
     };
@@ -1209,6 +1256,7 @@ pub fn show(
     let hover = response.hover_pos();
     if response.middle_clicked() {
         if let Some(text) = clipboard_text() {
+            st.note_paste();
             type_into(emu, backend, InputEncoder(term_state).paste(&text));
         }
     }
@@ -1218,6 +1266,7 @@ pub fn show(
     // way back to the menu, which is why the menu keeps working either way.
     if style.right_click_paste && !modifiers.shift && response.secondary_clicked() {
         if let Some(text) = clipboard_text() {
+            st.note_paste();
             type_into(emu, backend, InputEncoder(term_state).paste(&text));
         }
     }
@@ -1320,8 +1369,11 @@ pub fn show(
                 let _ = button;
             }
         } else if let Some(sel) = st.selection.take() {
+            let deliberate =
+                pointer.button_double_clicked(egui::PointerButton::Primary)
+                    || pointer.button_triple_clicked(egui::PointerButton::Primary);
             let sel = widen(emu, sel, &pointer);
-            if sel.is_empty() {
+            if sel.is_empty() && !deliberate {
                 // A plain click: clear the old selection.
             } else {
                 st.selection = Some(sel);
@@ -2067,9 +2119,26 @@ fn keyboard_events(
         });
     // `Event::Text` already carries the keyboard layout and the shift state, so
     // printable keys must not be encoded a second time from their key event.
-    let text_seen = events.iter().any(
-        |event| matches!(event, egui::Event::Text(text) if text.chars().any(|c| !c.is_control())),
-    );
+    // Text that accompanies a Ctrl/Alt key is a chord side effect, not typing;
+    // it is not counted here so `map_key` still encodes Alt+B etc. A text
+    // event with no matching key (AltGr) is kept and sent as text below.
+    let chord_chars: std::collections::HashSet<char> = events
+        .iter()
+        .filter_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.ctrl || modifiers.alt => printable_of(*key),
+            _ => None,
+        })
+        .collect();
+    let text_seen = events.iter().any(|event| {
+        matches!(event, egui::Event::Text(text)
+            if !(held.ctrl || held.alt)
+                && text.chars().any(|c| !c.is_control()))
+    });
     let mut keep = Vec::new();
     let mut bytes = Vec::new();
     for event in std::mem::take(events) {
@@ -2128,6 +2197,7 @@ fn keyboard_events(
                     }
                 } else if paste_shortcut {
                     if let Some(text) = clipboard_text() {
+                        st.note_paste();
                         bytes.extend(encoder.paste(&text));
                     }
                 } else if let Some(seq) = map_key(key, mods, text_seen, &encoder) {
@@ -2144,16 +2214,18 @@ fn keyboard_events(
             }
             egui::Event::Text(ref text) => {
                 // A `Text` event produced while Ctrl or Alt is held is the
-                // *side effect* of a chord, not typing. egui-winit filters the
-                // ctrl/command case itself; alt is not filtered, and neither is
-                // a ctrl chord that slipped through (Ctrl+Alt, or a key the
-                // platform maps to a character anyway). Sending it would put a
-                // stray character into the shell on every application shortcut.
-                //
-                // Shift is deliberately allowed: it is how capitals and `:` are
-                // typed, and the platform's text already reflects it.
+                // *side effect* of a chord, not typing. Drop only when a
+                // matching printable key is also present; that is the chord
+                // branch in `map_key`. AltGr can also report Ctrl+Alt with no
+                // key event, and that character must still reach the shell.
                 if held.ctrl || held.alt {
-                    continue;
+                    let first = text.chars().next();
+                    if first.is_some_and(|c| {
+                        chord_chars.contains(&c.to_ascii_lowercase())
+                            || chord_chars.contains(&c)
+                    }) {
+                        continue;
+                    }
                 }
                 let first = text.chars().next();
                 if text.chars().count() == 1 && first.is_some_and(|c| !c.is_control()) {
@@ -2335,6 +2407,9 @@ mod tests {
         );
         assert_eq!(st.line, "ls -");
 
+        // Make the screen echo the line, as a real shell does; otherwise the
+        // echo-off guard correctly refuses to file it.
+        emu.lock().unwrap().feed(b"ls -");
         // Enter files it and clears the buffer.
         track_line(
             &mut st,
@@ -2381,6 +2456,57 @@ mod tests {
         assert_eq!(st.line, "A");
     }
 
+    /// Alt+letter is a readline chord and must reach the shell, while its
+    /// accompanying Text event is not sent a second time.
+    #[test]
+    fn an_alt_letter_chord_reaches_the_shell_once() {
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let mut st = State::default();
+        let events = vec![
+            egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: alt,
+            },
+            egui::Event::Text("b".into()),
+        ];
+        assert_eq!(input_bytes_with(&mut st, events, alt), b"\x1bb");
+    }
+
+    /// Tab completion followed by another argument still records the completed
+    /// command, not the pre-completion prefix.
+    #[test]
+    fn a_completed_first_token_survives_a_later_argument() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock().unwrap().feed(b"kvirsh --flag");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        st.line = "kvi --flag".into();
+        st.line_origin = Some((0, 0, 40));
+        commit_line(&mut st, &emu);
+        assert_eq!(
+            history.lock().unwrap().recent().next().map(String::as_str),
+            Some("kvirsh --flag")
+        );
+    }
+
+    /// A masked prompt is not an echo; its text must never reach history.
+    #[test]
+    fn a_masked_prompt_is_not_recorded() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock().unwrap().feed(b"*******");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        st.line = "hunter2".into();
+        st.line_origin = Some((0, 0, 40));
+        commit_line(&mut st, &emu);
+        assert_eq!(history.lock().unwrap().len(), 0);
+    }
+
     /// A pasted line is followed but never filed: a certificate or a
     /// here-document body is not a command the user will type again.
     #[test]
@@ -2410,6 +2536,7 @@ mod tests {
         for ch in "ls".chars() {
             track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
+        emu.lock().unwrap().feed(b"ls");
         track_line(
             &mut st,
             &key_event(egui::Key::Enter, Modifiers::default()),
@@ -2492,16 +2619,15 @@ mod tests {
         );
     }
 
-    /// With no echo at all - a shell that draws nothing, a screen that has
-    /// scrolled - the typed buffer is still what gets filed. Losing the command
-    /// because the screen could not confirm it would be worse.
+    /// A typed line whose screen never echoed is not filed: that is what a
+    /// password prompt looks like, and history is plaintext.
     #[test]
-    fn an_unconfirmed_line_falls_back_to_the_buffer() {
+    fn an_unechoed_line_is_not_recorded() {
         let history = Arc::new(Mutex::new(crate::history::History::default()));
         let emu = Arc::new(Mutex::new(Emulator::new(6, 40, 0)));
         let mut st = State::default();
         st.history = Some(history.clone());
-        for ch in "uname -a".chars() {
+        for ch in "hunter2".chars() {
             track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
         track_line(
@@ -2511,8 +2637,9 @@ mod tests {
             &emu,
         );
         assert_eq!(
-            history.lock().unwrap().recent().next().map(String::as_str),
-            Some("uname -a")
+            history.lock().unwrap().recent().next(),
+            None,
+            "an echo-off line was written to the history"
         );
     }
 
@@ -2709,16 +2836,6 @@ mod tests {
             pressed: true,
             repeat: false,
             modifiers: Modifiers::default(),
-        }
-    }
-
-    fn key_with(key: egui::Key, modifiers: Modifiers) -> egui::Event {
-        egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
         }
     }
 
@@ -3771,161 +3888,6 @@ mod tests {
     // the words above it, which is what a squeezed row does to a dashboard. So
     // the glyphs that fill a cell stay inside their own row, measured against the
     // cell rather than against the line they sit on.
-    /// A chord's `Text` side effect must not reach the shell.
-    ///
-    /// egui-winit emits `Event::Text` for a printable key unless
-    /// `ctrl || command` is held - it does not test alt. So `Alt+[` produced a
-    /// `Key` the application shortcut consumed *and* a `Text("[")` that the
-    /// terminal typed, and every tab switch left a bracket on the command line.
-    #[test]
-    fn a_modifier_chord_does_not_type_its_character() {
-        let mut st = State::default();
-        let alt = Modifiers {
-            alt: true,
-            ..Default::default()
-        };
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-        // What egui-winit sends for Alt+[ : the key and its text.
-        let bytes = input_bytes_with(
-            &mut st,
-            vec![
-                key_with(egui::Key::OpenBracket, alt),
-                egui::Event::Text("[".into()),
-            ],
-            alt,
-        );
-        assert!(
-            bytes.is_empty(),
-            "Alt+[ typed {} into the shell",
-            String::from_utf8_lossy(&bytes)
-        );
-
-        let bytes = input_bytes_with(
-            &mut st,
-            vec![
-                key_with(egui::Key::CloseBracket, alt),
-                egui::Event::Text("]".into()),
-            ],
-            alt,
-        );
-        assert!(bytes.is_empty(), "Alt+] typed into the shell");
-
-        // Ctrl+Alt+letter is the same shape and must be silent too.
-        let both = Modifiers {
-            ctrl: true,
-            alt: true,
-            ..Default::default()
-        };
-        let bytes = input_bytes_with(
-            &mut st,
-            vec![key_with(egui::Key::D, both), egui::Event::Text("d".into())],
-            both,
-        );
-        assert!(
-            bytes.is_empty(),
-            "Ctrl+Alt+D typed into the shell: {:?}",
-            String::from_utf8_lossy(&bytes)
-        );
-
-        // Ctrl alone already arrives without a Text event, but if a platform
-        // does send one it must be dropped as well.
-        let bytes = input_bytes_with(
-            &mut st,
-            vec![
-                key_with(egui::Key::C, ctrl),
-                egui::Event::Text("c".into()),
-            ],
-            ctrl,
-        );
-        assert!(!bytes.contains(&b'c'), "Ctrl+C typed a letter: {bytes:?}");
-
-        // Plain typing still works, and so do capitals: shift is not a chord.
-        let bytes = input_bytes_with(
-            &mut st,
-            vec![egui::Event::Text("a".into())],
-            Modifiers::default(),
-        );
-        assert_eq!(bytes, b"a");
-        let shift = Modifiers {
-            shift: true,
-            ..Default::default()
-        };
-        let bytes = input_bytes_with(&mut st, vec![egui::Event::Text("A".into())], shift);
-        assert_eq!(bytes, b"A", "shift must not suppress typing");
-    }
-
-    /// Every default binding that carries a printable character is silent.
-    ///
-    /// The first version of this fix only covered `Alt+[`/`Alt+]`. Sweeping the
-    /// whole binding table found the same shape elsewhere: `Alt+1`..`Alt+0`
-    /// and `Ctrl+=`/`Ctrl+-`/`Ctrl+0` all name a printable key, so a frame that
-    /// carries both the `Key` and its `Text` would type the character as well
-    /// as running the command.
-    #[test]
-    fn no_default_chord_types_its_own_character() {
-        use crate::shortcuts::{Bindings, Command};
-        let bindings = Bindings::resolve(&Default::default());
-        let mut offenders = Vec::new();
-        for command in Command::ALL {
-            let Some(chord) = bindings.chord(command) else {
-                continue;
-            };
-            let Some((modifiers, key)) = chord.parse() else {
-                continue;
-            };
-            let Some(ch) = printable_of(key) else {
-                continue;
-            };
-            let mut st = State::default();
-            let bytes = input_bytes_with(
-                &mut st,
-                vec![
-                    key_with(key, modifiers),
-                    egui::Event::Text(ch.to_string()),
-                ],
-                modifiers,
-            );
-            // The key event itself may legitimately encode (that is how the
-            // shell hears `Ctrl+C`); what must not happen is the *text* being
-            // appended as a literal character after it.
-            if bytes.iter().any(|b| *b == ch as u8) {
-                offenders.push((chord.0.clone(), ch, bytes));
-            }
-        }
-        // The positional tab jumps are not commands, so `Command::ALL` does not
-        // list them; and `Ctrl+=` / `Ctrl+-` / `Ctrl+0` are zoom, which the
-        // table does carry but whose characters are added here as well so a
-        // future rebinding of zoom cannot quietly reintroduce the bug.
-        for (name, key, modifiers) in [
-            ("Alt+1", egui::Key::Num1, Modifiers { alt: true, ..Default::default() }),
-            ("Alt+0", egui::Key::Num0, Modifiers { alt: true, ..Default::default() }),
-            ("Ctrl+=", egui::Key::Equals, Modifiers { ctrl: true, ..Default::default() }),
-            ("Ctrl+-", egui::Key::Minus, Modifiers { ctrl: true, ..Default::default() }),
-            ("Ctrl+0", egui::Key::Num0, Modifiers { ctrl: true, ..Default::default() }),
-        ] {
-            let Some(ch) = printable_of(key) else {
-                continue;
-            };
-            let mut st = State::default();
-            let bytes = input_bytes_with(
-                &mut st,
-                vec![key_with(key, modifiers), egui::Event::Text(ch.to_string())],
-                modifiers,
-            );
-            assert!(
-                !bytes.iter().any(|b| *b == ch as u8),
-                "{name} typed its own character: {bytes:?}"
-            );
-        }
-        assert!(
-            offenders.is_empty(),
-            "these chords typed their own character: {offenders:?}"
-        );
-    }
-
     #[test]
     fn a_bar_is_painted_inside_the_row_it_is_on() {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));

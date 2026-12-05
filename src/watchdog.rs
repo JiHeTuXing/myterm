@@ -28,7 +28,7 @@
 //! that would lose the session for a stall that may finish on its own.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -81,6 +81,80 @@ pub struct Heartbeat {
 
 }
 
+/// Set by the UI when it is quitting. No watchdog restart may run after this:
+/// a slow save during `on_exit` must not reopen the window the user closed.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Restarts in this process, used when the on-disk history cannot be written.
+///
+/// The file is the cross-process budget; this is the fallback that stops a
+/// restart loop on a read-only/full/hung settings directory.
+static MEMORY_RESTARTS: std::sync::Mutex<Vec<Instant>> = std::sync::Mutex::new(Vec::new());
+
+fn memory_loop_guard() -> bool {
+    let mut times = MEMORY_RESTARTS.lock().unwrap_or_else(|err| err.into_inner());
+    times.retain(|at| at.elapsed() <= recovery::RESTART_WINDOW);
+    times.len() >= recovery::RESTART_LIMIT
+}
+
+fn memory_record_restart() {
+    let mut times = MEMORY_RESTARTS.lock().unwrap_or_else(|err| err.into_inner());
+    times.retain(|at| at.elapsed() <= recovery::RESTART_WINDOW);
+    times.push(Instant::now());
+}
+
+/// Reserve one restart in both budgets. Returns false when the ceiling is hit;
+/// a storage failure falls back to the in-process ledger instead of blocking
+/// recovery forever.
+fn reserve_restart() -> bool {
+    if memory_loop_guard() {
+        log::warn!("restart ceiling reached in this process; not restarting");
+        return false;
+    }
+    match bounded(IO_LIMIT, recovery::record_restart) {
+        Some(Ok(true)) => {
+            memory_record_restart();
+            true
+        }
+        Some(Ok(false)) => {
+            log::warn!("restart ceiling reached on disk; not restarting");
+            false
+        }
+        Some(Err(err)) => {
+            log::warn!("could not write the restart history ({err}); using the in-process ledger");
+            memory_record_restart();
+            true
+        }
+        None => {
+            log::warn!("restart history write timed out; using the in-process ledger");
+            memory_record_restart();
+            true
+        }
+    }
+}
+
+/// Cleared when this launch will not open a window (lock refusal/forward);
+/// the startup guard must not exec/abort after that.
+static STARTUP_GUARD_DISARMED: AtomicBool = AtomicBool::new(false);
+
+/// Run before saving on exit and as soon as the close request is seen.
+pub fn request_exit() {
+    EXITING.store(true, Ordering::SeqCst);
+}
+
+fn exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
+
+/// Stop the startup guard for a launch that will not produce a window.
+pub fn disarm_startup_guard() {
+    STARTUP_GUARD_DISARMED.store(true, Ordering::SeqCst);
+}
+
+fn startup_guard_disarmed() -> bool {
+    STARTUP_GUARD_DISARMED.load(Ordering::SeqCst)
+}
+
 /// Set by the first `App::ui` frame, read by the startup guard.
 ///
 /// It is deliberately a process-wide flag: the guard starts before eframe
@@ -88,9 +162,20 @@ pub struct Heartbeat {
 /// the ordinary watchdog takes over.
 static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 
-/// Set by the `SIGUSR1` handler; the watcher writes a report when it sees it.
-#[cfg(target_os = "linux")]
-static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Set only after a real `App::ui` paint, not a logic-only pass.
+static FIRST_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Called at the end of `App::ui`.
+pub fn mark_first_drawn() {
+    FIRST_DRAWN.store(true, Ordering::Release);
+}
+
+fn first_drawn() -> bool {
+    FIRST_DRAWN.load(Ordering::Acquire)
+}
+
+/// Set by the dump-request watcher thread, consumed by the watch/guard.
+static DUMP_PID: AtomicU32 = AtomicU32::new(0);
 
 impl Heartbeat {
     /// Count one frame. Called from the UI thread, so it must be cheap: one
@@ -163,6 +248,14 @@ pub fn start() -> Arc<Heartbeat> {
     if !cfg!(target_os = "linux") {
         return beat;
     }
+    // On a Linux architecture without a syscall table every healthy idle
+    // window would look Blocked and be restarted three times, then abort.
+    // Without the table the watcher must stay inert; the dump watcher and
+    // startup guard still run.
+    if ARCH.event_loop.is_empty() {
+        log::warn!("no UI-stall syscall table for this architecture; watchdog disabled");
+        return beat;
+    }
     let watched = Arc::downgrade(&beat);
     let spawned = std::thread::Builder::new()
         .name("myterm-watchdog".into())
@@ -194,11 +287,14 @@ pub fn arm_startup_guard(safe_mode: bool) {
     let spawned = std::thread::Builder::new()
         .name("myterm-startup-guard".into())
         .spawn(move || {
-            let started = Instant::now();
+            let mut started = Instant::now();
             loop {
                 std::thread::sleep(POLL);
+                if exiting() || startup_guard_disarmed() {
+                    return;
+                }
                 dump_if_requested(started.elapsed());
-                if FIRST_FRAME.load(Ordering::Acquire) {
+                if first_drawn() {
                     return;
                 }
                 if started.elapsed() < STARTUP_DEADLINE {
@@ -207,7 +303,8 @@ pub fn arm_startup_guard(safe_mode: bool) {
 
                 let sample = sample_main_thread();
                 let class = sample.map(|sample| sample.class).unwrap_or(Class::Unknown);
-                let probe = if matches!(class, Class::WaitingOnX { confirmed: true, .. }) {
+                let x_wait = matches!(class, Class::WaitingOnX { .. });
+                let probe = if x_wait {
                     Some(probe_x_server())
                 } else {
                     None
@@ -230,16 +327,53 @@ pub fn arm_startup_guard(safe_mode: bool) {
                     ),
                 }
 
+                // The first frame may have landed while the report was being
+                // written. Do not kill or replace a window that just started.
+                if first_drawn() {
+                    return;
+                }
+
+                if !x_wait {
+                    // A storage/GL/user-space wait is not something that a
+                    // no-XIM retry can fix. Write the report and leave with a
+                    // failure code: returning here used to keep the
+                    // single-instance lock held by a process with no window,
+                    // so every later launch was refused forever.
+                    recovery::notify(
+                        "myterm: startup failed",
+                        "myterm could not open its window. A report was written to the crash directory; start it again after the problem is fixed.",
+                    );
+                    std::process::exit(70);
+                }
+
+                if probe != Some(true) {
+                    // The X server itself is not answering this client's probe.
+                    // Restarting cannot help; wait for it to come back.
+                    log::warn!("startup X wait, but a fresh X connection did not answer; waiting");
+                    started = Instant::now();
+                    continue;
+                }
+
                 if safe_mode {
                     // The no-XIM retry has failed too. A process that sits
                     // here can never be diagnosed again; leave the core and
                     // the report instead.
-                    log::error!("safe-mode startup failed; aborting for a core dump");
+                    if core_on_stall() {
+                        log::error!("safe-mode startup failed; aborting for a core dump");
+                        recovery::notify(
+                            "myterm: startup failed",
+                            "myterm could not open its window even without the input method. A report was written to the crash directory.",
+                        );
+                        unsafe { libc::abort() };
+                    }
+                    log::error!(
+                        "safe-mode startup failed; core dump disabled, exiting with the report"
+                    );
                     recovery::notify(
                         "myterm: startup failed",
                         "myterm could not open its window even without the input method. A report was written to the crash directory.",
                     );
-                    unsafe { libc::abort() };
+                    std::process::exit(70);
                 }
 
                 // The retry keeps the original arguments (including --recover
@@ -255,6 +389,9 @@ pub fn arm_startup_guard(safe_mode: bool) {
                 {
                     args.push("--safe-mode".into());
                 }
+                if first_drawn() {
+                    return;
+                }
                 use std::os::unix::process::CommandExt;
                 let err = std::process::Command::new(exe).args(&args).exec();
                 log::error!("could not start the safe-mode retry: {err}");
@@ -269,10 +406,68 @@ pub fn arm_startup_guard(safe_mode: bool) {
 #[cfg(not(target_os = "linux"))]
 pub fn arm_startup_guard(_safe_mode: bool) {}
 
-/// Write the same report the watcher would, for an explicit `SIGUSR1`.
-#[cfg(target_os = "linux")]
+/// Start the thread that watches `dump.request` and never blocks a recovery
+/// thread on the settings directory.
+///
+/// Reading the request file on a hung NFS home used to park the watchdog before
+/// it could sample or restart the UI. This thread may block; the watcher and
+/// startup guard only consume an atomic.
+pub fn arm_dump_watcher() {
+    if cfg!(test) || std::env::var_os("MYTERM_NO_WATCHDOG").is_some() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("myterm-dump-watcher".into())
+        .spawn(|| loop {
+            read_dump_request();
+            // On Linux the ordinary watcher/startup guard write the report;
+            // on platforms without a watcher this thread does it itself.
+            dump_if_requested(Duration::ZERO);
+            std::thread::sleep(POLL);
+        });
+    if let Err(err) = spawned {
+        log::warn!("could not start the dump watcher: {err}");
+    }
+}
+
+/// Read and claim a `dump.request` for this pid.
+fn read_dump_request() {
+    let request = recovery::dump_request_path();
+    let Ok(text) = std::fs::read_to_string(&request) else {
+        return;
+    };
+    let mut lines = text.lines();
+    let Ok(pid) = lines.next().unwrap_or_default().trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(&request);
+        return;
+    };
+    let sent = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    if sent == 0 || now.saturating_sub(sent) > 60 {
+        // A request from a process that died before it was handled. Remove it
+        // even when its pid is not ours, so a stale file does not linger.
+        let _ = std::fs::remove_file(&request);
+        return;
+    }
+    if pid != std::process::id() {
+        // The request belongs to another live instance sharing this settings
+        // directory. Leave it for that process.
+        return;
+    }
+    let _ = std::fs::remove_file(&request);
+    DUMP_PID.store(pid, Ordering::SeqCst);
+}
+
+/// Write the same report the watcher would, for an explicit `--dump-state`.
 fn dump_if_requested(uptime: Duration) {
-    if !DUMP_REQUESTED.swap(false, Ordering::SeqCst) {
+    let pid = DUMP_PID.swap(0, Ordering::SeqCst);
+    if pid == 0 || pid != std::process::id() {
         return;
     }
     let sample = sample_main_thread();
@@ -292,9 +487,6 @@ fn dump_if_requested(uptime: Duration) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn dump_if_requested(_uptime: Duration) {}
-
 fn watch(watched: std::sync::Weak<Heartbeat>) {
     let started = Instant::now();
     let mut seen = 0;
@@ -310,6 +502,9 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
     let mut last_attempt: Option<Instant> = None;
     loop {
         std::thread::sleep(POLL);
+        if exiting() {
+            return;
+        }
         dump_if_requested(started.elapsed());
         let Some(beat) = watched.upgrade() else { return };
         let now = beat.frames();
@@ -374,8 +569,10 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
         // is on the table: the first report must say whether the server is
         // serving anyone, and that answer is exactly what tells the reader
         // (and `decide`) a wedged client from a stalled server.
-        let wants_probe = matches!(class, Class::WaitingOnX { confirmed: true, .. })
-            && stalled >= STALL;
+        let wants_probe = matches!(
+            class,
+            Class::WaitingOnX { .. } | Class::Blocked { .. }
+        ) && stalled >= STALL;
         if wants_probe
             && last_probe.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL)
         {
@@ -390,13 +587,19 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
 
         let probe = probe_result.filter(|_| probe_is_current);
         let auto = recovery::auto_recover();
-        let x_wait = matches!(class, Class::WaitingOnX { confirmed: true, .. });
-        let blocked_wait = matches!(class, Class::Blocked { .. });
-        let actionable = (x_wait
+        let confirmed_x = matches!(class, Class::WaitingOnX { confirmed: true, .. });
+        let unconfirmed_x = matches!(class, Class::WaitingOnX { confirmed: false, .. });
+        let blocked_wait = class.can_restart_after_block();
+        let actionable = (confirmed_x
             && stalled >= recovery::RESTART_AFTER
             && probe == Some(true))
-            || (blocked_wait && stalled >= recovery::BLOCKED_RESTART_AFTER);
-        let refused = actionable && auto && bounded(IO_LIMIT, recovery::loop_guard).unwrap_or(true);
+            || ((unconfirmed_x || blocked_wait)
+                && stalled >= recovery::BLOCKED_RESTART_AFTER
+                && probe == Some(true));
+        let refused = actionable
+            && auto
+            && (bounded(IO_LIMIT, recovery::loop_guard).unwrap_or(false)
+                || memory_loop_guard());
         let decision = recovery::decide(stalled, class, beat.modal_count() > 0, probe, auto, refused);
 
         // Reports alone do not imply a fault the user can act on. Only alert
@@ -466,11 +669,11 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
                     last_attempt = Some(Instant::now());
                     #[cfg(target_os = "linux")]
                     match class {
-                        Class::WaitingOnX { .. } => {
+                        Class::WaitingOnX { confirmed: true, .. } => {
                             restart_if_still_waiting(&beat, now, class, started.elapsed(), probe)
                         }
-                        Class::Blocked { syscall } => {
-                            restart_after_blocked_wait(&beat, now, class, started.elapsed(), syscall)
+                        Class::WaitingOnX { .. } | Class::Blocked { .. } => {
+                            restart_after_parked_wait(&beat, now, class, started.elapsed())
                         }
                         _ => {}
                     }
@@ -507,7 +710,8 @@ fn restart_if_still_waiting(
     let pinned = identity(socket.as_raw_fd());
     if pinned.is_none() || !is_our_x_socket(socket.as_raw_fd()) { return; }
     let valid = || {
-        identity(fd) == pinned
+        !exiting()
+            && identity(fd) == pinned
             && still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class))
     };
     if !valid() { return; }
@@ -518,19 +722,27 @@ fn restart_if_still_waiting(
     .flatten();
     let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
     if !matches!(layout, Some(Ok(()))) {
-        log::warn!("automatic recovery postponed: could not save the recovery layout");
-        return;
+        // The layout is a convenience. A read-only or hung settings directory
+        // must not turn a recoverable freeze into a permanent one; the next
+        // process falls back to window.toml.
+        log::warn!("could not save the recovery layout; restarting without it");
     }
     if !valid() || !probe_x_server() { return; }
     // A server grab can end just as the probe completes. Let the old
     // connection make progress before committing to a restart.
     std::thread::sleep(POLL);
     if !valid() { return; }
-    if !matches!(bounded(IO_LIMIT, recovery::record_restart), Some(Ok(true))) {
-        log::warn!("automatic recovery postponed: could not reserve a restart");
+    // Reserve the restart last. Checking `valid()` after this used to leave a
+    // restart in the history for a process that recovered during the write;
+    // three such races disabled automatic recovery for ten minutes.
+    if !reserve_restart() {
         return;
     }
-    if !valid() { return; }
+    // The UI may have recovered while the history was being written. Do not
+    // replace a working window; one budget entry may be left behind.
+    if !valid() {
+        return;
+    }
 
     recovery::mark_recovering();
     if unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
@@ -549,14 +761,15 @@ fn restart_if_still_waiting(
 /// layout are written first. The process is not killed; `execv` replaces it,
 /// so the recovery path is the same one the X case uses.
 #[cfg(target_os = "linux")]
-fn restart_after_blocked_wait(
+fn restart_after_parked_wait(
     beat: &Heartbeat,
     frame: u64,
     expected: Class,
     uptime: Duration,
-    syscall: i64,
 ) {
-    let valid = || still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class));
+    let valid = || {
+        !exiting() && still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class))
+    };
     if !valid() { return; }
 
     let report = bounded(IO_LIMIT, move || {
@@ -565,19 +778,21 @@ fn restart_after_blocked_wait(
     .flatten();
     let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
     if !matches!(layout, Some(Ok(()))) {
-        log::warn!("automatic recovery postponed: could not save the recovery layout");
-        return;
+        log::warn!("could not save the recovery layout; restarting without it");
     }
     if !valid() { return; }
-    if !matches!(bounded(IO_LIMIT, recovery::record_restart), Some(Ok(true))) {
-        log::warn!("automatic recovery postponed: could not reserve a restart");
+    if !reserve_restart() {
         return;
     }
-    if !valid() { return; }
+    // The UI may have recovered while the history was being written. Do not
+    // replace a working window; one budget entry may be left behind.
+    if !valid() {
+        return;
+    }
 
     recovery::mark_recovering();
     log::error!(
-        "confirmed non-X stall in syscall {syscall}: restarting myterm without cutting the X socket"
+        "confirmed stall outside a confirmed X connection ({expected:?}): restarting myterm without cutting a socket"
     );
     recovery::restart_now();
 }
@@ -1043,7 +1258,7 @@ enum ReportKind {
     Stall,
     /// No first frame appeared before the startup deadline.
     Startup,
-    /// `myterm --dump-state` sent SIGUSR1; the UI may be healthy.
+    /// `myterm --dump-state` left a request file; the UI may be healthy.
     Requested,
 }
 
@@ -1075,7 +1290,9 @@ fn write_report_with(
             "The application has not drawn its first frame within {} seconds.",
             STARTUP_DEADLINE.as_secs()
         ),
-        ReportKind::Requested => "A state dump was requested with SIGUSR1 (myterm --dump-state).".into(),
+        ReportKind::Requested => {
+            "A state dump was requested with `myterm --dump-state`.".into()
+        }
     };
     let _ = writeln!(
         file,
@@ -1629,11 +1846,6 @@ pub fn install_stack_probe() {
             log::warn!("could not install the stall stack probe");
             return;
         }
-        // SIGUSR1 is the external "dump now" button: `myterm --dump-state`
-        // sends it, and the watcher writes the same report a stall would.
-        // `signal` rather than `sigaction` is enough here - the handler only
-        // sets an atomic flag.
-        libc::signal(libc::SIGUSR1, dump_signal as *const () as libc::sighandler_t);
         // Warm the unwinder now: the first `backtrace()` in a process loads
         // libgcc's unwinder, which is not something to do inside a signal
         // handler on a server that is not answering.
@@ -1641,12 +1853,6 @@ pub fn install_stack_probe() {
         let count = libc::backtrace(warm.as_mut_ptr() as *mut *mut libc::c_void, 8);
         STACK_READY.store(count > 0, Ordering::SeqCst);
     }
-}
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" fn dump_signal(_signal: libc::c_int) {
-    // Async-signal-safe: one atomic store.
-    DUMP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 #[cfg(target_os = "linux")]
@@ -2210,8 +2416,30 @@ mod tests {
         unsafe { std::env::remove_var("MYTERM_HOME") };
 
         let text = std::fs::read_to_string(&report).unwrap();
-        assert!(text.contains("A state dump was requested with SIGUSR1"));
+        assert!(text.contains("A state dump was requested with `myterm --dump-state`"));
         assert!(text.contains("diagnosis: event loop"));
+    }
+
+    #[test]
+    fn a_dump_request_is_consumed_only_by_its_pid() {
+        let _env = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        let request = recovery::dump_request_path();
+
+        recovery::request_dump(std::process::id() + 1).unwrap();
+        read_dump_request();
+        dump_if_requested(Duration::from_secs(1));
+        assert!(request.is_file(), "another pid's request was consumed");
+
+        recovery::request_dump(std::process::id()).unwrap();
+        read_dump_request();
+        dump_if_requested(Duration::from_secs(1));
+        assert!(!request.exists(), "our request was not consumed");
+        let reports = std::fs::read_dir(dir.path().join("crash")).unwrap().count();
+        assert!(reports > 0, "no report was written for the request");
+
+        unsafe { std::env::remove_var("MYTERM_HOME") };
     }
 
     #[test]

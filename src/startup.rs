@@ -78,11 +78,20 @@ pub struct Args {
     #[serde(default)]
     #[arg(long, hide = true)]
     safe_mode: bool,
-    /// Send SIGUSR1 to a running myterm so its watchdog writes a state dump.
+    /// Internal: check whether the desktop input method answers, then exit.
+    ///
+    /// This is a fresh process, so it can call `XOpenIM` without forking a
+    /// multithreaded GUI; the parent kills it if it does not answer.
+    #[serde(default)]
+    #[arg(long, hide = true)]
+    probe_ime: bool,
+    /// Ask a running myterm for a state dump.
     ///
     /// `myterm --dump-state` uses the pid recorded by the single-instance
-    /// lock; `myterm --dump-state 1234` names one explicitly. Hidden from
-    /// `--help` because it is a diagnostic tool, not a way to start a window.
+    /// lock; `myterm --dump-state 1234` names one explicitly. The request is a
+    /// file in the settings directory, not a signal: an older myterm has no
+    /// handler and a recycled pid can be any process. Hidden from `--help`
+    /// because it is a diagnostic tool, not a way to start a window.
     #[serde(default)]
     #[arg(
         long,
@@ -120,29 +129,25 @@ impl Args {
         self.recover
     }
 
-    /// The pid a `--dump-state` request should signal, if this launch is one.
+    /// Whether this is the short-lived input-method probe process.
+    pub fn is_ime_probe(&self) -> bool {
+        self.probe_ime
+    }
+
+    /// The pid a `--dump-state` request should target, if this launch is one.
     pub fn dump_state_target(&self) -> Option<u32> {
         self.dump_state
     }
 
-    /// Ask the desktop input method whether it can open, without putting the
-    /// UI thread's Xlib connection at risk.
+    /// Probe the desktop input method in this process.
     ///
-    /// `XOpenIM` is the one call on the startup path that can wait for ever:
-    /// when fcitx (or another XIM server) is wedged it parks the caller in
-    /// `ppoll` with no timeout. Doing that on the main connection is exactly
-    /// the 12-04 freeze. The probe therefore runs in a forked child with its
-    /// own `Display`; the parent waits a couple of seconds and kills it. A
-    /// child that cannot finish in time means "do not use XIM this run", and
-    /// `main` clears `XMODIFIERS` before winit ever reads it.
-    ///
-    /// A missing `XMODIFIERS` means no external input method was configured:
-    /// the answer is `true` and there is nothing to disable.
+    /// Only the short-lived `--probe-ime` process calls this: it is fresh, so
+    /// `XOpenIM` can block here without touching the GUI process. A missing
+    /// `XMODIFIERS` means no external input method was configured.
     #[cfg(target_os = "linux")]
-    pub fn input_method_answers(limit: std::time::Duration) -> bool {
+    pub fn probe_input_method_once() -> bool {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        use std::time::Instant;
 
         let Some(modifiers) = std::env::var_os("XMODIFIERS") else {
             return true;
@@ -158,45 +163,73 @@ impl Args {
             return false;
         };
 
-        // SAFETY: this runs from `main` before eframe has created a thread.
-        // The child only talks to its own Xlib connection and then `_exit`s;
-        // it never returns into the post-fork image of a threaded program.
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            // A probe that cannot be started must not disable a working IME.
-            return true;
+        // Match winit's locale setup closely enough that a working desktop is
+        // not reported broken just because the probe skipped it.
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as *const _);
         }
-        if pid == 0 {
-            let code = input_method_probe_child(&display, &modifiers);
-            unsafe { libc::_exit(code) };
+        let parent = unsafe { libc::getppid() };
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            // The GUI may exec into a restart while the probe is stuck; the
+            // parent pid survives exec, so PDEATHSIG alone would not stop this
+            // helper. A hard alarm caps it even then.
+            libc::alarm(5);
         }
+        if unsafe { libc::getppid() } != parent {
+            return false;
+        }
+        input_method_probe_child(&display, &modifiers) == 0
+    }
 
+    /// Ask a fresh helper process whether the input method answers.
+    ///
+    /// The GUI never forks its multithreaded image: it starts a new `myterm
+    /// --probe-ime`, waits a bounded time, and kills it if it is wedged. A
+    /// helper that cannot be started is treated as "unknown, keep XIM" so a
+    /// launcher/environment problem does not silently disable Chinese input.
+    #[cfg(target_os = "linux")]
+    pub fn input_method_answers(limit: std::time::Duration) -> bool {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let Ok(mut child) = Command::new(exe)
+            .arg("--probe-ime")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return true;
+        };
         let deadline = Instant::now() + limit;
         loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            if waited == pid {
-                // Exit code 0: XOpenIM returned and was closed cleanly.
-                return status == 0;
-            }
-            if waited < 0 {
-                // EINTR or a vanished child: try once more on the next tick
-                // unless the deadline has passed.
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINTR) {
-                    return true;
-                }
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {}
+                Err(_) => return true,
             }
             if Instant::now() >= deadline {
-                // The child is stuck in XOpenIM or in the X connection.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
+                let _ = child.kill();
+                // SIGKILL is not guaranteed to reap a process in an
+                // uninterruptible syscall. Never block the GUI on it.
+                let reap_deadline = Instant::now() + std::time::Duration::from_secs(1);
+                while Instant::now() < reap_deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
                 }
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn probe_input_method_once() -> bool {
+        true
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -276,14 +309,18 @@ impl Args {
 
 /// The child half of [`Args::input_method_answers`].
 ///
-/// Runs after `fork`, with its own Xlib display. A return value other than 0
-/// is only diagnostic; the parent treats any non-zero exit as "not usable".
+/// Runs in the short-lived `--probe-ime` process, with its own Xlib display.
+/// A return value other than 0 is only diagnostic; the parent treats any
+/// non-zero exit as "not usable".
 #[cfg(target_os = "linux")]
-fn input_method_probe_child(display: &std::ffi::CStr, modifiers: &std::ffi::CStr) -> i32 {
+fn input_method_probe_child(
+    display: &std::ffi::CStr,
+    modifiers: &std::ffi::CStr,
+) -> i32 {
     use std::ptr;
 
-    // SAFETY: the fork happened before eframe created any threads; this
-    // function uses only its own display and exits without unwinding.
+    // SAFETY: this runs in the short-lived `--probe-ime` process, which has
+    // not started any threads. It uses only its own display and exits.
     unsafe {
         let Ok(xlib) = x11_dl::xlib::Xlib::open() else {
             return 2;

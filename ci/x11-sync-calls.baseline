@@ -1,15 +1,55 @@
-      3 event_processor.rs
-      1 ime/callbacks.rs
-      4 ime/context.rs
-      2 ime/inner.rs
-      2 ime/input_method.rs
-      2 mod.rs
-      4 monitor.rs
-      3 util/geometry.rs
-      1 util/input.rs
-      1 util/modifiers.rs
-      4 util/randr.rs
-      1 util/window_property.rs
-      5 window.rs
-      4 xdisplay.rs
-      1 xsettings.rs
+dnd.rs	self.xconn.get_property(
+dnd.rs	self.xconn.get_property(window, atoms[XdndSelection], atoms[TextUriList])
+event_processor.rs	(wt.xconn.xlib.XFilterEvent)(xev, {
+event_processor.rs	.get_property(
+ime/context.rs	(xconn.xlib.XCreateIC)(
+ime/context.rs	(xconn.xlib.XCreateIC)(
+ime/context.rs	(xconn.xlib.XCreateIC)(
+ime/context.rs	(xconn.xlib.XSetICFocus)(self.ic);
+ime/context.rs	(xconn.xlib.XSetICValues)(
+ime/context.rs	(xconn.xlib.XUnsetICFocus)(self.ic);
+ime/inner.rs	unsafe { (xconn.xlib.XCloseIM)(im) };
+ime/inner.rs	unsafe { (xconn.xlib.XDestroyIC)(ic) };
+ime/input_method.rs	(xconn.xlib.XOpenIM)(xconn.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+ime/input_method.rs	if !(xconn.xlib.XGetIMValues)(
+mod.rs	.reply()
+monitor.rs	let primary = self.xcb_connection().randr_get_output_primary(root.root)?.reply()?.output;
+monitor.rs	let reply = conn.randr_get_screen_resources(root.root)?.reply()?;
+monitor.rs	let reply = conn.randr_get_screen_resources_current(root.root)?.reply()?;
+monitor.rs	let reply = cookie.reply()?;
+util/geometry.rs	.get_property(root, client_list_atom, xproto::Atom::from(xproto::AtomEnum::WINDOW))
+util/geometry.rs	.get_property(window, extents_atom, xproto::Atom::from(xproto::AtomEnum::CARDINAL))
+util/geometry.rs	.translate_coords(window, root)
+util/geometry.rs	let parent = self.xcb_connection().query_tree(window)?.reply()?.parent;
+util/geometry.rs	pub fn get_geometry(
+util/geometry.rs	pub fn translate_coords(
+util/geometry.rs	self.get_geometry(outer_window).expect("Failed to get outer window geometry");
+util/geometry.rs	self.get_geometry(window).expect("Failed to get inner window geometry");
+util/geometry.rs	self.xcb_connection().get_geometry(window)?.reply().map_err(Into::into)
+util/geometry.rs	self.xcb_connection().translate_coordinates(window, root, 0, 0)?.reply().map_err(Into::into)
+util/input.rs	.reply()
+util/modifiers.rs	let keymap = xconn.xcb_connection().get_modifier_mapping().expect("get_modifier_mapping failed").reply().expect("get_modifier_mapping failed");
+util/randr.rs	.and_then(|r| r.reply().map_err(X11Error::from))
+util/randr.rs	.reply()
+util/randr.rs	Ok(self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?.mode)
+util/randr.rs	self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?;
+util/window_property.rs	.get_property(
+util/window_property.rs	.reply()?;
+util/wm.rs	self.get_property(
+util/wm.rs	self.get_property(root, supported_atom, xproto::Atom::from(xproto::AtomEnum::ATOM))
+util/wm.rs	self.get_property(root_window_wm_check.into(), wm_name_atom, utf8_string_atom);
+window.rs	.and_then(|cookie| cookie.reply().ok())
+window.rs	.and_then(|cookie| cookie.reply().ok())
+window.rs	.get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])
+window.rs	.reply()
+window.rs	.reply())
+window.rs	.reply()?
+window.rs	match self.xconn.get_geometry(self.xwindow) {
+window.rs	match self.xconn.get_property(
+window.rs	match self.xconn.translate_coords(self.xwindow, self.root) {
+xdisplay.rs	.reply()
+xdisplay.rs	.reply()
+xdisplay.rs	.reply()
+xdisplay.rs	let selector_window = xcb.get_selection_owner(xsettings_screen).ok()?.reply().ok()?.owner;
+xsettings.rs	let owner = self.xcb_connection().get_selection_owner(xsettings_screen)?.reply()?;
+xsettings.rs	self.get_property(owner.owner, atoms[_XSETTINGS_SETTINGS], atoms[_XSETTINGS_SETTINGS])?;

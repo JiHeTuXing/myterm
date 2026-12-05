@@ -420,7 +420,7 @@ fn row(
     // When the two together do not fit - which is the normal case at the
     // default 250-point panel and a Chinese name - the address wins the space
     // it needs and the name is cut. A row's job is to say which host it is, and
-    // two sessions called "服务器" are told apart by 203.0.113.10, not by the
+    // two sessions called "服务器" are told apart by 192.0.2.10, not by the
     // name. The ellipsis keeps it visible that the name is short of its full
     // text, and the hover tip still has both in full.
     let name_left = mark.right() + 6.0;

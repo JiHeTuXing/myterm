@@ -2,6 +2,7 @@ name: release
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
     # `lite` used to be a second release branch, which let the two drift apart
     # and produced artefacts whose tag named the other branch. Everything lands
@@ -24,11 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test
-        run: cargo test --lib -j 2
+        run: cargo test --workspace --locked -j 2
       - name: No new synchronous XIM/Xlib waits
         # The second field freeze was a family of calls that wait for another
         # process with no deadline. This catches a new one before it ships.
         run: bash ci/x11-sync-calls.sh
+      - name: No known machine credential in the tree
+        run: bash ci/no-known-secrets.sh
       # The frame path is the thing that froze in the field, and it is not
       # visible from the source: three `_NET_WM_STATE` reads and four
       # `GetGeometry` reads per frame looked harmless and were ~400 round trips
@@ -73,9 +76,12 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
+      - name: Test (Windows)
+        shell: pwsh
+        run: cargo test --lib --locked
       - name: Build (release)
         shell: pwsh
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Package zip
         shell: pwsh
         run: |
@@ -118,7 +124,7 @@ jobs:
             dist/*.deb
             dist/*.debug
             dist/build-error-*.log
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   linux-arm64:
     name: linux-arm64 (glibc 2.28)
@@ -147,10 +153,11 @@ jobs:
             dist/*.deb
             dist/*.debug
             dist/build-error-*.log
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   release:
     name: Publish pre-release
+    if: github.event_name != 'pull_request'
     needs: [windows-x64, linux-amd64, linux-arm64]
     runs-on: ubuntu-latest
     permissions:

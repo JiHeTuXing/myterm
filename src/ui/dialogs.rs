@@ -980,7 +980,10 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
         .iter()
         .position(|look| *look == config.theme)
         .unwrap_or(0);
-    let names: Vec<&str> = LOOKS.iter().map(|look| look.label()).collect();
+    let names: Vec<&str> = LOOKS
+        .iter()
+        .map(|look| crate::i18n::tr(look.label()))
+        .collect();
     if let Some(index) = theme::segmented(ui, &names, current) {
         let picked = LOOKS[index];
         if picked != config.theme {

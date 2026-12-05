@@ -16,38 +16,50 @@ fn main() -> eframe::Result {
     env_logger::init();
     let cli = Args::parse();
 
-    // `myterm --dump-state [PID]` is a diagnostic command, not a window: ask a
-    // running instance's watchdog to write the same report a stall would.
-    // This is the external trigger for the one situation where the UI cannot
-    // be used to ask for anything.
+    // The input-method probe is a fresh process on purpose: `XOpenIM` can
+    // block for ever, and a fresh process can be killed without risking the
+    // GUI's threads or locks. It exits before recovery/config/eframe.
+    if cli.is_ime_probe() {
+        std::process::exit(if myterm::startup::Args::probe_input_method_once() {
+            0
+        } else {
+            1
+        });
+    }
+
+    // `myterm --dump-state [PID]` is a diagnostic command, not a window. It
+    // leaves a request file in the target's settings directory; the target's
+    // watchdog (or startup guard, if the window never appeared) notices it and
+    // writes the same report a stall would. A request file is used instead of
+    // a signal so this can never kill an older myterm, or any other process
+    // that happens to occupy a recycled pid.
     if let Some(pid) = cli.dump_state_target() {
-        #[cfg(unix)]
-        {
-            let pid = if pid == 0 {
+        let pid = if pid == 0 {
+            #[cfg(unix)]
+            {
                 myterm::single_instance::SingleInstance::owner_pid().unwrap_or(0)
-            } else {
-                pid
-            };
-            if pid == 0 {
-                eprintln!(
-                    "[myterm] no running instance was found in this settings directory; \
-                     pass a pid: myterm --dump-state <pid>"
-                );
-            } else {
-                // SAFETY: `kill` only needs a pid and a signal number.
-                let sent = unsafe { libc::kill(pid as i32, libc::SIGUSR1) } == 0;
-                if sent {
-                    eprintln!("[myterm] asked pid {pid} for a state dump");
-                } else {
-                    eprintln!(
-                        "[myterm] could not signal pid {pid}: {}",
-                        std::io::Error::last_os_error()
-                    );
-                }
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        } else {
+            pid
+        };
+        if pid == 0 {
+            eprintln!(
+                "[myterm] no running instance was found in this settings directory; \
+                 pass a pid: myterm --dump-state <pid>"
+            );
+        } else {
+            match myterm::recovery::request_dump(pid) {
+                Ok(path) => eprintln!(
+                    "[myterm] asked pid {pid} for a state dump ({})",
+                    path.display()
+                ),
+                Err(err) => eprintln!("[myterm] could not request a state dump: {err}"),
             }
         }
-        #[cfg(not(unix))]
-        eprintln!("[myterm] --dump-state is only supported on Unix");
         return Ok(());
     }
 
@@ -58,10 +70,24 @@ fn main() -> eframe::Result {
     // environment cannot support it.
     myterm::recovery::arm();
     myterm::watchdog::install_stack_probe();
+    // The request-file reader is on its own thread: a hung settings directory
+    // must not park the startup guard or the watchdog before they can help.
+    myterm::watchdog::arm_dump_watcher();
+
+    // Arm the startup guard before reading the config or taking the
+    // single-instance lock. Those touch the settings directory and can block
+    // on a dead network mount; the previous order left exactly that window
+    // unprotected while holding the lock. A `--recover` file asking for safe
+    // mode is read below; if the first attempt hangs and the guard retries
+    // once without XIM, the second process sees the file and keeps safe mode.
+    myterm::watchdog::arm_startup_guard(cli.is_safe_mode());
 
     #[cfg(windows)]
     let instance = match myterm::instance::Instance::start(&cli) {
-        Ok(myterm::instance::Launch::Forwarded) => return Ok(()),
+        Ok(myterm::instance::Launch::Forwarded) => {
+            myterm::watchdog::disarm_startup_guard();
+            return Ok(());
+        }
         Ok(myterm::instance::Launch::Window(instance)) => instance,
         Err(err) => {
             rfd::MessageDialog::new()
@@ -109,6 +135,26 @@ fn main() -> eframe::Result {
         }
     }
 
+    // A probe that cannot answer must not become a window that never appears.
+    // It runs before the single-instance lock: the probe starts a separate
+    // `--probe-ime` process, and it must not inherit the lock file. If the
+    // parent is killed during the probe, an orphan holding that lock would make
+    // every later launch refuse to start with a pid that is still alive but
+    // shows no window. A second launch may probe twice; that is a much smaller
+    // problem than a stale lock.
+    if !ime_disabled
+        && !keep_xim
+        && std::env::var_os("XMODIFIERS").is_some()
+        && !myterm::startup::Args::input_method_answers(std::time::Duration::from_secs(4))
+    {
+        // SAFETY: still the only thread; eframe has not been entered.
+        unsafe { std::env::remove_var("XMODIFIERS") };
+        ime_notice = true;
+        eprintln!(
+            "[myterm] the desktop input method did not answer; running without XIM"
+        );
+    }
+
     // One window per settings directory on Unix.
     //
     // Windows forwards a second launch into the running window; Unix had no
@@ -141,6 +187,9 @@ fn main() -> eframe::Result {
             // backend failed on a machine without zenity - so a failure here
             // must not turn a clean refusal into a crash: the message above is
             // already on stderr and in the journal.
+            // This launch will never open a window; stand the guard down before
+            // the possibly-blocking refusal dialog.
+            myterm::watchdog::disarm_startup_guard();
             if std::env::var_os("DISPLAY").is_some() {
                 let _ = std::panic::catch_unwind(|| {
                     rfd::MessageDialog::new()
@@ -164,29 +213,12 @@ fn main() -> eframe::Result {
         }
     };
 
-    // A probe that cannot answer must not become a window that never appears.
-    // It is deliberately after the single-instance lock: a second click must
-    // not start a second probe and a second window.
-    if !ime_disabled
-        && !keep_xim
-        && std::env::var_os("XMODIFIERS").is_some()
-        && !myterm::startup::Args::input_method_answers(std::time::Duration::from_secs(2))
-    {
-        // SAFETY: still the only thread; eframe has not been entered.
-        unsafe { std::env::remove_var("XMODIFIERS") };
-        ime_notice = true;
-        eprintln!(
-            "[myterm] the desktop input method did not answer; running without XIM"
-        );
-    }
-
     // The watchdog inside `App` starts with the first frame. Everything
     // before that - the X connection, `XOpenIM`, GL context creation - has no
-    // heartbeat, so a hang there was invisible. This guard covers that gap:
-    // after the deadline it writes the same report, then retries once with
-    // XIM off. A safe-mode retry that still cannot draw aborts (leaving a
-    // core) instead of sitting there for ever.
-    myterm::watchdog::arm_startup_guard(safe_mode);
+    // heartbeat, so a hang there was invisible. The guard armed above covers
+    // that gap: after the deadline it writes the same report, then retries
+    // once with XIM off. A safe-mode retry that still cannot draw aborts
+    // (leaving a core) instead of sitting there for ever.
     let mut startup = cli.into_startup(&config);
     startup.safe_mode = safe_mode;
     startup.ime_disabled = ime_notice;

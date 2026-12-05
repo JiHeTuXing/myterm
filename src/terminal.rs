@@ -527,6 +527,8 @@ pub struct ExportCursor {
     live_row: u16,
     done: bool,
     initialized: bool,
+    /// Output changes after this make the walk inconsistent.
+    start_tick: u64,
 }
 
 impl Emulator {
@@ -912,6 +914,7 @@ impl Emulator {
                 offset: depth,
                 oldest_stamp_row,
                 initialized: true,
+                start_tick: self.output_tick,
                 ..Default::default()
             }
         });
@@ -952,6 +955,16 @@ impl Emulator {
         }
         self.parser.screen_mut().set_scrollback(saved);
         (out, cursor.done)
+    }
+
+    /// Whether output or a resize changed the buffer since the cursor started.
+    ///
+    /// The worker releases the lock between chunks so the UI can draw; output
+    /// arriving in that gap shifts scrollback offsets and stamp indices. The
+    /// worker discards the partial file rather than writing a corrupt log.
+    pub fn export_stale(&self, cursor: &ExportCursor) -> bool {
+        self.output_tick != cursor.start_tick
+            || self.parser.screen().size() != (cursor.rows, cursor.cols)
     }
 
     /// The same text, with the time each row was written in front of it.
@@ -1059,10 +1072,17 @@ impl Emulator {
     pub fn word_bounds(&self, row: u16, col: u16) -> ((u16, u16), (u16, u16)) {
         let cols = self.parser.screen().size().1;
         let at = |column: u16| -> Option<char> {
-            self.parser
-                .screen()
-                .cell(row, column)
-                .and_then(|cell| cell.contents().chars().next())
+            let screen = self.parser.screen();
+            let cell = screen.cell(row, column)?;
+            if cell.is_wide_continuation() {
+                // The second half of a CJK glyph has no contents; use the base
+                // cell so double-click selects the whole character.
+                screen
+                    .cell(row, column.saturating_sub(1))
+                    .and_then(|base| base.contents().chars().next())
+            } else {
+                cell.contents().chars().next()
+            }
         };
         let col = col.min(cols.saturating_sub(1));
         // A click on a blank selects the run of blanks, the way every editor
@@ -1683,6 +1703,20 @@ mod tests {
             }
         }
         assert_eq!(actual, expected, "the chunked export changed the text");
+    }
+
+    /// Output arriving between chunks invalidates the walk; the worker must
+    /// discard the partial log instead of writing shifted rows.
+    #[test]
+    fn output_during_a_chunked_export_is_detected() {
+        let mut emu = Emulator::new(4, 20, 100);
+        for index in 0..12 {
+            emu.feed(format!("line{index}\r\n").as_bytes());
+        }
+        let mut cursor = None;
+        let _ = emu.export_chunk(&mut cursor, 3);
+        emu.feed(b"new output\r\n");
+        assert!(emu.export_stale(cursor.as_ref().unwrap()));
     }
 
     /// Search has to find text on the live screen and in the history behind
