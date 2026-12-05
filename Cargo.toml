@@ -112,3 +112,8 @@ egui-winit = { path = "vendor/egui-winit" }
 # X round trip with no timeout, and eframe calls them on every frame. See
 # vendor/README.md for the full list of changes.
 winit = { path = "vendor/winit" }
+# vt100's scrollback is counted in rows and has no setter for the limit. A
+# wide window allocates wider rows, so the line count that was safe at 80
+# columns can exceed the byte budget at 1000. One small method is added; see
+# vendor/vt100/src/grid.rs and vendor/README.md.
+vt100 = { path = "vendor/vt100" }

@@ -1187,6 +1187,22 @@ fn config_page(
                 )
                 .changed();
             ui.end_row();
+
+            let estimate_rows =
+                crate::terminal::effective_scrollback(config.scrollback, config.default_cols);
+            let estimate_mb = estimate_rows
+                .saturating_mul(usize::from(config.default_cols.max(1)))
+                .saturating_mul(std::mem::size_of::<vt100::Cell>())
+                / (1024 * 1024);
+            ui.label(
+                egui::RichText::new(t!(
+                    "Approximately {0} MB per view at the default width",
+                    estimate_mb
+                ))
+                .size(11.0)
+                .color(theme::muted(ui)),
+            );
+            ui.end_row();
         });
     ui.add_space(2.0);
     changed |= ui

@@ -60,6 +60,9 @@ pub struct Args {
     /// Tab title
     #[arg(long, requires = "destination")]
     name: Option<String>,
+    /// Run with an isolated settings directory (sessions, layout, history)
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
     /// Open the SFTP file browser instead of an interactive SSH terminal
     #[arg(long, requires = "destination")]
     sftp: bool,
@@ -106,6 +109,11 @@ pub struct Args {
 impl Args {
     pub fn is_jumpserver(&self) -> bool {
         self.jumpserver
+    }
+
+    /// The isolated settings profile requested on the command line.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     /// Whether this launch asks for a particular connection.

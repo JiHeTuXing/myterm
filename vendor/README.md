@@ -4,7 +4,7 @@ Patched copies of dependencies, and nothing else. Every change is listed here
 with the reason, so an upgrade can be merged by hand instead of by diff-reading
 three crates.
 
-All three are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
+All four are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
 here touches `/home/lmz/vendor`, which is the offline registry for the whole
 machine.
 
@@ -119,3 +119,16 @@ Upstream status (checked 2026-12-03): winit 0.31.0-beta.4 still reads
 version. eframe 0.38.0 (`run.rs:227/382`, `glow_integration.rs:796/895/1433/
 1603/1612`) has more call sites than 0.36.2, not fewer. egui PR #7760 ("receive
 window scale factor and size via events") is still an open draft.
+
+## `vt100` 0.16.2
+
+**1. Scrollback can be trimmed after a resize.** `Screen::set_scrollback_len`
+and `Grid::set_scrollback_len` are new. The crate counts scrollback by rows and
+only resizes the visible rows on `set_size`; new rows use the new column count.
+A 64 MB budget therefore has to lower the row count when the window becomes
+wider, and the original public API had no setter.
+
+Only `src/screen.rs` and `src/grid.rs` changed. Removing this: delete
+`vendor/vt100`, drop the patch entry, rebuild, and expect wide-window
+scrollback memory to exceed the budget again. The upstream crate is MIT
+licensed; its `LICENSE` is kept alongside the source.

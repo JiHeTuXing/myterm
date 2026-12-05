@@ -795,12 +795,12 @@ fn restart_if_still_waiting(
     }
 
     recovery::mark_recovering();
-    if unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
-        recovery::clear_recovering();
-        return;
-    }
+    // The descriptor is `F_DUPFD_CLOEXEC`; `execv` closes it with the rest of
+    // the image. Do not shut the socket down first and then sleep: the old UI
+    // thread can wake from that shutdown and return out of `main` before the
+    // watchdog reaches `restart_now`, losing every session. Replacing the
+    // image directly is both faster and race-free.
     log::error!("confirmed X11 stall: restarting myterm");
-    std::thread::sleep(Duration::from_secs(3));
     recovery::restart_now();
 }
 
@@ -1671,10 +1671,23 @@ pub fn record_fact(label: &'static str, value: impl Into<String>) {
 
 /// Record what the machine looked like when the window opened.
 ///
-/// Called once from the UI thread as the window is created; every query here
-/// is one the report must not have to make while the X server is not serving
-/// this client.
+/// Called once as the window is created. The queries themselves run on a
+/// helper thread: `.reply()` has no deadline, and a server that stops serving
+/// this client would otherwise keep the first frame from ever being drawn.
+/// A thread stuck in that call is one leak, not a frozen window.
 pub fn record_startup_facts() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("myterm-startup-facts".into())
+            .spawn(record_startup_facts_blocking)
+        {
+            log::warn!("could not start the startup-facts thread: {err}");
+        }
+    });
+}
+
+fn record_startup_facts_blocking() {
     record_fact(
         "session",
         std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),

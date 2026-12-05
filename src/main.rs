@@ -15,6 +15,12 @@ use myterm::ui::App;
 fn main() -> eframe::Result {
     env_logger::init();
     let cli = Args::parse();
+    if let Some(profile) = cli.profile() {
+        if let Err(err) = myterm::config::set_profile(profile) {
+            eprintln!("[myterm] {err:#}");
+            std::process::exit(2);
+        }
+    }
 
     // The input-method probe is a fresh process on purpose: `XOpenIM` can
     // block for ever, and a fresh process can be killed without risking the
@@ -166,10 +172,21 @@ fn main() -> eframe::Result {
     //
     // `--recover` takes the same lock: it *is* the window, restarted, and the
     // old process has already exited by the time it runs.
-    // A launch that names a connection is a request for that session, not a
-    // stray second click, so it is allowed a window of its own.
+    //
+    // Every ordinary launch takes the lock, including `--host` / `--session`.
+    // Those used to bypass it so a second destination could open its own
+    // window, but two windows sharing one settings directory overwrote each
+    // other's sessions, layout and history. The handoff that will put the new
+    // destination in a tab of the running window is a separate change; until
+    // then a second launch is refused with an explanation.
+    //
+    // `--jumpserver` stays exempt for now: the JumpServer connector templates
+    // pass the temporary token on the command line and cannot yet be changed
+    // without confirming that client's transport. This is a documented gap,
+    // not the old silent bypass.
     #[cfg(unix)]
-    let _instance = if cli.asks_to_connect() {
+    let _instance = if cli.is_jumpserver() {
+        log::warn!("--jumpserver bypasses the single-instance lock until the launch handoff is wired");
         None
     } else {
         match myterm::single_instance::SingleInstance::acquire() {
@@ -179,7 +196,7 @@ fn main() -> eframe::Result {
             let pid = myterm::single_instance::SingleInstance::owner_pid();
             eprintln!(
                 "[myterm] another window is already running for this settings directory{}; \
-                 close it first, or use MYTERM_HOME to run a second one",
+                 close it first, or start an isolated one with --profile <name>",
                 pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
             );
             // A launcher shows nothing on stderr, so say it visibly too. The
@@ -196,7 +213,7 @@ fn main() -> eframe::Result {
                         .set_title(APP_NAME)
                         .set_level(rfd::MessageLevel::Warning)
                         .set_description(format!(
-                            "myterm is already running{}.\n\nIf its window is not visible, it may have stopped responding - close it from the task manager and start it again.",
+                            "myterm is already running{}.\n\nClose that window first, or start an isolated instance with `myterm --profile <name>`. If the window is not visible, it may have stopped responding - close it from the task manager and start it again.",
                             pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
                         ))
                         .show();

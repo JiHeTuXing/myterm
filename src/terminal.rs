@@ -464,9 +464,30 @@ fn osc_color(code: u8, rgb: [u8; 3]) -> Vec<u8> {
 // Emulator
 // ---------------------------------------------------------------------------
 
+/// A byte ceiling for one view's scrollback.
+///
+/// vt100 stores every cell (32 bytes) in every row, so a line count alone says
+/// nothing about memory: 20k rows at 80 columns is ~51 MB, the same count at
+/// 1000 columns would be ~640 MB. The byte budget is the real limit; the
+/// configured line count is an upper bound that is reduced for wide windows.
+pub const SCROLLBACK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Clamp a requested scrollback line count to [`SCROLLBACK_BUDGET_BYTES`].
+pub fn effective_scrollback(requested: usize, cols: u16) -> usize {
+    let cols = usize::from(cols.max(1));
+    let per_row = cols.saturating_mul(std::mem::size_of::<vt100::Cell>());
+    if per_row == 0 {
+        return requested;
+    }
+    requested.min(SCROLLBACK_BUDGET_BYTES / per_row)
+}
+
 /// One terminal session's screen state.
 pub struct Emulator {
     parser: vt100::Parser<TermCallbacks>,
+    /// The configured line count before the byte budget is applied. Kept so a
+    /// resize can recalculate the effective count for the new width.
+    scrollback_requested: usize,
     scanner: QueryScanner,
     charsets: CharsetFilter,
     /// Bumped on every visible change so the UI can skip idle repaints.
@@ -537,9 +558,10 @@ impl Emulator {
             parser: vt100::Parser::new_with_callbacks(
                 rows.max(1),
                 cols.max(1),
-                scrollback,
+                effective_scrollback(scrollback, cols),
                 TermCallbacks::default(),
             ),
+            scrollback_requested: scrollback,
             scanner: QueryScanner::default(),
             charsets: CharsetFilter::default(),
             version: 0,
@@ -683,9 +705,10 @@ impl Emulator {
         self.parser = vt100::Parser::new_with_callbacks(
             rows.max(1),
             cols.max(1),
-            scrollback,
+            effective_scrollback(scrollback, cols),
             TermCallbacks::default(),
         );
+        self.scrollback_requested = scrollback;
         self.scanner = QueryScanner::default();
         self.charsets = CharsetFilter::default();
         self.scroll_offset = 0;
@@ -732,6 +755,12 @@ impl Emulator {
         let (rows, cols) = (rows.max(2), cols.max(2));
         if (cur_rows, cur_cols) != (rows, cols) {
             self.parser.screen_mut().set_size(rows, cols);
+            // The budget is fixed, but a new column count changes how many
+            // rows fit inside it. Drop the excess before new, wider rows are
+            // pushed into the scrollback.
+            self.parser
+                .screen_mut()
+                .set_scrollback_len(effective_scrollback(self.scrollback_requested, cols));
             self.version += 1;
         }
         (rows, cols)
@@ -2098,5 +2127,47 @@ mod colors {
         feed_osc(&mut emu, b"7;file://myhost/%00bad");
         assert_eq!(emu.cwd, None);
         assert_eq!(emu.cwd_tick, 0);
+    }
+
+    #[test]
+    fn scrollback_is_capped_by_the_byte_budget() {
+        let per_row = |cols: u16| usize::from(cols) * std::mem::size_of::<vt100::Cell>();
+        assert!(effective_scrollback(20_000, 80) * per_row(80) <= SCROLLBACK_BUDGET_BYTES);
+        assert_eq!(
+            effective_scrollback(200_000, 1000),
+            SCROLLBACK_BUDGET_BYTES / per_row(1000)
+        );
+        assert_eq!(effective_scrollback(20_000, 80), 20_000);
+        assert_eq!(effective_scrollback(0, 80), 0);
+    }
+
+    #[test]
+    fn an_unclosed_osc_does_not_freeze_the_screen() {
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.feed(b"\x1b]0;unterminated");
+        for _ in 0..100 {
+            emu.feed(&vec![b'x'; 1024]);
+        }
+        emu.feed(b"\r\nvisible-after-osc");
+        assert!(
+            emu.screen().contents().contains("visible-after-osc"),
+            "output after a broken OSC never reached the screen"
+        );
+    }
+
+    #[test]
+    fn widening_the_window_trims_the_scrollback() {
+        let mut emu = Emulator::new(24, 80, 20_000);
+        for _ in 0..3_000 {
+            emu.feed(b"line\r\n");
+        }
+        assert!(emu.history_len() > 2_000);
+        emu.resize(24, 1000);
+        assert!(
+            emu.history_len() <= effective_scrollback(20_000, 1000),
+            "resize kept {} rows, budget allows {}",
+            emu.history_len(),
+            effective_scrollback(20_000, 1000)
+        );
     }
 }

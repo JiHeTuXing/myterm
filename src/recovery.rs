@@ -472,11 +472,6 @@ pub fn mark_recovering() {
     RECOVERING.store(true, Ordering::SeqCst);
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn clear_recovering() {
-    RECOVERING.store(false, Ordering::SeqCst);
-}
-
 /// Install everything a restart needs. Called once from `main`, before the
 /// window exists.
 ///

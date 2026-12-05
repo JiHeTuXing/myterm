@@ -57,6 +57,20 @@ impl SingleInstance {
             match err.raw_os_error() {
                 Some(libc::EWOULDBLOCK) => return Ok(None),
                 _ => {
+                    // The filesystem cannot lock (NFS without lockd, for
+                    // example). Starting two windows here would reintroduce
+                    // the lost-update bug the lock exists to prevent, so fall
+                    // back to the pid the current owner wrote - advisory, but
+                    // enough to refuse a live second instance.
+                    if let Some(pid) = owner_pid_at(&path) {
+                        if pid != std::process::id() && process_is_alive(pid) {
+                            log::warn!(
+                                "could not lock {} ({err}); pid {pid} still owns it",
+                                path.display()
+                            );
+                            return Ok(None);
+                        }
+                    }
                     log::warn!("could not lock {}: {err}; starting anyway", path.display());
                     return Ok(Some(Self { _file: file }));
                 }
@@ -78,10 +92,19 @@ impl SingleInstance {
 
     /// The pid the holder recorded, for the message shown to the user.
     pub fn owner_pid() -> Option<u32> {
-        std::fs::read_to_string(crate::config::store_dir().join("myterm.lock"))
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
+        owner_pid_at(&crate::config::store_dir().join("myterm.lock"))
     }
+}
+
+fn owner_pid_at(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: `kill(pid, 0)` only checks for existence and permission.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 #[cfg(test)]

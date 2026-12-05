@@ -111,6 +111,18 @@ enum State {
 /// The state is kept between chunks, because a designation sequence - and, more
 /// often, its UTF-8 replacement - can straddle a packet boundary as easily as a
 /// word does.
+/// The string a `ESC ]`, `ESC P`, `ESC X`, `ESC ^` or `ESC _` opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringKind {
+    Osc,
+    Dcs,
+    SosPmApc,
+}
+
+/// The longest string payload kept for vte before a synthetic ST is emitted.
+/// This is far above a title or a cwd, and still bounds a malicious stream.
+const MAX_STRING_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Default)]
 pub struct CharsetFilter {
     state: State,
@@ -121,6 +133,9 @@ pub struct CharsetFilter {
     shifted: bool,
     /// The `(`, `)`, `*` or `+` whose designator is still to come.
     designator: u8,
+    /// Which string we are inside, and how much payload it has carried.
+    string_kind: Option<StringKind>,
+    string_len: usize,
 }
 
 impl CharsetFilter {
@@ -130,107 +145,146 @@ impl CharsetFilter {
     /// every chunk an ordinary prompt sends.
     #[must_use]
     pub fn translate<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        let mut out: Option<Vec<u8>> = None;
-        // Start of the stretch of `bytes` that is still worth its original
-        // bytes; everything before it has already been copied into `out`.
-        let mut keep = 0;
+        // Fast path: nothing in this chunk can start a sequence.
+        if self.state == State::Ground
+            && !bytes
+                .iter()
+                .any(|b| matches!(*b, ESCAPE | SHIFT_OUT | SHIFT_IN))
+        {
+            return Cow::Borrowed(bytes);
+        }
 
-        for (index, &byte) in bytes.iter().enumerate() {
-            let glyph = match self.state {
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        for &byte in bytes {
+            match self.state {
                 State::Ground => match byte {
                     ESCAPE => {
                         self.state = State::Esc;
-                        None
+                        out.push(byte);
                     }
                     SHIFT_OUT => {
                         self.shifted = true;
-                        None
+                        out.push(byte);
                     }
                     SHIFT_IN => {
                         self.shifted = false;
-                        None
-                    }
-                    _ => self.active().glyph(byte),
-                },
-                State::Esc => match byte {
-                    b'(' | b')' | b'*' | b'+' => {
-                        self.designator = byte;
-                        self.state = State::Designate;
-                        None
-                    }
-                    b'[' => {
-                        self.state = State::Csi;
-                        None
-                    }
-                    // OSC, DCS, APC and PM strings: their text is not the grid's.
-                    b']' | b'P' | b'_' | b'^' => {
-                        self.state = State::StringSeq;
-                        None
-                    }
-                    // DECKPAM, DECALN and friends end after one more byte.
-                    b' ' | b'#' | b'%' => {
-                        self.state = State::Intermediate;
-                        None
-                    }
-                    // RIS starts the terminal over, character sets included.
-                    b'c' => {
-                        *self = Self::default();
-                        None
+                        out.push(byte);
                     }
                     _ => {
-                        self.state = State::Ground;
-                        None
+                        if let Some(glyph) = self.active().glyph(byte) {
+                            let mut encoded = [0u8; 4];
+                            out.extend_from_slice(glyph.encode_utf8(&mut encoded).as_bytes());
+                        } else {
+                            out.push(byte);
+                        }
                     }
                 },
+                State::Esc => {
+                    match byte {
+                        b'(' | b')' | b'*' | b'+' => {
+                            self.designator = byte;
+                            self.state = State::Designate;
+                        }
+                        b'[' => self.state = State::Csi,
+                        // OSC, DCS, SOS, APC and PM strings: their text is not
+                        // the grid's.
+                        b']' => {
+                            self.string_kind = Some(StringKind::Osc);
+                            self.string_len = 0;
+                            self.state = State::StringSeq;
+                        }
+                        b'P' => {
+                            self.string_kind = Some(StringKind::Dcs);
+                            self.string_len = 0;
+                            self.state = State::StringSeq;
+                        }
+                        b'X' | b'^' | b'_' => {
+                            self.string_kind = Some(StringKind::SosPmApc);
+                            self.string_len = 0;
+                            self.state = State::StringSeq;
+                        }
+                        // DECKPAM, DECALN and friends end after one more byte.
+                        b' ' | b'#' | b'%' => self.state = State::Intermediate,
+                        // RIS starts the terminal over, character sets included.
+                        b'c' => {
+                            *self = Self::default();
+                        }
+                        _ => self.state = State::Ground,
+                    }
+                    out.push(byte);
+                }
                 State::Designate => {
                     self.designate(byte);
                     self.state = State::Ground;
-                    None
+                    out.push(byte);
                 }
                 State::Intermediate => {
                     self.state = State::Ground;
-                    None
+                    out.push(byte);
                 }
                 State::Csi => {
                     if (0x40..=0x7e).contains(&byte) {
                         self.state = State::Ground;
                     }
-                    None
+                    out.push(byte);
                 }
                 State::StringSeq => {
-                    match byte {
-                        BELL | TERMINATOR => self.state = State::Ground,
-                        ESCAPE => self.state = State::StringEsc,
-                        _ => {}
+                    let kind = self.string_kind.unwrap_or(StringKind::Osc);
+                    self.string_len = self.string_len.saturating_add(1);
+
+                    // 8-bit ST: vte's OSC path treats 0x9C as payload and keeps
+                    // growing `osc_raw`, so normalize it to the 7-bit form.
+                    if byte == TERMINATOR {
+                        out.extend_from_slice(b"\x1b\\");
+                        self.end_string();
+                        continue;
                     }
-                    None
+                    // BEL ends only an OSC. In DCS it is payload, and in
+                    // SOS/PM/APC it is ignored.
+                    if byte == BELL && kind == StringKind::Osc {
+                        out.push(byte);
+                        self.end_string();
+                        continue;
+                    }
+                    if matches!(byte, 0x18 | 0x1A) {
+                        out.push(byte);
+                        self.end_string();
+                        continue;
+                    }
+                    if byte == ESCAPE {
+                        out.push(byte);
+                        self.state = State::StringEsc;
+                        continue;
+                    }
+
+                    // The parser's own OSC buffer is unbounded. At the limit,
+                    // end the string for vte with a synthetic ST instead of
+                    // letting the buffer grow; the remaining bytes are then
+                    // ordinary output rather than a second hidden state.
+                    if self.string_len > MAX_STRING_BYTES {
+                        out.extend_from_slice(b"\x1b\\");
+                        self.end_string();
+                        continue;
+                    }
+                    out.push(byte);
                 }
                 State::StringEsc => {
-                    self.state = if byte == b'\\' {
-                        State::Ground
+                    out.push(byte);
+                    if byte == b'\\' {
+                        self.end_string();
                     } else {
-                        State::Esc
-                    };
-                    None
+                        self.state = State::Esc;
+                    }
                 }
-            };
-
-            if let Some(glyph) = glyph {
-                let buffer = out.get_or_insert_with(|| Vec::with_capacity(bytes.len() + 16));
-                buffer.extend_from_slice(&bytes[keep..index]);
-                let mut encoded = [0u8; 4];
-                buffer.extend_from_slice(glyph.encode_utf8(&mut encoded).as_bytes());
-                keep = index + 1;
             }
         }
+        Cow::Owned(out)
+    }
 
-        match out {
-            None => Cow::Borrowed(bytes),
-            Some(mut out) => {
-                out.extend_from_slice(&bytes[keep..]);
-                Cow::Owned(out)
-            }
-        }
+    fn end_string(&mut self) {
+        self.state = State::Ground;
+        self.string_kind = None;
+        self.string_len = 0;
     }
 
     /// The set currently shifted into the grid.
@@ -310,5 +364,42 @@ mod tests {
         let text = "中文 ✓";
         assert_eq!(drawn(b"\x1b(0"), "\u{1b}(0");
         assert_eq!(drawn(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn an_unclosed_osc_is_terminated_at_the_limit() {
+        let mut filter = CharsetFilter::default();
+        let mut input = b"\x1b]0;".to_vec();
+        input.extend(std::iter::repeat(b'a').take(MAX_STRING_BYTES + 4096));
+        let out = filter.translate(&input).into_owned();
+        let st = out
+            .windows(2)
+            .position(|w| w == b"\x1b\\")
+            .expect("no synthetic ST was emitted");
+        assert!(
+            st <= MAX_STRING_BYTES + 16,
+            "the synthetic ST arrived too late: {st}"
+        );
+        // The next chunk is ordinary output, not still inside the OSC.
+        assert_eq!(filter.translate(b"after\r\n").as_ref(), b"after\r\n");
+    }
+
+    #[test]
+    fn eight_bit_st_ends_an_osc_without_entering_vte_buffering() {
+        let mut filter = CharsetFilter::default();
+        let out = filter.translate(b"\x1b]0;title\x9cafter").into_owned();
+        assert!(out.windows(2).any(|w| w == b"\x1b\\"));
+        assert!(!out.contains(&TERMINATOR), "raw 0x9C was passed to vte");
+        assert_eq!(filter.translate(b"ok").as_ref(), b"ok");
+    }
+
+    #[test]
+    fn sos_strings_cannot_swallow_the_screen_forever() {
+        let mut filter = CharsetFilter::default();
+        let mut input = b"\x1bX".to_vec();
+        input.extend(std::iter::repeat(b'x').take(MAX_STRING_BYTES + 1));
+        let out = filter.translate(&input).into_owned();
+        assert!(out.windows(2).any(|w| w == b"\x1b\\"));
+        assert_eq!(filter.translate(b"visible").as_ref(), b"visible");
     }
 }

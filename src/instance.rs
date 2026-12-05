@@ -58,13 +58,10 @@ impl Instance {
                     ))));
                 }
                 // FILE_FLAG_FIRST_PIPE_INSTANCE reports ACCESS_DENIED when a
-                // window already owns this name. Ordinary launches may still
-                // open another window; only JumpServer launches are forwarded.
+                // window already owns this name. Every launch is forwarded
+                // into that window: two full windows sharing one settings
+                // directory wrote over each other's sessions and layout.
                 Err(err) if err.raw_os_error() == Some(5) => {
-                    if !args.is_jumpserver() {
-                        drop(_guard);
-                        return Ok(Launch::Window(Some(Self::receive(runtime, name, None))));
-                    }
                     match ClientOptions::new().open(name) {
                         Ok(client) => {
                             allow_foreground(&client);
@@ -199,9 +196,6 @@ async fn listen(
                 client.read_exact(&mut payload).await?;
                 // Do not include serde errors: they can contain credentials.
                 let args: Args = serde_json::from_slice(&payload).map_err(|_| invalid_request())?;
-                if !args.is_jumpserver() {
-                    return Err(invalid_request());
-                }
                 tx.try_send(args).map_err(|_| {
                     io::Error::new(io::ErrorKind::WouldBlock, "the launch queue is unavailable")
                 })?;

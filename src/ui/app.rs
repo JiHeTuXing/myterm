@@ -654,14 +654,16 @@ pub struct App {
     prompts: mpsc::UnboundedReceiver<Request>,
     pending: Option<Pending>,
     editor: Option<dialogs::SessionEditor>,
-    editor_index: Option<usize>,
     /// The bookmark the editor was opened on, as it was then.
     ///
-    /// `editor_index` is a position in a Vec the user can change while the
-    /// editor is open - delete a bookmark above it and the index names the
-    /// wrong one, so saving wrote A's fields into B. The identity is what the
-    /// save looks up.
+    /// A position in the list can change while the editor is open; deleting a
+    /// bookmark above it makes the old index name the wrong one. Saving looks
+    /// the bookmark up by identity, never by position.
     editor_origin: Option<Session>,
+    /// A finished edit whose original bookmark was deleted while the editor
+    /// was open. Asking is safer than silently dropping the edit or turning it
+    /// into a second copy with the same name.
+    editor_deleted: Option<Session>,
     confirm_close: Option<usize>,
     /// A folder whose deletion is waiting for confirmation, with the number of
     /// bookmarks inside it. Deleting one takes every session under it with no
@@ -845,9 +847,14 @@ impl App {
         let deferred_startup =
             (store.sessions_locked() && startup.session.is_some()).then(|| startup.clone());
         let storage_error = store
-            .session_error
-            .as_ref()
-            .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string());
+            .config_error
+            .clone()
+            .or_else(|| {
+                store
+                    .session_error
+                    .as_ref()
+                    .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string())
+            });
         let mut app = Self {
             #[cfg(windows)]
             instance: None,
@@ -864,8 +871,8 @@ impl App {
             prompts,
             pending: None,
             editor: None,
-            editor_index: None,
             editor_origin: None,
+            editor_deleted: None,
             confirm_close: None,
             confirm_folder_delete: None,
             confirm_restart_tab: None,
@@ -1407,7 +1414,6 @@ impl App {
             dialogs::SessionEditor::new(session, t!("New bookmark"))
                 .with_store_passwords(self.store.config.store_passwords),
         );
-        self.editor_index = None;
     }
 
     /// Start a session exactly like a double-click in the sidebar.
@@ -4542,7 +4548,6 @@ impl App {
                     dialogs::SessionEditor::new(session, t!("Session properties"))
                         .with_store_passwords(self.store.config.store_passwords),
                 );
-                self.editor_index = Some(index);
             }
         }
         if let Some(index) = actions.duplicate {
@@ -4562,8 +4567,20 @@ impl App {
             }
         }
         if let Some(index) = actions.delete {
-            self.store.remove(index);
-            self.dirty = true;
+            let editing = self.editor_origin.as_ref().is_some_and(|origin| {
+                self.store
+                    .sessions
+                    .get(index)
+                    .is_some_and(|saved| Store::is_same_session(saved, origin))
+            });
+            if editing {
+                self.storage_error = Some(
+                    t!("Close the bookmark editor before deleting this session").to_string(),
+                );
+            } else {
+                self.store.remove(index);
+                self.dirty = true;
+            }
         }
         if let Some((protocol, folder)) = actions.new_session {
             self.open_new_bookmark(protocol);
@@ -4764,11 +4781,11 @@ impl App {
                     // opened the same form.
                     if ui.button(tl!("New bookmark...\tCtrl+Shift+N")).clicked() {
                         let session = self.store.config.new_session(Protocol::Ssh);
+                        self.editor_origin = None;
                         self.editor = Some(
                             dialogs::SessionEditor::new(session, t!("New bookmark"))
                                 .with_store_passwords(self.store.config.store_passwords),
                         );
-                        self.editor_index = None;
                         ui.close();
                     }
                     ui.separator();
@@ -5560,11 +5577,6 @@ impl App {
                 let Some(session) = self.tabs.get(index).map(|tab| tab.session.clone()) else {
                     return;
                 };
-                let editor_index = self
-                    .store
-                    .sessions
-                    .iter()
-                    .position(|saved| saved.name == session.name && saved.host == session.host);
                 // The origin is what the save looks up. Without it the save
                 // branch sees `None` and pushes a copy, so editing a session
                 // from its tab added a duplicate every time.
@@ -5573,7 +5585,6 @@ impl App {
                     dialogs::SessionEditor::new(session, t!("Session properties"))
                         .with_store_passwords(self.store.config.store_passwords),
                 );
-                self.editor_index = editor_index;
             }
             TabMenuAction::Rename => {
                 if let Some(tab) = self.tabs.get_mut(index) {
@@ -7488,6 +7499,7 @@ impl App {
             .fixed_pos(egui::Pos2::ZERO)
             .show(ctx, |ui| {
                 self.session_editor(ui);
+                self.editor_deleted_ui(ui);
                 self.name_prompt_ui(ui);
                 self.pending_ui(ui);
                 self.confirm_close_ui(ui);
@@ -7637,12 +7649,23 @@ impl App {
                                 dialogs::SessionEditor::new(session, t!("Session properties"))
                                     .with_store_passwords(self.store.config.store_passwords),
                             );
-                            self.editor_index = Some(index);
                         }
                     }
                     if let Some(index) = actions.delete {
-                        self.store.remove(index);
-                        self.dirty = true;
+                        if self.editor_origin.as_ref().is_some_and(|origin| {
+                            self.store
+                                .sessions
+                                .get(index)
+                                .is_some_and(|saved| Store::is_same_session(saved, origin))
+                        }) {
+                            self.storage_error = Some(
+                                t!("Close the bookmark editor before deleting this session")
+                                    .to_string(),
+                            );
+                        } else {
+                            self.store.remove(index);
+                            self.dirty = true;
+                        }
                     }
                     if let Some(protocol) = actions.new_session {
                         self.open_new_bookmark(protocol);
@@ -7680,7 +7703,7 @@ impl App {
                 self.security = None;
                 if was_locked && !self.store.sessions_locked() {
                     self.editor = None;
-                    self.editor_index = None;
+                    self.editor_origin = None;
                 }
                 if !self.store.sessions_locked() {
                     if let Some(startup) = self.deferred_startup.take() {
@@ -8015,54 +8038,103 @@ impl App {
         }
     }
     fn session_editor(&mut self, ui: &mut Ui) {
-        let Some(editor) = &mut self.editor else {
-            return;
+        let outcome = {
+            let Some(editor) = &mut self.editor else {
+                return;
+            };
+            editor.show(ui)
         };
-        match editor.show(ui) {
+        match outcome {
             dialogs::EditorOutcome::Keep => {}
             dialogs::EditorOutcome::Save(session) => {
-                if !self.store.sessions_writable() {
-                    self.storage_error = Some(
-                        t!("Session is temporary because sessions.toml is locked or unreadable")
-                            .into(),
-                    );
-                }
-                match self.editor_origin.take().or_else(|| {
-                    // A caller that only knows the index (the tab menu did) can
-                    // still name the record.
-                    self.editor_index
-                        .and_then(|i| self.store.sessions.get(i).cloned())
-                }) {
-                    Some(origin) => {
-                        // Found by identity, not by the index it had when the
-                        // editor opened: the list can change underneath it, and
-                        // an index that shifted wrote one bookmark's fields
-                        // into another's slot.
-                        let slot = self
-                            .store
-                            .sessions
-                            .iter()
-                            .position(|s| Store::is_same_session(s, &origin))
-                            .or(self.editor_index)
-                            .filter(|i| *i < self.store.sessions.len());
-                        match slot {
-                            Some(index) => self.store.sessions[index] = session,
-                            None => self.store.sessions.push(session),
-                        }
-                    }
-                    None => self.store.sessions.push(session),
-                }
                 self.editor = None;
-                self.editor_index = None;
-                self.dirty = true;
+                self.apply_editor_save(session);
             }
             dialogs::EditorOutcome::Cancel => {
                 self.editor = None;
-                self.editor_index = None;
                 // Left behind, the origin made the *next* save - of a different
                 // session - look up this one and overwrite it.
                 self.editor_origin = None;
             }
+        }
+    }
+
+    /// Apply a finished edit. Split out so the identity rule is testable
+    /// without driving a whole dialog.
+    fn apply_editor_save(&mut self, session: Session) {
+        if !self.store.sessions_writable() {
+            self.storage_error = Some(
+                t!("Session is temporary because sessions.toml is locked or unreadable").into(),
+            );
+        }
+        match self.editor_origin.take() {
+            Some(origin) => {
+                // Identity, never the index it had when the editor opened:
+                // deleting an entry above it shifts every later index, and
+                // writing by position overwrote a different bookmark.
+                let slot = self
+                    .store
+                    .sessions
+                    .iter()
+                    .position(|s| Store::is_same_session(s, &origin));
+                match slot {
+                    Some(index) => {
+                        self.store.sessions[index] = session;
+                        self.dirty = true;
+                    }
+                    // The bookmark was deleted while the editor was open. Do
+                    // not silently drop the edit, and do not write it over
+                    // whatever now occupies that slot.
+                    None => self.editor_deleted = Some(session),
+                }
+            }
+            None => {
+                // A new bookmark, never saved before.
+                self.store.sessions.push(session);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// What to do with an edit whose bookmark vanished while it was open.
+    fn editor_deleted_ui(&mut self, ui: &mut Ui) {
+        let Some(session) = self.editor_deleted.clone() else {
+            return;
+        };
+        let mut name = session.name.clone();
+        let mut save = false;
+        let mut discard = false;
+        egui::Modal::new(egui::Id::new("editor-deleted")).show(ui.ctx(), |ui| {
+            ui.set_width(430.0);
+            ui.heading(t!("This bookmark was deleted"));
+            ui.label(t!(
+                "The session was removed from the list while its editor was open. Save the edit as a new bookmark, or discard it."
+            ));
+            ui.horizontal(|ui| {
+                ui.label(t!("Name"));
+                ui.add(egui::TextEdit::singleline(&mut name));
+            });
+            ui.horizontal(|ui| {
+                if ui.button(t!("Save as new bookmark")).clicked() {
+                    save = true;
+                }
+                if ui.button(t!("Discard")).clicked() {
+                    discard = true;
+                }
+            });
+        });
+        if save {
+            let mut session = session;
+            session.id = crate::config::new_session_id();
+            session.name = name.trim().to_string();
+            if session.name.is_empty() {
+                session.name = t!("Recovered bookmark").to_string();
+            }
+            self.store.sessions.push(session);
+            self.editor_deleted = None;
+            self.dirty = true;
+        } else if discard {
+            self.editor_deleted = None;
         }
     }
 
@@ -9152,8 +9224,8 @@ mod tests {
             prompts,
             pending: None,
             editor: None,
-            editor_index: None,
             editor_origin: None,
+            editor_deleted: None,
             confirm_close: None,
             confirm_folder_delete: None,
             confirm_restart_tab: None,
@@ -11761,6 +11833,63 @@ mod tests {
         let (rect, action, _) = draw_terminal_menu(&ctx, screen, vec![escape]);
         assert!(rect.is_none());
         assert_eq!(action, None);
+    }
+
+    #[test]
+    fn saving_an_editor_uses_identity_after_the_list_shifts() {
+        let (mut app, _dir) = test_app();
+        let mut a = app.store.config.new_session(Protocol::Ssh);
+        a.name = "A".into();
+        a.host = "a.example".into();
+        let mut b = app.store.config.new_session(Protocol::Ssh);
+        b.name = "B".into();
+        b.host = "b.example".into();
+        let mut c = app.store.config.new_session(Protocol::Ssh);
+        c.name = "C".into();
+        c.host = "c.example".into();
+        let (a, b, c) = (a, b, c);
+        app.store.sessions = vec![a.clone(), b.clone(), c.clone()];
+
+        // Editing B, then deleting A, shifts B's old index onto C.
+        app.editor_origin = Some(b.clone());
+        app.store.sessions.remove(0);
+        let mut edited = b.clone();
+        edited.host = "b-new.example".into();
+        app.apply_editor_save(edited);
+
+        assert_eq!(app.store.sessions[0].id, b.id);
+        assert_eq!(app.store.sessions[0].host, "b-new.example");
+        assert_eq!(app.store.sessions[1].id, c.id);
+        assert_eq!(app.store.sessions[1].host, "c.example");
+        assert!(app.editor_deleted.is_none());
+    }
+
+    #[test]
+    fn saving_after_the_edited_bookmark_was_deleted_never_overwrites_another() {
+        let (mut app, _dir) = test_app();
+        let mut a = app.store.config.new_session(Protocol::Ssh);
+        a.name = "A".into();
+        a.host = "a.example".into();
+        let mut b = app.store.config.new_session(Protocol::Ssh);
+        b.name = "B".into();
+        b.host = "b.example".into();
+        let mut c = app.store.config.new_session(Protocol::Ssh);
+        c.name = "C".into();
+        c.host = "c.example".into();
+        app.store.sessions = vec![a, b.clone(), c.clone()];
+
+        app.editor_origin = Some(b.clone());
+        app.store.sessions.remove(1);
+        let mut edited = b;
+        edited.host = "edited.example".into();
+        app.apply_editor_save(edited);
+
+        // The edit is held for the "save as new / discard" question; C is
+        // untouched and nothing was written into its slot.
+        assert!(app.editor_deleted.is_some());
+        assert_eq!(app.store.sessions.len(), 2);
+        assert_eq!(app.store.sessions[1].id, c.id);
+        assert_eq!(app.store.sessions[1].host, "c.example");
     }
 
     #[test]

@@ -9,9 +9,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+use crate::t;
 use crate::vault;
 
 pub const APP_NAME: &str = "myterm";
@@ -24,11 +25,43 @@ pub const APP_AUTHOR: &str = "limuzi";
 /// Where settings live. `MYTERM_HOME` overrides it (handy for portable use).
 pub fn store_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MYTERM_HOME") {
-        return PathBuf::from(dir);
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
     }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_NAME)
+}
+
+/// Select an isolated settings profile.
+///
+/// A profile is a complete directory, not just a skipped lock: sessions,
+/// layout, history and the lock all have to move together or two windows
+/// sharing one file overwrite each other again.
+pub fn set_profile(name: &str) -> Result<()> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "a profile name cannot be empty");
+    anyhow::ensure!(
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "a profile name may only contain letters, digits, '-' and '_'"
+    );
+    let base = std::env::var_os("MYTERM_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(APP_NAME)
+        });
+    let dir = base.join("profiles").join(name);
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating profile {}", dir.display()))?;
+    // SAFETY: this runs before any other thread is started, and every later
+    // config/session read uses the same process-wide variable.
+    unsafe { std::env::set_var("MYTERM_HOME", &dir) };
+    Ok(())
 }
 
 /// The settings directory as a person would write it.
@@ -210,6 +243,7 @@ impl TunnelKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Tunnel {
+    #[serde(deserialize_with = "de_tunnel_kind")]
     pub kind: TunnelKind,
     pub listen_port: u16,
     pub remote_host: String,
@@ -283,6 +317,7 @@ pub struct Session {
     pub name: String,
     /// Slash separated tree path, e.g. `Clients/Production`.
     pub folder: String,
+    #[serde(deserialize_with = "de_protocol")]
     pub protocol: Protocol,
 
     pub host: String,
@@ -340,6 +375,7 @@ pub struct Session {
     pub remote_path: String,
     /// Local directory for SFTP / SCP sessions.
     pub local_path: String,
+    #[serde(deserialize_with = "de_scp_direction")]
     pub scp_direction: ScpDirection,
 }
 
@@ -928,6 +964,7 @@ impl BrowserColumn {
 pub struct Config {
     /// `"auto"`, `"en"` or `"zh"`.
     pub language: String,
+    #[serde(deserialize_with = "de_theme")]
     pub theme: Theme,
     pub palette: String,
     pub font_family: String,
@@ -938,11 +975,10 @@ pub struct Config {
     pub line_spacing: f32,
     /// How many lines of output each view keeps behind the screen.
     ///
-    /// A line of a dense Chinese log is about 200 bytes in the emulator's
-    /// cells, so the default is a few megabytes per view - enough to scroll
-    /// back through a long build, small enough that twenty tabs are still
-    /// affordable. Nothing is written to disk: closing the tab frees it, and
-    /// the export command is how a session is kept.
+    /// A line is 32 bytes per cell, so 20,000 lines at 80 columns is about
+    /// 51 MB, and the effective count is reduced for wider windows by a
+    /// 64 MB-per-view budget. Nothing is written to disk: closing the tab
+    /// frees it, and the export command is how a session is kept.
     pub scrollback: usize,
     pub cursor_blink: bool,
     pub blink_ms: u64,
@@ -953,6 +989,7 @@ pub struct Config {
     /// AltGr-click, so a file from an older build keeps its answer.
     #[serde(alias = "alt_gr_click_menu")]
     pub right_click_paste: bool,
+    #[serde(deserialize_with = "de_protocol")]
     pub default_protocol: Protocol,
     pub default_port: u16,
     pub default_username: String,
@@ -994,6 +1031,7 @@ pub struct Config {
     pub show_server_monitor: bool,
     pub sidebar_width: f32,
     /// Where the open-tab strip is drawn.
+    #[serde(deserialize_with = "de_tab_bar_position")]
     pub tab_bar_position: TabBarPosition,
     /// Width of the vertical tab strip, when `tab_bar_position` is `Side`.
     #[serde(default = "default_tab_side_width")]
@@ -1086,7 +1124,7 @@ impl Default for Config {
             .into(),
             font_size: 14.0,
             line_spacing: 1.15,
-            scrollback: 50_000,
+            scrollback: 20_000,
             cursor_blink: true,
             blink_ms: 500,
             audible_bell: false,
@@ -1174,8 +1212,16 @@ impl Config {
         self.browser_columns = out.iter().map(|column| column.id().to_string()).collect();
     }
     /// Read window preferences without opening or unlocking the session file.
+    ///
+    /// The backup is consulted too: a corrupt live file must not make the
+    /// window open at the default size and palette when a good copy exists.
     pub fn load() -> Self {
-        read_toml(&store_dir().join("config.toml")).unwrap_or_default()
+        let dir = store_dir();
+        read_toml_result(&dir.join("config.toml"))
+            .ok()
+            .flatten()
+            .or_else(|| read_toml_result(&dir.join("config.toml.bak")).ok().flatten())
+            .unwrap_or_default()
     }
 
     /// The terminal palette to draw with, corrected to suit the theme.
@@ -1230,6 +1276,12 @@ pub struct Store {
     sessions_path: PathBuf,
     access: SessionsAccess,
     pub session_error: Option<String>,
+    /// Why `config.toml` was not used as-is, if anything.
+    pub config_error: Option<String>,
+    /// Set when the original config could not be read and no good backup
+    /// exists. Settings then live for this run only; writing defaults back
+    /// would destroy the very file the user needs to repair.
+    config_write_blocked: bool,
     legacy_sessions: bool,
 }
 
@@ -1254,6 +1306,11 @@ impl Store {
 
     pub(crate) fn directory(&self) -> &Path {
         self.config_path.parent().expect("config path has a parent")
+    }
+
+    /// Whether settings may be written back to `config.toml` this run.
+    pub fn config_writable(&self) -> bool {
+        !self.config_write_blocked
     }
 
     /// Fill in the saved password for a session that has none.
@@ -1350,14 +1407,44 @@ impl Store {
 
     pub(crate) fn load_from(dir: &Path, _recall: bool) -> Self {
         let config_path = dir.join("config.toml");
+        let backup_path = dir.join("config.toml.bak");
         let sessions_path = dir.join("sessions.toml");
 
-        let config = read_toml::<Config>(&config_path).unwrap_or_else(|| {
-            if config_path.exists() {
-                log::warn!("could not parse {}, using defaults", config_path.display());
+        let mut config_error = None;
+        let mut config_write_blocked = false;
+        let config = match read_toml_result::<Config>(&config_path) {
+            Ok(Some(config)) => {
+                // Keep a last-known-good copy for the next corrupt edit. The
+                // comparison makes this a one-time startup cost, not a write
+                // on every launch.
+                keep_config_backup(&config_path, &backup_path);
+                config
             }
-            Config::default()
-        });
+            Ok(None) => Config::default(),
+            Err(err) => {
+                let bad_path = dir.join("config.toml.bad");
+                if let Err(copy_err) = std::fs::copy(&config_path, &bad_path) {
+                    log::warn!("could not preserve {}: {copy_err}", config_path.display());
+                }
+                match read_toml_result::<Config>(&backup_path) {
+                    Ok(Some(config)) => {
+                        log::warn!("{err}; recovered settings from {}", backup_path.display());
+                        config_error = Some(t!(
+                            "config.toml was damaged; the last good settings were loaded from config.toml.bak."
+                        ).to_string());
+                        config
+                    }
+                    _ => {
+                        log::warn!("{err}; settings are temporary and will not be written back");
+                        config_write_blocked = true;
+                        config_error = Some(t!(
+                            "config.toml could not be read and no good backup exists; settings are temporary and the file will not be overwritten."
+                        ).to_string());
+                        Config::default()
+                    }
+                }
+            }
+        };
 
         let mut store = Self {
             config,
@@ -1367,6 +1454,8 @@ impl Store {
             sessions_path,
             access: SessionsAccess::Plain,
             session_error: None,
+            config_error,
+            config_write_blocked,
             legacy_sessions: false,
         };
         match std::fs::read(&store.sessions_path) {
@@ -1396,7 +1485,9 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<()> {
-        write_toml(&self.config_path, &self.config)?;
+        if !self.config_write_blocked {
+            write_toml(&self.config_path, &self.config)?;
+        }
         match &self.access {
             // Never turn a locked, corrupt, or unreadable vault into an empty database.
             SessionsAccess::Locked | SessionsAccess::Unavailable => Ok(()),
@@ -1726,20 +1817,126 @@ struct SessionsFile {
     folder: Vec<String>,
 }
 
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// Read a TOML file, distinguishing "absent" from "present but broken".
+///
+/// `None` used to mean both, so a single bad enum value was treated exactly
+/// like a missing file: defaults were substituted and written back on exit.
+/// A present-but-broken file is a different case, and the caller must not
+/// overwrite it without preserving a copy first.
+fn read_toml_result<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> std::result::Result<Option<T>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("reading {}: {err}", path.display())),
+    };
     match toml::from_str::<T>(&text) {
-        Ok(value) => Some(value),
-        Err(err) => {
-            log::warn!("parsing {}: {err}", path.display());
-            None
-        }
+        Ok(value) => Ok(Some(value)),
+        Err(err) => Err(format!("parsing {}: {err}", path.display())),
     }
+}
+
+/// Unknown enum values are repaired, not fatal.
+///
+/// A hand edit such as `theme = "neon"` used to reject the whole file, which
+/// threw away every other setting including the screen-lock hash. Each
+/// deserializer below keeps the rest of the document and explains the repair
+/// in the log.
+fn de_theme<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Theme, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "plain" | "dark" => Theme::Plain,
+        "modern" | "midnight" | "imgo" | "nord" | "dracula" | "oled" | "frostice"
+        | "frostslate" => Theme::Modern,
+        "retro" => Theme::Retro,
+        "paper" | "light" | "sepia" => Theme::Paper,
+        other => {
+            log::warn!("unknown theme {other:?}; using the default");
+            Theme::default()
+        }
+    })
+}
+
+fn de_tab_bar_position<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<TabBarPosition, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "top" | "above" | "horizontal" => TabBarPosition::Top,
+        "side" | "vertical" | "left" => TabBarPosition::Side,
+        other => {
+            log::warn!("unknown tab bar position {other:?}; using the default");
+            TabBarPosition::default()
+        }
+    })
+}
+
+fn de_protocol<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Protocol, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "ssh" => Protocol::Ssh,
+        "sftp" => Protocol::Sftp,
+        "scp" => Protocol::Scp,
+        "local" => Protocol::Local,
+        other => {
+            log::warn!("unknown protocol {other:?}; using SSH");
+            Protocol::default()
+        }
+    })
+}
+
+fn de_scp_direction<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<ScpDirection, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "download" | "fetch" => ScpDirection::Download,
+        "upload" | "send" => ScpDirection::Upload,
+        other => {
+            log::warn!("unknown SCP direction {other:?}; using download");
+            ScpDirection::default()
+        }
+    })
+}
+
+fn de_tunnel_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<TunnelKind, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "local" => TunnelKind::Local,
+        "remote" => TunnelKind::Remote,
+        "dynamic" | "socks" | "socks5" => TunnelKind::Dynamic,
+        other => {
+            log::warn!("unknown tunnel kind {other:?}; using local");
+            TunnelKind::default()
+        }
+    })
 }
 
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = toml::to_string_pretty(value).context("serialising settings")?;
     atomic_write(path, text.as_bytes())
+}
+
+/// Keep one known-good config beside the live one.
+///
+/// Best effort: a read-only settings directory must not stop the window from
+/// opening. The backup is what makes recovery from a hand-edit possible
+/// without walking the file through a `String` and losing its types.
+fn keep_config_backup(path: &Path, backup: &Path) {
+    let Ok(current) = std::fs::read(path) else {
+        return;
+    };
+    if std::fs::read(backup).ok().as_deref() == Some(current.as_slice()) {
+        return;
+    }
+    if let Err(err) = atomic_write(backup, &current) {
+        log::warn!("could not update {}: {err}", backup.display());
+    }
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2268,6 +2465,37 @@ scp_direction = "download"
         assert!(store.resolve_restored(&other_user).is_none());
     }
 
+    #[test]
+    fn a_profile_gets_a_complete_isolated_directory() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("MYTERM_HOME");
+        // SAFETY: the test serializes environment changes with TEST_ENV.
+        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        set_profile("work-1").unwrap();
+        assert_eq!(store_dir(), dir.path().join("profiles").join("work-1"));
+        assert!(store_dir().is_dir());
+        match old {
+            Some(value) => unsafe { std::env::set_var("MYTERM_HOME", value) },
+            None => unsafe { std::env::remove_var("MYTERM_HOME") },
+        }
+    }
+
+    #[test]
+    fn a_profile_name_cannot_escape_the_settings_directory() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("MYTERM_HOME");
+        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        for name in ["", "..", "../x", "a/b", "x y"] {
+            assert!(set_profile(name).is_err(), "{name:?} was accepted");
+        }
+        match old {
+            Some(value) => unsafe { std::env::set_var("MYTERM_HOME", value) },
+            None => unsafe { std::env::remove_var("MYTERM_HOME") },
+        }
+    }
+
     /// The settings path is shown the way a person writes it, but only when it
     /// really is under the home directory: shortening a path set elsewhere
     /// would name a directory that does not exist.
@@ -2394,7 +2622,83 @@ scp_direction = "download"
         for secret in ["master-one", "master-two", "connection-secret"] {
             assert!(!config.contains(secret));
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        // config.toml, sessions.toml and the last-known-good config.bak.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_bad_config_falls_back_to_the_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.theme = Theme::Retro;
+        config.font_size = 17.5;
+        config.lock_password_hash = "a".repeat(64);
+        config.lock_password_salt = "b".repeat(32);
+        std::fs::write(
+            dir.path().join("config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        // The first load writes the backup.
+        let first = Store::load_from(dir.path(), false);
+        assert_eq!(first.config.theme, Theme::Retro);
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "theme = \"retro\"\n[broken",
+        )
+        .unwrap();
+
+        let recovered = Store::load_from(dir.path(), false);
+        assert_eq!(recovered.config.theme, Theme::Retro);
+        assert_eq!(recovered.config.font_size, 17.5);
+        assert_eq!(recovered.config.lock_password_hash, "a".repeat(64));
+        assert!(recovered.config_writable());
+        assert!(dir.path().join("config.toml.bad").exists());
+
+        recovered.save().unwrap();
+        let saved: Config = toml::from_str(
+            &std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.theme, Theme::Retro);
+        assert_eq!(saved.lock_password_hash, "a".repeat(64));
+    }
+
+    #[test]
+    fn a_bad_config_without_a_backup_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = b"theme = \"retro\"\n[broken";
+        std::fs::write(dir.path().join("config.toml"), broken).unwrap();
+
+        let store = Store::load_from(dir.path(), false);
+        assert!(!store.config_writable());
+        assert!(store.config_error.is_some());
+        assert_eq!(store.config, Config::default());
+
+        store.save().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("config.toml")).unwrap(),
+            broken
+        );
+        assert!(dir.path().join("config.toml.bad").exists());
+    }
+
+    #[test]
+    fn an_unknown_enum_value_does_not_discard_the_rest_of_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "theme = \"neon\"\nfont_size = 17.0\nlock_password_hash = \"abc\"\n",
+        )
+        .unwrap();
+
+        let store = Store::load_from(dir.path(), false);
+        assert_eq!(store.config.theme, Theme::default());
+        assert_eq!(store.config.font_size, 17.0);
+        assert_eq!(store.config.lock_password_hash, "abc");
+        assert!(store.config_writable());
     }
 
     #[test]
