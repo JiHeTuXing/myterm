@@ -30,7 +30,6 @@ pub const STRIP: f32 = 30.0;
 enum Edge {
     Left,
     Right,
-    Top,
     Bottom,
     TopLeft,
     TopRight,
@@ -43,7 +42,6 @@ impl Edge {
         match self {
             Edge::Left => egui::ResizeDirection::West,
             Edge::Right => egui::ResizeDirection::East,
-            Edge::Top => egui::ResizeDirection::North,
             Edge::Bottom => egui::ResizeDirection::South,
             Edge::TopLeft => egui::ResizeDirection::NorthWest,
             Edge::TopRight => egui::ResizeDirection::NorthEast,
@@ -55,7 +53,7 @@ impl Edge {
     fn cursor(self) -> egui::CursorIcon {
         match self {
             Edge::Left | Edge::Right => egui::CursorIcon::ResizeHorizontal,
-            Edge::Top | Edge::Bottom => egui::CursorIcon::ResizeVertical,
+            Edge::Bottom => egui::CursorIcon::ResizeVertical,
             Edge::TopLeft | Edge::BottomRight => egui::CursorIcon::ResizeNwSe,
             Edge::TopRight | Edge::BottomLeft => egui::CursorIcon::ResizeNeSw,
         }
@@ -77,7 +75,9 @@ pub fn resize_margins(ctx: &Context) {
             for edge in [
                 Edge::Left,
                 Edge::Right,
-                Edge::Top,
+                // No full-width top band: it sat at the foreground and made
+                // the top five points of every menu title resize the window.
+                // The corners still resize from above.
                 Edge::Bottom,
                 Edge::TopLeft,
                 Edge::TopRight,
@@ -114,10 +114,6 @@ fn edge_rect(screen: Rect, edge: Edge) -> Rect {
         Edge::Right => Rect::from_min_max(
             Pos2::new(screen.right() - RESIZE, below_caption.min(screen.bottom() - RESIZE)),
             Pos2::new(screen.right(), screen.bottom() - RESIZE),
-        ),
-        Edge::Top => Rect::from_min_max(
-            Pos2::new(screen.left() + RESIZE, screen.top()),
-            Pos2::new(screen.right() - RESIZE, screen.top() + RESIZE),
         ),
         Edge::Bottom => Rect::from_min_max(
             Pos2::new(screen.left() + RESIZE, screen.bottom() - RESIZE),
@@ -371,7 +367,6 @@ mod tests {
         let edges = [
             Edge::Left,
             Edge::Right,
-            Edge::Top,
             Edge::Bottom,
             Edge::TopLeft,
             Edge::TopRight,
@@ -388,7 +383,6 @@ mod tests {
             }
         }
         assert_eq!(Edge::Left.cursor(), egui::CursorIcon::ResizeHorizontal);
-        assert_eq!(Edge::Top.cursor(), egui::CursorIcon::ResizeVertical);
     }
 
     /// The strip has to hold together at every width the window can be: no zone

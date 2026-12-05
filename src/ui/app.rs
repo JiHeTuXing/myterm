@@ -3295,6 +3295,12 @@ impl eframe::App for App {
             || self.show_history
             || self.show_bookmarks_window
             || self.editor.is_some()
+            || self.editor_deleted.is_some()
+            || self.name_prompt.is_some()
+            || self.send_bar.is_some()
+            || self.confirm_close.is_some()
+            || self.confirm_folder_delete.is_some()
+            || self.confirm_restart_tab.is_some()
             || self.security.is_some()
             || self.lock.is_some();
         if self.dialog_was_open && !dialog_open {

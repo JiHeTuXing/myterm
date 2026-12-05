@@ -1407,7 +1407,16 @@ fn write_report_with(
     // a reader must then find either the whole file or nothing, never half of
     // one that looks complete.
     let staged = dir.join(format!(".stall-{stamp}-{}.part", std::process::id()));
-    let mut file = std::fs::File::create(&staged).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reports carry dmesg and Xorg tails; they are for the owner, not the
+        // whole machine.
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged).ok()?;
 
     let pid = std::process::id();
     let intro = match kind {

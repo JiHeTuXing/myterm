@@ -124,7 +124,10 @@ pub fn lock_accepts(config: &Config, password: &str) -> bool {
     let Some(salt) = hex_decode(&config.lock_password_salt) else {
         return false;
     };
-    lock_hash(password, &salt).eq_ignore_ascii_case(&config.lock_password_hash)
+    use subtle::ConstantTimeEq;
+    let actual = lock_hash(password, &salt).to_ascii_lowercase();
+    let expected = config.lock_password_hash.to_ascii_lowercase();
+    bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 /// PBKDF2-HMAC-SHA256 of `password`, as hex.
@@ -1975,6 +1978,15 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.persist(path)
         .map_err(|e| e.error)
         .with_context(|| format!("replacing {}", path.display()))?;
+    // The rename is durable only after the directory entry is flushed. Without
+    // this a power loss can leave the old file, or no file, after a successful
+    // `sync_all` on the data.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

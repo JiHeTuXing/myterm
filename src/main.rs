@@ -242,7 +242,11 @@ fn main() -> eframe::Result {
 
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([config.window_width, config.window_height])
-        .with_min_inner_size([760.0, 420.0])
+        // Logical points are multiplied by the display scale. 760x420 at 200%
+        // is 1520x840 physical pixels, which does not fit a 1366x768 screen;
+        // the window could not be opened at all. 600x360 is still usable at
+        // 200% and leaves room for the terminal.
+        .with_min_inner_size([600.0, 360.0])
         .with_title(format!("{APP_NAME} {APP_VERSION}"))
         // The caption is drawn by the application, in the same strip as the
         // menus. A native title bar costs a whole row of height to repeat a
