@@ -15,7 +15,7 @@
 | 部署与文件管理 | 远程 / 本地双栏 SFTP、文件夹递归上传下载、逐文件进度和取消、远程权限编辑 |
 | 服务器调用本机资源 | 多目录反向工作区、Linux sshfs 挂载、本机任务执行、日志与退出码 |
 | 连接基础设施 | 本地 / 远程 / SOCKS5 隧道、JumpServer SSH / SFTP 接入、服务器状态监控 |
-| 日常使用 | 中英文界面、九套界面主题、五套终端配色、可配置快捷键、会话文件可选加密、标签页恢复 |
+| 日常使用 | 中英文界面、四套界面主题、六套终端配色、可配置快捷键、会话文件可选加密、标签页恢复 |
 
 ![myterm：多标签 SSH 终端、拆分视图、SFTP 侧栏与服务器状态](docs/gui.png)
 
@@ -41,7 +41,7 @@
 
 界面主题和终端调色板可以独立选择，字体、行距、回滚行数可调整。快捷键可以在设置里点一下按钮直接按新的组合键改，无需编辑配置文件。
 
-![设置：九套界面主题、五套终端配色、字体与键盘快捷键](docs/screenshots/settings.png)
+![设置：四套界面主题、六套终端配色、字体与键盘快捷键](docs/screenshots/settings.png)
 
 ### 远程与本地双栏文件管理
 
@@ -53,25 +53,19 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.5.0](https://github.com/JiHeTuXing/myterm/releases/latest)
+最新版本：[v0.10.13](https://github.com/JiHeTuXing/myterm/releases/latest)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.5.0_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.5.0_amd64.deb` |
-| Linux x86-64（通用） | [tar.gz](https://github.com/JiHeTuXing/myterm/releases/latest) | 解压后执行 `./myterm` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.13_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.13_amd64.deb` |
 | Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases/latest) | 解压后运行 `myterm.exe` |
-| macOS Apple Silicon | [ZIP](https://github.com/JiHeTuXing/myterm/releases/latest) | 解压后执行 `./myterm` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。
 
-每个压缩包都包含图形客户端 `myterm`、`LICENSE`、`README.md` 和使用文档。Release 页面同时提供 SHA-256 校验值。
+每个压缩包都包含图形客户端 `myterm`、`LICENSE`、`README.md` 和使用文档。Release 资产页提供每个文件的 SHA-256 摘要。
 
-Linux 版本面向 glibc 2.28 及以上环境，银河麒麟 V10（glibc 2.30）和统信 UOS 可以直接安装。macOS 版本目前没有开发者签名和公证，首次运行时可能需要在「系统设置 → 隐私与安全性」中允许打开，或执行：
-
-```bash
-xattr -dr com.apple.quarantine <解压目录>
-```
+Linux 版本面向 glibc 2.28 及以上环境，银河麒麟 V10（glibc 2.30）和统信 UOS 可以直接安装。
 
 ## v0.5.0 更新
 
@@ -179,7 +173,7 @@ Windows 下已有 myterm 接收窗口时，JumpServer 连接会在该窗口中�
 - 支持 16 色、256 色、24 位真彩色、VT/ANSI 查询、OSC 颜色设置和 DEC 特殊图形字符集。
 - 中文回退字体与英文使用统一基线，中文保持双列占位，混排日志和后续列位置保持对齐。
 - 终端里出现的 `http(s)` / `ftp` 地址可以直接点击打开，句末标点不会被当成地址的一部分。
-- 字体缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`），滚动条可拖动，`Ctrl+Shift+G` 在回滚历史里查找。
+- 字体缩放（`Ctrl+Alt+=` / `Ctrl+Alt+-` / `Ctrl+Alt+0`），滚动条可拖动，`Ctrl+Shift+G` 在回滚历史里查找。
 
 ### 拆分视图与批量执行
 
@@ -262,10 +256,13 @@ myterm-workspace cancel 1
 | `Ctrl+Shift+R` | 重新连接或重新打开当前会话 |
 | `Ctrl+Shift+S` / `Ctrl+Shift+U` | 设置 / 传输队列 |
 | `Ctrl+Shift+F` | 专注模式（隐藏侧栏与状态栏） |
+| `Ctrl+Shift+Y` | 命令历史 |
+| `Ctrl+Shift+A` | 关于 |
+| `F11` | 全屏 |
 | `Alt+]` / `Alt+[` | 下一个 / 上一个标签 |
 | `Alt+1` 至 `Alt+9`、`Alt+0` | 切换到第 1 至第 10 个标签 |
 | `Alt+Down` / `Alt+Up` | 在拆分视图之间切换 |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置字号 |
+| `Ctrl+Alt+=` / `Ctrl+Alt+-` / `Ctrl+Alt+0` | 放大 / 缩小 / 重置字号 |
 
 常用的 `Ctrl+C`、`Ctrl+A`、`Ctrl+L` 等组合键交给终端中的程序处理。
 
@@ -273,7 +270,7 @@ myterm-workspace cancel 1
 
 要求：
 
-- Rust 1.95 或更新版本
+- Rust 1.85 或更新版本
 - Windows：stable MSVC 工具链
 - Linux：Rust 工具链和 C 编译器
 - macOS：Xcode Command Line Tools
@@ -361,7 +358,7 @@ remote_path = "/data/tools"
 
 myterm 不依赖本机 OpenSSH、Electron 或 WebView。SSH 协议、SFTP、终端仿真和 GUI 都由 Rust 组件完成。
 
-主要技术栈：`russh` / `russh-sftp` 负责 SSH 与 SFTP，`tokio` 负责异步任务，`vt100` 负责终端仿真，`portable-pty` 提供本地伪终端，`egui` / `eframe` 绘制原生界面，`clap` 解析命令行，`serde` / `toml` 保存配置。
+主要技术栈：`russh` / `russh-sftp` 负责 SSH 与 SFTP，`tokio` 负责异步任务，`vt100` 负责终端仿真，Linux 本地伪终端由 `libc` fork/exec 提供，Windows 使用 ConPTY，`egui` / `eframe` 绘制原生界面，`clap` 解析命令行，`serde` / `toml` 保存配置。
 
 | 模块 | 作用 |
 | --- | --- |

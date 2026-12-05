@@ -13,11 +13,9 @@ name = "myterm"
 path = "src/main.rs"
 
 [dependencies]
-# Both renderers are built in: wgpu (Vulkan/GL) is the fast path, and glow
-# (plain OpenGL) is the fallback for machines whose Mesa predates what wgpu's
-# GL backend needs. Kylin V10 ships Mesa 20, which cannot create the compute
-# pipelines wgpu wants, so without glow the application simply could not start
-# on its own target platform.
+# This build uses eframe's glow (plain OpenGL) renderer only. Kylin V10 ships
+# Mesa 20, and the earlier wgpu path could not create its compute pipelines
+# there; the wgpu backend and the Wayland feature are deliberately disabled.
 #
 # The default feature set also pulls in winit's wayland backend, which
 # wayland-sys resolves through pkg-config: it probes for libwayland-client at
