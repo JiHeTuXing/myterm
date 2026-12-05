@@ -288,6 +288,7 @@ pub fn arm_startup_guard(safe_mode: bool) {
         .name("myterm-startup-guard".into())
         .spawn(move || {
             let mut started = Instant::now();
+            let mut startup_reported = false;
             loop {
                 std::thread::sleep(POLL);
                 if exiting() || startup_guard_disarmed() {
@@ -309,22 +310,27 @@ pub fn arm_startup_guard(safe_mode: bool) {
                 } else {
                     None
                 };
-                let report = bounded(IO_LIMIT, move || {
-                    write_report_with(started.elapsed(), class, probe, false, ReportKind::Startup)
-                })
-                .flatten();
-                match &report {
-                    Some(path) => log::error!(
-                        "startup drew no frame in {}s ({}); wrote {}",
-                        started.elapsed().as_secs(),
-                        class.label(),
-                        path.display()
-                    ),
-                    None => log::error!(
-                        "startup drew no frame in {}s ({}) and the report could not be written",
-                        started.elapsed().as_secs(),
-                        class.label()
-                    ),
+                if !startup_reported {
+                    let report = bounded(IO_LIMIT, move || {
+                        write_report_with(started.elapsed(), class, probe, false, ReportKind::Startup)
+                    })
+                    .flatten();
+                    match &report {
+                        Some(path) => {
+                            startup_reported = true;
+                            log::error!(
+                                "startup drew no frame in {}s ({}); wrote {}",
+                                started.elapsed().as_secs(),
+                                class.label(),
+                                path.display()
+                            );
+                        }
+                        None => log::error!(
+                            "startup drew no frame in {}s ({}) and the report could not be written",
+                            started.elapsed().as_secs(),
+                            class.label()
+                        ),
+                    }
                 }
 
                 // The first frame may have landed while the report was being
@@ -1122,6 +1128,17 @@ fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
 /// ten seconds of a long stall would leave another thread and another pending
 /// connection behind, and Xorg has a client limit.
 static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// When a timed-out probe thread was last abandoned. A new probe is allowed
+/// after a minute, so a server-wide stall cannot accumulate one thread and X
+/// connection every ten seconds.
+static PROBE_ABANDONED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
 
 /// Try a fresh X connection and one round trip.
 ///
@@ -1133,9 +1150,18 @@ static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn probe_x_server() -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();
     if PROBE_RUNNING.swap(true, Ordering::SeqCst) {
-        // The previous probe has not come back: the server is not answering.
-        // That is the answer this call would give, without another thread.
-        return false;
+        // The previous probe has not come back. Allow one new attempt per
+        // minute, not one every call: otherwise a ten-minute server stall
+        // accumulates sixty threads and X clients.
+        let abandoned = PROBE_ABANDONED_AT.load(Ordering::SeqCst);
+        if abandoned == 0 || epoch_secs().saturating_sub(abandoned) < 60 {
+            return false;
+        }
+        PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
+        PROBE_RUNNING.store(false, Ordering::SeqCst);
+        if PROBE_RUNNING.swap(true, Ordering::SeqCst) {
+            return false;
+        }
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -1146,22 +1172,23 @@ pub(crate) fn probe_x_server() -> bool {
             // trying, which reads as a permanent server-wide stall.
             let result = std::panic::catch_unwind(|| probe_x_server_inner(&display))
                 .unwrap_or(false);
+            PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
             PROBE_RUNNING.store(false, Ordering::SeqCst);
             let _ = tx.send(result);
         });
     if spawned.is_err() {
+        PROBE_ABANDONED_AT.store(0, Ordering::SeqCst);
         PROBE_RUNNING.store(false, Ordering::SeqCst);
         return false;
     }
-    // A timed-out probe leaves its thread inside `connect`, and the flag it
-    // cleared would never be cleared if we trusted it: every later probe then
-    // answered "did not answer" without trying, so a server that recovered
-    // still looked dead. The flag is cleared here instead, and a stuck probe
-    // thread is simply abandoned - it holds no lock and writes nothing.
+    // A timed-out probe leaves its thread inside `connect`. Leave the flag set
+    // so the next call does not spawn another immediately; the abandoned
+    // thread clears it when it finally returns, or the next call may take over
+    // after the minute.
     match rx.recv_timeout(PROBE_LIMIT) {
         Ok(result) => result,
         Err(_) => {
-            PROBE_RUNNING.store(false, Ordering::SeqCst);
+            PROBE_ABANDONED_AT.store(epoch_secs(), Ordering::SeqCst);
             false
         }
     }
@@ -1229,11 +1256,14 @@ fn core_on_stall() -> bool {
 }
 
 /// A file-name-safe stamp for the report.
-fn file_stamp() -> u64 {
-    SystemTime::now()
+fn file_stamp() -> String {
+    let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    // Seconds alone collided when the startup guard and the watcher wrote in
+    // the same second: both staged `.stall-<sec>-<pid>.part`, and one truncated
+    // the other. Nanoseconds keep simultaneous reports distinct.
+    format!("{}-{}", now.as_secs(), now.subsec_nanos())
 }
 
 /// Where a report goes. `MYTERM_HOME` first, so a test instance writes into
