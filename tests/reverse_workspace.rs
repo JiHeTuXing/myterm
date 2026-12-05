@@ -750,6 +750,10 @@ impl ShellServer {
     }
 }
 
+// The downloaded helper is exercised through a POSIX `sh` and `curl`. The
+// Windows fixture has no curl on the runner, so this test is not meaningful
+// there; the other reverse-workspace tests still cover the HTTP and file paths.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn shell_helper_runs_and_cancels_without_python_or_jq() {
     let server = ShellServer::new();
