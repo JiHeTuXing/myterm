@@ -392,7 +392,26 @@ pub fn crash_dir() -> std::path::PathBuf {
 }
 
 fn history_path() -> std::path::PathBuf {
-    crash_dir().join("recover-history")
+    // The restart budget must survive `execv` and must not disappear with a
+    // temporary `MYTERM_HOME`. Keep it in the session runtime directory when
+    // there is one, and fall back to a per-user temp path otherwise.
+    if let Some(path) = std::env::var_os("MYTERM_RECOVER_HISTORY") {
+        return std::path::PathBuf::from(path);
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return std::path::PathBuf::from(runtime)
+                .join("myterm")
+                .join("recover-history");
+        }
+    }
+    #[cfg(unix)]
+    let owner = unsafe { libc::getuid() }.to_string();
+    #[cfg(not(unix))]
+    let owner = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    std::env::temp_dir()
+        .join(format!("myterm-{owner}"))
+        .join("recover-history")
 }
 
 fn restart_times(path: &std::path::Path, now: u64) -> std::io::Result<Vec<u64>> {
@@ -511,12 +530,39 @@ fn install_panic_handler() {
     }));
 }
 
+/// Drop secrets and the one retry flag from a command line before `execv`.
+///
+/// A restored tab is idle and reloads its password from the sessions file, so
+/// the restart has no use for `--password`. Keeping it copied the credential
+/// into a second process command line that `/proc` exposes to every local user.
+#[cfg(unix)]
+fn restart_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut iter = args.into_iter().peekable();
+    let mut out = Vec::new();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if text == "--safe-mode" {
+            continue;
+        }
+        if text == "--password" {
+            // The value is the next argument; drop both forms.
+            let _ = iter.next();
+            continue;
+        }
+        if text.starts_with("--password=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
 /// The command line to exec: this binary, the original arguments, `--recover`.
 #[cfg(unix)]
 fn build_restart_argv() {
     let path = CString::new("/proc/self/exe").expect("/proc/self/exe cannot contain NUL");
-    let mut argv: Vec<CString> = std::env::args_os()
-        .filter(|arg| arg.to_string_lossy() != "--safe-mode")
+    let mut argv: Vec<CString> = restart_args_from(std::env::args_os())
+        .into_iter()
         .map(|arg| {
             use std::os::unix::ffi::OsStrExt;
             CString::new(arg.as_os_str().as_bytes())
@@ -1020,9 +1066,13 @@ mod tests {
     fn the_loop_guard_stops_after_three_restarts() {
         let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: this test owns the variable; the harness gives it its own
+        let history = dir.path().join("recover-history");
+        // SAFETY: this test owns the variables; the harness gives it its own
         // thread.
-        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        unsafe {
+            std::env::set_var("MYTERM_HOME", dir.path());
+            std::env::set_var("MYTERM_RECOVER_HISTORY", &history);
+        };
         let _ = std::fs::remove_file(history_path());
         assert!(!loop_guard(), "the first restart is allowed");
         for expected in 0..RESTART_LIMIT {
@@ -1035,7 +1085,10 @@ mod tests {
                 expected + 1
             );
         }
-        unsafe { std::env::remove_var("MYTERM_HOME") };
+        unsafe {
+            std::env::remove_var("MYTERM_HOME");
+            std::env::remove_var("MYTERM_RECOVER_HISTORY");
+        };
     }
 
     #[test]
@@ -1056,17 +1109,44 @@ mod tests {
     fn old_restarts_are_forgotten() {
         let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("recover-history");
         // SAFETY: as above.
-        unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
+        unsafe {
+            std::env::set_var("MYTERM_HOME", dir.path());
+            std::env::set_var("MYTERM_RECOVER_HISTORY", &history);
+        };
         let now = now_secs();
         let stale = now.saturating_sub(RESTART_WINDOW.as_secs() + 60);
-        let _ = std::fs::create_dir_all(crash_dir());
-        let _ = std::fs::write(
-            history_path(),
-            format!("{stale}\n{stale}\n{stale}\n"),
-        );
+        let _ = std::fs::write(&history, format!("{stale}\n{stale}\n{stale}\n"));
         assert!(!loop_guard(), "entries outside the window must not count");
-        unsafe { std::env::remove_var("MYTERM_HOME") };
+        unsafe {
+            std::env::remove_var("MYTERM_HOME");
+            std::env::remove_var("MYTERM_RECOVER_HISTORY");
+        };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_never_carries_a_password() {
+        use std::ffi::OsString;
+        let args = vec![
+            OsString::from("myterm"),
+            OsString::from("--host"),
+            OsString::from("example"),
+            OsString::from("--password"),
+            OsString::from("secret-one"),
+            OsString::from("--password=secret-two"),
+            OsString::from("--safe-mode"),
+        ];
+        let cleaned = restart_args_from(args);
+        let text: Vec<String> = cleaned
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!text.iter().any(|arg| arg.contains("secret")));
+        assert!(!text.iter().any(|arg| arg == "--password"));
+        assert!(!text.iter().any(|arg| arg == "--safe-mode"));
+        assert_eq!(text, ["myterm", "--host", "example"]);
     }
 
     /// The publish rate limit lets the first frame through and then waits.

@@ -780,6 +780,10 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
 
     let mut changed = false;
     let muted = theme::muted(ui);
+    let (_, warn, _, _) = theme::tones(ui);
+    let warning = ui
+        .ctx()
+        .memory(|mem| mem.data.get_temp::<String>(egui::Id::new("shortcut-warning")));
     // The command currently waiting for a key press, if any.
     let recording_id = ui
         .ctx()
@@ -819,6 +823,9 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
         ui.ctx()
             .memory_mut(|mem| mem.data.insert_temp(egui::Id::new("shortcut-recording"), id));
     }
+    if let Some(warning) = warning {
+        ui.colored_label(warn, warning);
+    }
 
     // While recording, the next key that forms a chord becomes this command's;
     // Escape cancels.
@@ -841,17 +848,29 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
                     set_recording = Some(String::new());
                 } else if let Some(chord) = Chord::from_press(key, modifiers) {
                     let clash = bindings
-                        .clashes(command)
+                        .commands_bound_to(&chord.0)
                         .into_iter()
-                        .find(|other| bindings.chord(*other) == Some(&chord));
+                        .find(|other| *other != command);
                     match clash {
                         Some(other) => {
-                            // Take it from the command that had it: the user
-                            // just said which one they meant.
+                            // Take it from the command that had it, but say so:
+                            // silently clearing a key the user had bound is how
+                            // "I bound it and nothing happens" started.
                             config.shortcuts.insert(other.id().to_string(), String::new());
                             config
                                 .shortcuts
                                 .insert(command.id().to_string(), chord.0.clone());
+                            ui.ctx().memory_mut(|mem| {
+                                mem.data.insert_temp(
+                                    egui::Id::new("shortcut-warning"),
+                                    t!(
+                                        "{0} was unbound because {1} now uses it",
+                                        crate::i18n::tr(other.label()),
+                                        chord.0.clone()
+                                    )
+                                    .to_string(),
+                                )
+                            });
                             changed = true;
                             set_recording = Some(String::new());
                         }

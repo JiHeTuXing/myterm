@@ -79,6 +79,32 @@ pub fn submit(path: PathBuf, bytes: Vec<u8>, label: &'static str) {
     writer.wake.notify_one();
 }
 
+/// Wait until the writer has finished a particular path.
+///
+/// Tests share one writer, so waiting for the whole queue let an unrelated
+/// test's snapshot decide whether this one timed out.
+pub fn flush_path(path: &std::path::Path, limit: Duration) -> bool {
+    let writer = writer();
+    let deadline = Instant::now() + limit;
+    let mut state = writer.state.lock().unwrap_or_else(|err| err.into_inner());
+    loop {
+        let pending = state.active.as_deref() == Some(path)
+            || state.queue.iter().any(|job| job.path == path);
+        if !pending {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, _) = writer
+            .wake
+            .wait_timeout(state, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|err| err.into_inner());
+        state = next;
+    }
+}
+
 /// Wait until every queued write has finished, or `limit` expires.
 ///
 /// Used on exit and by tests. Returns false on timeout; the caller can then

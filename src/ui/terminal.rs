@@ -1607,8 +1607,32 @@ pub fn show(
         } else if scroll.abs() > 1.0 {
             let lines = (scroll / style.grid.cell.y).trunc() as isize;
             if lines != 0 {
-                emu.lock().unwrap().scroll(lines);
-                ui.ctx().request_repaint();
+                if term_state.mouse_mode != MouseProtocolMode::None {
+                    // vim, less and tmux asked for mouse reports: the wheel
+                    // belongs to them, and scrolling the local scrollback at
+                    // the same time would move the view away from the cursor.
+                    if let Some(cell) = active_cell.or_else(|| {
+                        hover.and_then(|p| cell_at(cells, style.grid.cell, p))
+                    }) {
+                        let button = if lines > 0 {
+                            MOUSE_WHEEL_UP
+                        } else {
+                            MOUSE_WHEEL_DOWN
+                        };
+                        for _ in 0..lines.unsigned_abs().min(16) {
+                            type_report(
+                                backend,
+                                &term_state,
+                                MouseReport::Press { button },
+                                cell,
+                                mods_of(&modifiers),
+                            );
+                        }
+                    }
+                } else {
+                    emu.lock().unwrap().scroll(lines);
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }

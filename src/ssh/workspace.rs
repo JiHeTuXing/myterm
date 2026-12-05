@@ -183,6 +183,10 @@ impl server::Handler for SftpSession {
 
 struct LocalSftp {
     root: PathBuf,
+    /// `root` after following symlinks once. Every request is resolved and
+    /// checked against this, so a link inside the shared tree cannot point the
+    /// server at `~/.ssh`.
+    root_canonical: PathBuf,
     writable: bool,
     next: u64,
     files: HashMap<String, LocalFile>,
@@ -191,8 +195,10 @@ struct LocalSftp {
 
 impl LocalSftp {
     fn new(root: PathBuf, writable: bool) -> Self {
+        let root_canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         Self {
             root,
+            root_canonical,
             writable,
             next: 1,
             files: HashMap::new(),
@@ -216,10 +222,27 @@ impl LocalSftp {
                 _ => return Err(StatusCode::PermissionDenied),
             }
         }
-        Ok(out)
+        // Follow links only to check where they land, then require the result
+        // to stay inside the shared root. A missing final component (create)
+        // resolves its parent, so the parent chain is checked too.
+        let resolved = match fs::canonicalize(&out) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let parent = out.parent().unwrap_or(&self.root);
+                let name = out.file_name().ok_or(StatusCode::NoSuchFile)?;
+                fs::canonicalize(parent)
+                    .map_err(|_| StatusCode::NoSuchFile)?
+                    .join(name)
+            }
+            Err(_) => return Err(StatusCode::NoSuchFile),
+        };
+        if !resolved.starts_with(&self.root_canonical) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(resolved)
     }
     fn attrs(path: &Path) -> Result<FileAttributes, StatusCode> {
-        fs::metadata(path)
+        fs::symlink_metadata(path)
             .map(|meta| FileAttributes::from(&meta))
             .map_err(|_| StatusCode::NoSuchFile)
     }
@@ -295,7 +318,10 @@ impl russh_sftp::server::Handler for LocalSftp {
         let file = self.files.get_mut(&handle).ok_or(StatusCode::NoSuchFile)?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| StatusCode::Failure)?;
-        let mut data = vec![0; len as usize];
+        // The length is supplied by the remote side. A single request for
+        // 0xFFFFFFFF must not allocate 4 GiB.
+        let len = len.min(64 * 1024) as usize;
+        let mut data = vec![0; len];
         let n = file.read(&mut data).map_err(|_| StatusCode::Failure)?;
         data.truncate(n);
         if n == 0 {

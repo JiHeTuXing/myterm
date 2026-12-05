@@ -4,7 +4,6 @@
 //! user's `~/.ssh/known_hosts`, so keys accepted here are understood by the
 //! OpenSSH tools (and vice versa). New approvals are written to ours.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -166,12 +165,10 @@ pub fn trust(host: &str, port: u16, key: &PublicKey) -> Result<()> {
         replace_host_entry(host, port, &line)?;
         return Ok(());
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.write_all(line.as_bytes())?;
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    text.push_str(&line);
+    crate::config::atomic_write(&path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -190,7 +187,8 @@ fn replace_host_entry(host: &str, port: u16, line: &str) -> Result<()> {
         }
     }
     kept.push_str(line);
-    std::fs::write(&path, kept).with_context(|| format!("writing {}", path.display()))?;
+    crate::config::atomic_write(&path, kept.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 

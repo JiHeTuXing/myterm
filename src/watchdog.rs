@@ -47,6 +47,11 @@ const POLL: Duration = Duration::from_secs(2);
 /// guard writes a report and retries once with XIM off.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
+/// A slow but live startup is not a failed one. Font discovery, a cold page
+/// cache or a settings directory on a slow mount can take far longer than the
+/// report deadline; give it two minutes before treating it as unrecoverable.
+const STARTUP_HARD_DEADLINE: Duration = Duration::from_secs(120);
+
 /// How long the heartbeat may stand still before the UI is called stalled.
 ///
 /// Longer than any legitimate frame: a resize storm, a slow font atlas or a
@@ -325,6 +330,7 @@ pub fn arm_startup_guard(safe_mode: bool) {
         .spawn(move || {
             let mut started = Instant::now();
             let mut startup_reported = false;
+            let mut hard_warned = false;
             loop {
                 std::thread::sleep(POLL);
                 if exiting() || startup_guard_disarmed() {
@@ -376,11 +382,23 @@ pub fn arm_startup_guard(safe_mode: bool) {
                 }
 
                 if !x_wait {
-                    // A storage/GL/user-space wait is not something that a
-                    // no-XIM retry can fix. Write the report and leave with a
-                    // failure code: returning here used to keep the
-                    // single-instance lock held by a process with no window,
-                    // so every later launch was refused forever.
+                    // A storage/GL/user-space wait is not something a no-XIM
+                    // retry can fix. It may still be a genuinely slow startup,
+                    // so keep the report and wait for the hard deadline before
+                    // leaving. An unreadable `/proc` also lands here: not
+                    // knowing where the thread is parked is not evidence that
+                    // the process must die.
+                    if started.elapsed() < STARTUP_HARD_DEADLINE {
+                        if !hard_warned {
+                            hard_warned = true;
+                            log::warn!(
+                                "startup is parked in {}; waiting until {}s",
+                                class.label(),
+                                STARTUP_HARD_DEADLINE.as_secs()
+                            );
+                        }
+                        continue;
+                    }
                     recovery::notify(
                         "myterm: startup failed",
                         "myterm could not open its window. A report was written to the crash directory; start it again after the problem is fixed.",
@@ -1886,33 +1904,39 @@ fn run_bounded(command: &str, args: &[&str], limit: Duration) -> Result<String, 
         });
     if reader.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
+        reap_bounded(&mut child, Duration::from_millis(500));
         return Err("could not start a reader".into());
     }
     match rx.recv_timeout(limit) {
         Ok(text) => {
             // Reap it; a command that closed its stdout but hangs on exit is
             // still not our problem.
-            let deadline = Instant::now() + Duration::from_millis(200);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
+            reap_bounded(&mut child, Duration::from_millis(200));
             Ok(text)
         }
         Err(_) => {
             let _ = child.kill();
-            let _ = child.wait();
+            // `wait()` after `kill()` is unbounded if the child is stuck in
+            // uninterruptible I/O. Poll for a bounded while, then leave the
+            // corpse to init rather than hang the report path.
+            reap_bounded(&mut child, Duration::from_millis(1000));
             Err(format!("no answer within {}s", limit.as_secs()))
+        }
+    }
+}
+
+fn reap_bounded(child: &mut std::process::Child, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                // Still alive after SIGKILL: leave it rather than block.
+                return;
+            }
         }
     }
 }

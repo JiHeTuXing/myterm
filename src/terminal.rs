@@ -1358,7 +1358,13 @@ pub struct InputEncoder(pub TermState);
 impl InputEncoder {
     pub fn encode(&self, code: KeyCode, mods: Mods) -> Option<Vec<u8>> {
         let app = self.0.application_cursor;
-        let seq: &[u8] = match code {
+        let modifier = modifier_number(mods);
+        let modified = modifier > 1;
+
+        let csi = |final_byte: u8| format!("\x1b[1;{modifier}{}", final_byte as char).into_bytes();
+        let tilde = |code: u8| format!("\x1b[{code};{modifier}~").into_bytes();
+
+        match code {
             KeyCode::Char(c) => {
                 let mut out = Vec::with_capacity(6);
                 if mods.ctrl {
@@ -1374,70 +1380,90 @@ impl InputEncoder {
                 if mods.alt {
                     out.insert(0, 0x1b);
                 }
-                return Some(out);
+                Some(out)
             }
-            KeyCode::Enter => b"\r",
-            KeyCode::Tab => b"\t",
-            KeyCode::BackTab => b"\x1b[Z",
-            KeyCode::Backspace => b"\x7f",
-            KeyCode::Escape => b"\x1b",
-            KeyCode::Insert => b"\x1b[2~",
-            KeyCode::Delete => b"\x1b[3~",
-            KeyCode::Home => {
-                if app {
-                    b"\x1bOH"
+            KeyCode::Enter => {
+                let mut out = b"\r".to_vec();
+                if mods.alt {
+                    out.insert(0, 0x1b);
+                }
+                Some(out)
+            }
+            KeyCode::Tab => {
+                let mut out = b"\t".to_vec();
+                if mods.alt {
+                    out.insert(0, 0x1b);
+                }
+                Some(out)
+            }
+            KeyCode::BackTab => Some(if modified {
+                format!("\x1b[1;{modifier}Z").into_bytes()
+            } else {
+                b"\x1b[Z".to_vec()
+            }),
+            KeyCode::Backspace => {
+                let mut out = if mods.ctrl { vec![0x08] } else { vec![0x7f] };
+                if mods.alt {
+                    out.insert(0, 0x1b);
+                }
+                Some(out)
+            }
+            KeyCode::Escape => Some(vec![0x1b]),
+            KeyCode::Insert => Some(if modified { tilde(2) } else { b"\x1b[2~".to_vec() }),
+            KeyCode::Delete => Some(if modified { tilde(3) } else { b"\x1b[3~".to_vec() }),
+            KeyCode::Home => Some(if modified {
+                csi(b'H')
+            } else if app {
+                b"\x1bOH".to_vec()
+            } else {
+                b"\x1b[H".to_vec()
+            }),
+            KeyCode::End => Some(if modified {
+                csi(b'F')
+            } else if app {
+                b"\x1bOF".to_vec()
+            } else {
+                b"\x1b[F".to_vec()
+            }),
+            KeyCode::PageUp => Some(if modified { tilde(5) } else { b"\x1b[5~".to_vec() }),
+            KeyCode::PageDown => Some(if modified { tilde(6) } else { b"\x1b[6~".to_vec() }),
+            KeyCode::Up => Some(if modified {
+                csi(b'A')
+            } else if app {
+                b"\x1bOA".to_vec()
+            } else {
+                b"\x1b[A".to_vec()
+            }),
+            KeyCode::Down => Some(if modified {
+                csi(b'B')
+            } else if app {
+                b"\x1bOB".to_vec()
+            } else {
+                b"\x1b[B".to_vec()
+            }),
+            KeyCode::Right => Some(if modified {
+                csi(b'C')
+            } else if app {
+                b"\x1bOC".to_vec()
+            } else {
+                b"\x1b[C".to_vec()
+            }),
+            KeyCode::Left => Some(if modified {
+                csi(b'D')
+            } else if app {
+                b"\x1bOD".to_vec()
+            } else {
+                b"\x1b[D".to_vec()
+            }),
+            KeyCode::F(n) => {
+                if modified {
+                    modified_function_key(n, modifier)
                 } else {
-                    b"\x1b[H"
+                    let seq = function_key(n);
+                    (!seq.is_empty()).then(|| seq.to_vec())
                 }
             }
-            KeyCode::End => {
-                if app {
-                    b"\x1bOF"
-                } else {
-                    b"\x1b[F"
-                }
-            }
-            KeyCode::PageUp => b"\x1b[5~",
-            KeyCode::PageDown => b"\x1b[6~",
-            KeyCode::Up => {
-                if app {
-                    b"\x1bOA"
-                } else {
-                    b"\x1b[A"
-                }
-            }
-            KeyCode::Down => {
-                if app {
-                    b"\x1bOB"
-                } else {
-                    b"\x1b[B"
-                }
-            }
-            KeyCode::Right => {
-                if app {
-                    b"\x1bOC"
-                } else {
-                    b"\x1b[C"
-                }
-            }
-            KeyCode::Left => {
-                if app {
-                    b"\x1bOD"
-                } else {
-                    b"\x1b[D"
-                }
-            }
-            KeyCode::F(n) => function_key(n),
-        };
-
-        let mut out = Vec::with_capacity(seq.len() + 2);
-        if mods.alt {
-            out.push(0x1b);
         }
-        out.extend_from_slice(seq);
-        // xterm-style modified keys (CSI 27 ; mod ; key ~) only for the arrows
-        // already handled above; keep the classic encoding for compatibility.
-        Some(out)
     }
 
     /// Wrap pasted text in bracketed-paste markers when the app asked for them.
@@ -1460,6 +1486,26 @@ impl InputEncoder {
         }
         out
     }
+}
+
+fn modifier_number(mods: Mods) -> u8 {
+    1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl)
+}
+
+fn modified_function_key(n: u8, modifier: u8) -> Option<Vec<u8>> {
+    let base = function_key(n);
+    if base.is_empty() {
+        return None;
+    }
+    if n <= 4 {
+        // F1-F4 use SS3 without modifiers and CSI 1;mod<final> with them.
+        let final_byte = *base.last()?;
+        return Some(format!("\x1b[1;{modifier}{}", final_byte as char).into_bytes());
+    }
+    // F5-F12 (and the extended keys) use CSI code;mod~.
+    let text = String::from_utf8_lossy(base);
+    let code = text.strip_prefix("\x1b[")?.strip_suffix('~')?;
+    Some(format!("\x1b[{code};{modifier}~").into_bytes())
 }
 
 fn function_key(n: u8) -> &'static [u8] {
@@ -1917,6 +1963,51 @@ mod tests {
                 )
                 .unwrap(),
             vec![0x1b, b'x']
+        );
+    }
+
+    #[test]
+    fn modified_function_keys_follow_xterm() {
+        let encoder = InputEncoder(TermState::default());
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encoder.encode(KeyCode::Left, ctrl).unwrap(),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(
+            encoder.encode(KeyCode::Delete, ctrl).unwrap(),
+            b"\x1b[3;5~"
+        );
+        assert_eq!(
+            encoder.encode(KeyCode::F(5), ctrl).unwrap(),
+            b"\x1b[15;5~"
+        );
+        assert_eq!(
+            encoder
+                .encode(
+                    KeyCode::Backspace,
+                    Mods {
+                        ctrl: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            vec![0x08]
+        );
+        assert_eq!(
+            encoder
+                .encode(
+                    KeyCode::Up,
+                    Mods {
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            b"\x1b[1;2A"
         );
     }
 

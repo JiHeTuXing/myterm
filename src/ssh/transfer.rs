@@ -258,17 +258,17 @@ impl Queue {
                     let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
                     if is_dir {
                         let name = crate::util::remote_file_name(&remote);
-                        let target = local_dir.join(sanitize_file_name(&name));
+                        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
                         std::fs::create_dir_all(&target).ok();
                         pull_tree(&sftp, &remote, &target, &worker_state, &worker_cancel).await
                     } else {
                         let name = crate::util::remote_file_name(&remote);
-                        let target = local_dir.join(sanitize_file_name(&name));
+                        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
                         download_file(&sftp, &remote, &target, &worker_state, &worker_cancel).await
                     }
                 } else {
                     let name = crate::util::remote_file_name(&remote);
-                    let target = local_dir.join(sanitize_file_name(&name));
+                    let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
                     download_file(&sftp, &remote, &target, &worker_state, &worker_cancel).await
                 }
             })
@@ -660,7 +660,7 @@ async fn pull_tree(
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        let target = local_dir.join(sanitize_file_name(&entry.name));
+        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&entry.name)));
         if entry.is_dir() {
             std::fs::create_dir_all(&target).ok();
             Box::pin(pull_tree(sftp, &entry.path, &target, state, cancel)).await?;

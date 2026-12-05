@@ -1199,20 +1199,29 @@ async fn open_shell(
 }
 
 async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result<ExecResult> {
-    let channel = handle.channel_open_session().await?;
-    channel.exec(true, command).await?;
-    let mut channel = channel;
-    let mut out = ExecResult::default();
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Data { data }) => out.stdout.extend_from_slice(&data),
-            Some(ChannelMsg::ExtendedData { data, .. }) => out.stderr.extend_from_slice(&data),
-            Some(ChannelMsg::ExitStatus { exit_status }) => out.exit = Some(exit_status),
-            Some(ChannelMsg::Close) | None => break,
-            Some(_) => {}
+    /// A server-side command that never closes its channel used to park the
+    /// connection actor for ever, taking SFTP, tunnels and new shells with it.
+    const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+    let work = async {
+        let channel = handle.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        let mut channel = channel;
+        let mut out = ExecResult::default();
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => out.stdout.extend_from_slice(&data),
+                Some(ChannelMsg::ExtendedData { data, .. }) => out.stderr.extend_from_slice(&data),
+                Some(ChannelMsg::ExitStatus { exit_status }) => out.exit = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
         }
+        Ok::<_, anyhow::Error>(out)
+    };
+    match tokio::time::timeout(EXEC_TIMEOUT, work).await {
+        Ok(result) => result,
+        Err(_) => bail!("remote command timed out after {}s", EXEC_TIMEOUT.as_secs()),
     }
-    Ok(out)
 }
 
 async fn workspace_request(

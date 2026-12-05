@@ -1993,6 +1993,14 @@ impl Browser {
             // No hide switch here: this toolbar goes away with the dock, and a
             // switch that hides itself is no way back. The tab's own row draws
             // it now, above the panels.
+            // One swap control, before Refresh. It used to be repeated in the
+            // tab's own switch row, which read as a duplicate icon.
+            if theme::ghost(ui, "\u{21c4}")
+                .on_hover_text(t!("Move this panel to the other side"))
+                .clicked()
+            {
+                self.swap_side = true;
+            }
             if theme::ghost(ui, t!("\u{21bb}"))
                 .on_hover_text(t!("Refresh"))
                 .clicked()
@@ -2015,12 +2023,6 @@ impl Browser {
                 open_in_explorer(&self.local_path);
             }
             self.follow_button(ui);
-            if theme::ghost(ui, "\u{21c4}")
-                .on_hover_text(t!("Move this panel to the other side"))
-                .clicked()
-            {
-                self.swap_side = true;
-            }
             if self.follow_cwd {
                 // The dock is drawn before the terminal, so the directory for
                 // this frame is not known yet: `follow_cwd_tick` walks the pane

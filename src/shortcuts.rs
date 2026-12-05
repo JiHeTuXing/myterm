@@ -541,6 +541,18 @@ impl Bindings {
             .map(|(other, _)| *other)
             .collect()
     }
+
+    /// Every command currently bound to `chord`, including one whose old
+    /// binding differs. The old `clashes` asked what shared the *current*
+    /// binding of the command being edited, so rebinding an unbound command
+    /// (or moving one to a new chord) never saw the real conflict.
+    pub fn commands_bound_to(&self, chord: &str) -> Vec<Command> {
+        self.chords
+            .iter()
+            .filter(|(_, bound)| bound.0 == chord)
+            .map(|(command, _)| *command)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +583,16 @@ mod tests {
                 bindings.clashes(command)
             );
         }
+    }
+
+    #[test]
+    fn a_new_chord_finds_the_command_that_already_owns_it() {
+        let bindings = Bindings::resolve(&BTreeMap::new());
+        assert_eq!(
+            bindings.commands_bound_to("Ctrl+Shift+D"),
+            vec![Command::SplitRight]
+        );
+        assert!(bindings.commands_bound_to("Ctrl+Alt+Q").is_empty());
     }
 
     #[test]

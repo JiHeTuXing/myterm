@@ -2504,7 +2504,7 @@ fn setup_fonts(cc: &eframe::CreationContext<'_>, family: &str, size: f32) {
     install_terminal_font(&mut fonts, family, size);
     add_symbol_fallback(&mut fonts);
     if let Some(cjk) = add_cjk_fallback(&mut fonts) {
-        tune_cjk_scale(&mut fonts, cjk, size);
+        tune_cjk_scale(&mut fonts, &cjk, size);
     }
     cc.egui_ctx.set_fonts(fonts);
 }
@@ -2746,8 +2746,11 @@ fn add_symbol_fallback(fonts: &mut FontDefinitions) {
 
 /// Chinese dates, file names and program messages need an East Asian face, and
 /// its metrics have to be known before it can be kept inside the grid.
-fn add_cjk_fallback(fonts: &mut FontDefinitions) -> Option<&'static str> {
-    let candidates: [(&str, &str); 4] = [
+fn add_cjk_fallback(fonts: &mut FontDefinitions) -> Option<String> {
+    // Cover the layouts used by Kylin, UOS, Debian, Fedora and Arch before
+    // falling back to fontconfig. Hard-coding one path meant a missing Noto
+    // file turned every Chinese label into a row of boxes.
+    let candidates: &[(&str, &str)] = &[
         ("Microsoft YaHei", r"C:\Windows\Fonts\msyh.ttc"),
         ("SimHei", r"C:\Windows\Fonts\simhei.ttf"),
         (
@@ -2755,11 +2758,52 @@ fn add_cjk_fallback(fonts: &mut FontDefinitions) -> Option<&'static str> {
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ),
         (
+            "Noto Sans CJK SC",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        ),
+        (
+            "Noto Sans CJK SC",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        ),
+        (
+            "Source Han Sans SC",
+            "/usr/share/fonts/opentype/source-han-sans/SourceHanSansSC-Regular.otf",
+        ),
+        (
+            "WenQuanYi Micro Hei",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ),
+        (
+            "WenQuanYi Micro Hei",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        ),
+        (
+            "WenQuanYi Zen Hei",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ),
+        (
             "Hiragino Sans GB",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
         ),
     ];
-    install_fallback(fonts, &candidates)
+    for &(name, path) in candidates {
+        if std::path::Path::new(path).exists() && install_fallback_file(fonts, name, path) {
+            return Some(name.to_string());
+        }
+    }
+    // Last resort: ask fontconfig for the face it would use for Chinese. The
+    // command is local and fast; the candidate list above is tried first so a
+    // machine without fontconfig still works.
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", "sans-serif:lang=zh-cn"])
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() || !std::path::Path::new(&path).exists() {
+        log::warn!("no Chinese font was found; labels may show as boxes");
+        return None;
+    }
+    install_fallback_file(fonts, "System CJK", &path).then(|| "System CJK".to_string())
 }
 
 /// Keep the East Asian fallback from overflowing the two cells an ideograph is
@@ -2806,8 +2850,15 @@ fn install_fallback(
     let &(name, path) = candidates
         .iter()
         .find(|(_, path)| std::path::Path::new(path).exists())?;
+    install_fallback_file(fonts, name, path).then_some(name)
+}
+
+/// Load one face and put it behind the UI fonts, ahead of emoji and Noto.
+fn install_fallback_file(fonts: &mut FontDefinitions, name: &str, path: &str) -> bool {
     if !fonts.font_data.contains_key(name) {
-        let bytes = std::fs::read(path).ok()?;
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
         fonts
             .font_data
             .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
@@ -2825,7 +2876,7 @@ fn install_fallback(
             .unwrap_or(list.len());
         list.insert(at, name.to_string());
     }
-    Some(name)
+    true
 }
 
 impl App {
@@ -3172,7 +3223,7 @@ impl eframe::App for App {
                 panel
                     .frame(frame)
                     .exact_size(width)
-                    .show(ui, |ui| self.tab_side_bar(ui, !collapsed))
+                    .show(ui, |ui| self.tab_side_bar(ui, collapsed))
             } else {
                 panel
                     .frame(frame)
@@ -3216,11 +3267,10 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 if self.store.config.tab_bar_position == crate::config::TabBarPosition::Top {
                     self.tab_bar(ui);
-                } else {
-                    // No tabs across the top, but the window still has no
-                    // decorations: the empty strip is what drags it.
-                    self.caption_drag_strip(ui);
                 }
+                // With the tabs on the side there is deliberately no strip
+                // here: the menu bar already drags the window, and the old
+                // empty band only cost the terminal a row.
                 self.tab_content(ui);
             });
 
@@ -5392,25 +5442,6 @@ impl App {
 
     /// An empty strip that only drags the window.
     ///
-    /// The window is drawn without decorations, so its caption strip is the
-    /// only place a drag can start. With the tabs moved to a column, that
-    /// strip would otherwise be gone and the window impossible to move by its
-    /// top edge.
-    fn caption_drag_strip(&mut self, ui: &mut Ui) {
-        let height = 12.0;
-        let rect = Rect::from_min_size(
-            ui.cursor().min,
-            Vec2::new(ui.available_width(), height),
-        );
-        ui.allocate_space(Vec2::new(rect.width(), height));
-        let dragged = caption::drag_named(ui, rect, "side-tab-drag");
-        if dragged.maximize {
-            let maximized = caption::is_maximized(ui.ctx());
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-        }
-    }
-
     /// The tab strip as a column, beside the session list.
     ///
     /// A row of tabs costs the terminal a full line of height on every
@@ -5704,7 +5735,6 @@ impl App {
         // panel stayed gone until the next launch. Drawn here, in the tab's
         // own row, it is on screen whether the dock is open or closed.
         let dock_kind = self.tabs[index].kind;
-        let has_browser = self.tabs[index].browser.is_some();
         let dock_shown = self.tabs[index].show_browser;
         let mut toggle_dock = false;
         // One row, above every panel, holding the switches for the panels.
@@ -5718,7 +5748,6 @@ impl App {
         let show_dock = dock_kind == TabKind::Terminal
             && self.tabs[index].session.protocol.is_remote();
         let mut toggle_sidebar = false;
-        let mut swap_dock = false;
         ui.horizontal(|ui| {
             // Each panel's fallback switch sits on that panel's own edge. The
             // sidebar's hide control lives in its header while it is visible;
@@ -5727,9 +5756,7 @@ impl App {
                 toggle_sidebar = true;
             }
             if show_dock && !dock_switch_right {
-                let (toggle, swap) = browser_switch(ui, dock_shown, has_browser);
-                toggle_dock |= toggle;
-                swap_dock |= swap;
+                toggle_dock |= browser_switch(ui, dock_shown);
             }
             if (!sessions && session_switch_right) || (show_dock && dock_switch_right) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5740,9 +5767,7 @@ impl App {
                         toggle_sidebar = true;
                     }
                     if show_dock && dock_switch_right {
-                        let (toggle, swap) = browser_switch(ui, dock_shown, has_browser);
-                        toggle_dock |= toggle;
-                        swap_dock |= swap;
+                        toggle_dock |= browser_switch(ui, dock_shown);
                     }
                 });
             }
@@ -5750,10 +5775,6 @@ impl App {
         if toggle_sidebar {
             self.toggle_sidebar();
             ui.ctx().request_repaint();
-        }
-        if swap_dock {
-            self.store.config.sftp_on_left = !self.store.config.sftp_on_left;
-            self.dirty = true;
         }
         if toggle_dock {
             self.toggle_browser_for(index);
@@ -6164,15 +6185,16 @@ impl App {
             // has ended and `self` is free again.
             zoom_request = out.zoom;
         }
-        let (resize, osc52) = {
+        let osc52 = {
             let mut emu = view.emu.lock().unwrap();
-            (emu.pending_resize.take(), emu.clipboard_request.take())
+            // A remote `CSI 8 ; rows ; cols t` asks for a window resize. This
+            // is a fixed split pane, not an xterm window: resizing only the
+            // PTY leaves the local grid at the old size, and resizing only the
+            // grid is undone by the widget's next pixel measurement. Ignore
+            // the request; `CSI 18 t` still reports the real text area.
+            emu.pending_resize = None;
+            emu.clipboard_request.take()
         };
-        if let Some((rows, cols)) = resize {
-            if let Some(backend) = view.backend.lock().unwrap().as_ref() {
-                backend.resize(rows, cols);
-            }
-        }
         if let Some(text) = osc52 {
             ui.ctx().copy_text(text);
         }
@@ -7205,9 +7227,12 @@ fn session_list_switch(ui: &mut Ui) -> bool {
         .clicked()
 }
 
-/// The file browser's hide/show switch, plus the swap-side control when the
-/// dock has something in it. Returns `(toggle, swap)`.
-fn browser_switch(ui: &mut Ui, dock_shown: bool, has_browser: bool) -> (bool, bool) {
+/// The file browser's hide/show switch.
+///
+/// The swap-side control lives in the browser's own toolbar, before Refresh:
+/// two identical `⇄` buttons, one above the other, looked like a rendering
+/// mistake and gave two places to change one setting.
+fn browser_switch(ui: &mut Ui, dock_shown: bool) -> bool {
     // A folder, not another hamburger: the session-list fallback beside it
     // already uses the three-line glyph, and two identical icons were easy to
     // confuse when both panels were docked on the same side.
@@ -7216,16 +7241,10 @@ fn browser_switch(ui: &mut Ui, dock_shown: bool, has_browser: bool) -> (bool, bo
     } else {
         ("\u{1f4c1}", t!("Show the file browser"))
     };
-    let toggle = theme::ghost(ui, icon)
+    theme::ghost(ui, icon)
         .on_hover_text(tip)
         .on_hover_text(t!("Toggle SFTP browser\tCtrl+Shift+B"))
-        .clicked();
-    let swap = has_browser
-        && dock_shown
-        && theme::ghost(ui, "\u{21c4}")
-            .on_hover_text(t!("Move this panel to the other side"))
-            .clicked();
-    (toggle, swap)
+        .clicked()
 }
 
 fn tab_button(
@@ -11049,7 +11068,7 @@ mod tests {
         // The first call has nothing saved yet, so it writes.
         app.layout_saved = None;
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
         assert!(path.exists(), "the first autosave did not write a layout");
         let first = std::fs::read(&path).unwrap();
 
@@ -11070,7 +11089,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             first,
@@ -11353,7 +11372,10 @@ mod tests {
         session.host = "test.example".into();
         app.new_tab(session);
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(
+            &dir.path().join("window.toml"),
+            std::time::Duration::from_secs(2)
+        ));
         let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
         assert_eq!(saved.tabs.len(), 1);
 
@@ -11396,7 +11418,7 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush(std::time::Duration::from_secs(2)));
+        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(2)));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             before,
