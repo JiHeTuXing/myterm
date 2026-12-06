@@ -235,13 +235,16 @@ fn a_settled_pane_does_not_keep_changing_its_layout() {
             };
             let mut counts = Vec::new();
             let mut asked = 0.0;
-            for i in 0..8 {
+            // The font atlas and the first row layout can take a few frames to
+            // settle on Windows. Judge the shape count after that warm-up; an
+            // oscillation is still caught because it would continue.
+            for i in 0..12 {
                 raw.time = Some(i as f64 / 60.0);
                 let (w, s) = step(&ctx, &mut raw, &mut browser, width);
                 asked = w;
                 counts.push(s);
             }
-            let stable = counts[3..].windows(2).all(|w| w[0] == w[1]);
+            let stable = counts[6..].windows(2).all(|w| w[0] == w[1]);
             if !stable || asked > width + 1.0 {
                 bad.push((name, width, asked, counts));
             }
