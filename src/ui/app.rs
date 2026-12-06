@@ -831,9 +831,13 @@ impl App {
     pub fn with_startup(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         #[cfg(target_os = "windows")]
         super::windows_caption::initialize(cc);
-        let mut store = Store::load();
         let read_only =
             startup.read_only || startup.connection.as_ref().is_some_and(|s| s.jumpserver);
+        let mut store = if read_only {
+            Store::load_read_only()
+        } else {
+            Store::load()
+        };
         if read_only {
             store.make_read_only();
         }
@@ -855,7 +859,13 @@ impl App {
                 .expect("tokio runtime"),
         );
         let (prompter, prompts) = Prompter::channel();
-        let security = super::security::SecurityDialog::initial(&store);
+        // A read-only window cannot apply an encryption offer; only the
+        // unlock page (needed to read the bookmarks) is useful.
+        let security = if read_only && !store.sessions_locked() {
+            None
+        } else {
+            super::security::SecurityDialog::initial(&store)
+        };
         let deferred_startup =
             (store.sessions_locked() && startup.session.is_some()).then(|| startup.clone());
         let storage_error = store.config_error_text().or_else(|| {
@@ -957,8 +967,10 @@ impl App {
         // layout and the sessions that were connected come from
         // `recover.toml`, whatever the ordinary arguments say. The file is
         // consumed here so a later restart cannot replay it.
-        if startup.recover {
+        if startup.recover && !read_only {
             app.recover();
+        } else if startup.recover {
+            log::warn!("read-only window: not consuming the shared recovery file");
         }
         // The startup guard can retry without XIM, and the startup probe can
         // disable it after a wedged input method. Neither is a silent change:
@@ -3088,7 +3100,15 @@ impl eframe::App for App {
                 browser.poll_background(&queue);
             }
         }
-        if let Some(error) = crate::persist::take_error() {
+        if let Some((path, error)) = crate::persist::take_error() {
+            // A failed background write means the revision must stay dirty.
+            // History gets a fresh autosave attempt; settings are retried by
+            // the normal dirty timer.
+            if path.file_name().and_then(|name| name.to_str()) == Some("history.toml") {
+                self.history_written = None;
+            } else {
+                self.dirty = true;
+            }
             self.storage_error = Some(format!(
                 "{}: {error}",
                 t!("Could not save settings or sessions")
@@ -6731,6 +6751,9 @@ impl App {
             pane.probed_cwd = None;
             pane.prefer_probe = false;
             pane.probe_fallback_osc7 = false;
+            // Returning to this pane must run the initial no-OSC7 lookup
+            // again; the old answer is no longer authoritative.
+            pane.follow_checked = false;
         }
     }
 
@@ -8000,14 +8023,18 @@ impl App {
             .settings_saved
             .is_none_or(|at| now.duration_since(at) >= SETTINGS_QUIET);
         if self.dirty && due {
-            if let Err(err) = self.store.save_async() {
-                log::warn!("saving settings: {err}");
-                self.storage_error = Some(format!(
-                    "{}: {err}",
-                    t!("Could not save settings or sessions")
-                ));
+            match self.store.save_async() {
+                Ok(()) => self.dirty = false,
+                Err(err) => {
+                    // Leave dirty set so the quiet timer retries instead of
+                    // silently declaring the settings saved.
+                    log::warn!("saving settings: {err}");
+                    self.storage_error = Some(format!(
+                        "{}: {err}",
+                        t!("Could not save settings or sessions")
+                    ));
+                }
             }
-            self.dirty = false;
             self.settings_saved = Some(now);
         } else if self.dirty {
             // Something is waiting to be written; come back for it when the

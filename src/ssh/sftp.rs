@@ -314,10 +314,22 @@ pub async fn open_write(sftp: &SftpSession, path: &str) -> Result<russh_sftp::cl
 ///
 /// Upload staging must never truncate a file that happens to have the same
 /// random name, and must not inherit a predictable default mode.
-pub async fn open_new(sftp: &SftpSession, path: &str) -> Result<russh_sftp::client::fs::File> {
-    sftp.open_with_flags(
+pub async fn open_new(
+    sftp: &SftpSession,
+    path: &str,
+    mode: u32,
+) -> Result<russh_sftp::client::fs::File> {
+    // Give the file its final permissions at creation time. A later SETSTAT
+    // leaves the already-open handle readable/writable under the server's
+    // default umask for a short window.
+    let attrs = FileAttributes {
+        permissions: Some(mode & 0o7777),
+        ..Default::default()
+    };
+    sftp.open_with_flags_and_attributes(
         path,
         OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+        attrs,
     )
     .await
     .with_context(|| format!("creating exclusive {path}"))

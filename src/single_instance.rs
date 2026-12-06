@@ -71,8 +71,14 @@ impl SingleInstance {
                             return Ok(None);
                         }
                     }
-                    log::warn!("could not lock {}: {err}; starting anyway", path.display());
-                    return Ok(Some(Self { _file: file }));
+                    // Do not pretend this file is locked: a second window
+                    // could then take the same fallback and both would write.
+                    // main() opens a read-only window for this error instead.
+                    log::warn!(
+                        "could not lock {}: {err}; starting read-only",
+                        path.display()
+                    );
+                    return Err(err);
                 }
             }
         }

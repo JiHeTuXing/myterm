@@ -296,10 +296,7 @@ impl LocalSftp {
         // same-named file. `components()` would erase that distinction and a
         // rename/unlink could act on the wrong entry.
         if value != "/"
-            && (value.ends_with('/')
-                || value.ends_with("/.")
-                || value == "."
-                || value.contains("/./"))
+            && (value.ends_with('/') || value.ends_with("/.") || value == ".")
         {
             return Err(StatusCode::PermissionDenied);
         }
@@ -547,10 +544,14 @@ impl russh_sftp::server::Handler for LocalSftp {
         id: u32,
         path: String,
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
-        Ok(russh_sftp::protocol::Attrs {
-            id,
-            attrs: Self::attrs(&self.path_leaf_query(&path)?)?,
-        })
+        let trailing = path.ends_with('/');
+        let leaf = self.path_leaf_query(&path)?;
+        let attrs = Self::attrs(&leaf)?;
+        if trailing && leaf != self.root && !attrs.is_dir() {
+            // POSIX lstat("file/") is ENOTDIR, not the attributes of `file`.
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(russh_sftp::protocol::Attrs { id, attrs })
     }
     async fn mkdir(
         &mut self,
@@ -1417,6 +1418,10 @@ mod tests {
         let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
         assert!(sftp.lstat(0, "/".into()).await.is_ok(), "root lstat failed");
         assert!(sftp.lstat(0, ".".into()).await.is_ok(), "dot lstat failed");
+        assert!(
+            sftp.lstat(0, "/file/".into()).await.is_err(),
+            "lstat file/ returned the file's attributes"
+        );
         assert!(sftp.remove(0, "/file/".into()).await.is_err());
         assert!(sftp.remove(0, "/file/.".into()).await.is_err());
         assert!(root.path().join("file").exists());

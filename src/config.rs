@@ -1332,6 +1332,10 @@ pub struct Store {
     /// The last encryption change replaced the session file before a later
     /// step failed. The new password is already effective.
     encryption_committed: bool,
+    /// Sessions are encrypted with a history key, but the history file still
+    /// needs the rotating seal. A retry must not skip it just because the key
+    /// is unchanged.
+    history_migration_pending: bool,
     legacy_sessions: bool,
     /// Random key for the command-history file, wrapped by the session vault.
     ///
@@ -1357,7 +1361,16 @@ impl Default for Store {
 impl Store {
     /// Load from disk, falling back to sane defaults on any error.
     pub fn load() -> Self {
-        Self::load_from(&store_dir(), true)
+        Self::load_inner(&store_dir(), true)
+    }
+
+    /// Load the profile without any startup write.
+    ///
+    /// A JumpServer or lock-fallback window must not even queue the config
+    /// backup: it may hold an old snapshot of a profile owned by another
+    /// window.
+    pub fn load_read_only() -> Self {
+        Self::load_inner(&store_dir(), false)
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -1496,26 +1509,35 @@ impl Store {
         None
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_from(dir: &Path, _recall: bool) -> Self {
+        Self::load_inner(dir, true)
+    }
+
+    fn load_inner(dir: &Path, writable: bool) -> Self {
         let config_path = dir.join("config.toml");
         let backup_path = dir.join("config.toml.bak");
         let sessions_path = dir.join("sessions.toml");
 
         let mut config_error = None;
-        let mut config_write_blocked = false;
+        let mut config_write_blocked = !writable;
         let config = match read_toml_result::<Config>(&config_path) {
             Ok(Some(config)) => {
                 // Keep a last-known-good copy for the next corrupt edit. The
                 // comparison makes this a one-time startup cost, not a write
-                // on every launch.
-                keep_config_backup(&config_path, &backup_path);
+                // on every launch. A read-only window queues nothing.
+                if writable {
+                    keep_config_backup(&config_path, &backup_path);
+                }
                 config
             }
             Ok(None) => Config::default(),
             Err(err) => {
                 let bad_path = dir.join("config.toml.bad");
-                if let Err(copy_err) = std::fs::copy(&config_path, &bad_path) {
-                    log::warn!("could not preserve {}: {copy_err}", config_path.display());
+                if writable {
+                    if let Err(copy_err) = std::fs::copy(&config_path, &bad_path) {
+                        log::warn!("could not preserve {}: {copy_err}", config_path.display());
+                    }
                 }
                 match read_toml_result::<Config>(&backup_path) {
                     Ok(Some(config)) => {
@@ -1543,8 +1565,9 @@ impl Store {
             session_error: None,
             config_error,
             config_write_blocked,
-            session_write_blocked: false,
+            session_write_blocked: !writable,
             encryption_committed: false,
+            history_migration_pending: false,
             legacy_sessions: false,
             history_key: None,
         };
@@ -1765,6 +1788,7 @@ impl Store {
         }
         self.folders = merged;
         self.history_key = history_key;
+        self.history_migration_pending = false;
         self.access = SessionsAccess::Encrypted(key);
         Ok(())
     }
@@ -1861,13 +1885,17 @@ impl Store {
             let unchanged = old_history_key
                 .as_ref()
                 .is_some_and(|old| old.same_secret(new));
-            if !unchanged {
+            if !unchanged || self.history_migration_pending {
+                self.history_migration_pending = true;
                 crate::history::rotate(
                     self.directory(),
                     old_history_key.as_ref(),
                     Some(new),
                 )?;
+                self.history_migration_pending = false;
             }
+        } else {
+            self.history_migration_pending = false;
         }
         self.config.session_encryption_prompted = true;
         if self.config_write_blocked {
@@ -2957,6 +2985,18 @@ scp_direction = "download"
             "the history key leaked into a plaintext session file"
         );
 
+        // Remove the obstacle and retry with the password that is already
+        // effective. The unchanged history key must not make the retry skip
+        // the pending rotation.
+        std::fs::remove_dir(dir.path().join("history.toml")).unwrap();
+        let mut plain = crate::history::History::default();
+        plain.push("echo history");
+        plain.save_to(dir.path()).unwrap();
+        store
+            .set_encryption("master-one", Some("master-one"))
+            .expect("the pending history migration did not retry");
+        assert!(crate::history::is_encrypted(dir.path()));
+
         let mut reopened = Store::load_from(dir.path(), false);
         assert!(reopened.sessions_locked());
         reopened.unlock("master-one").unwrap();
@@ -2980,6 +3020,18 @@ scp_direction = "download"
             "the unreadable config was replaced with defaults"
         );
         assert!(vault::is_encrypted(&std::fs::read(&store.sessions_path).unwrap()));
+    }
+
+    #[test]
+    fn a_read_only_load_does_not_queue_a_config_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), b"theme = \"paper\"\n").unwrap();
+        let store = Store::load_inner(dir.path(), false);
+        assert!(store.is_read_only());
+        assert!(
+            !dir.path().join("config.toml.bak").exists(),
+            "a read-only load queued a settings backup"
+        );
     }
 
     #[test]

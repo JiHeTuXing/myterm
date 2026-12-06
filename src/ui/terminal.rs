@@ -556,7 +556,6 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
         } => {
             let ctrl = modifiers.ctrl || modifiers.command;
             match key {
-                egui::Key::Tab => st.tabbed = true,
                 egui::Key::Enter => commit_line(st, emu),
                 egui::Key::Backspace => {
                     st.line.pop();
@@ -2419,6 +2418,12 @@ fn keyboard_events(
                     // Start the read; the result is pasted on a later frame.
                     st.request_clipboard();
                 } else if let Some(seq) = map_key(key, mods, text_seen, &encoder) {
+                    // Only a Tab that actually reaches the shell can request
+                    // completion. A Tab consumed by the history list or an
+                    // IME candidate is not evidence for the screen result.
+                    if key == egui::Key::Tab {
+                        st.tabbed = true;
+                    }
                     bytes.extend(seq);
                 } else {
                     keep.push(egui::Event::Key {
@@ -2902,14 +2907,8 @@ mod tests {
             track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
         assert_eq!(st.line, "kvi");
-        // The user's Tab asks the shell for completion.
-        track_line(
-            &mut st,
-            &key_event(egui::Key::Tab, Modifiers::default()),
-            Modifiers::default(),
-            &emu,
-        );
-        // The shell completes and echoes the rest; the buffer knows nothing.
+        // The shell receives the Tab and completes; the buffer knows nothing.
+        st.tabbed = true;
         emu.lock().unwrap().feed(b"rsh");
         assert_eq!(st.line, "kvi", "the model does not see the completion");
 

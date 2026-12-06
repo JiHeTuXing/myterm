@@ -140,6 +140,9 @@ pub struct CharsetFilter {
     /// string. A continuation byte can be 0x9C, which must not be mistaken
     /// for an 8-bit ST.
     string_utf8: u8,
+    /// Valid range for the next continuation byte (E0/ED/F0/F4 differ).
+    string_utf8_min: u8,
+    string_utf8_max: u8,
 }
 
 impl CharsetFilter {
@@ -239,13 +242,22 @@ impl CharsetFilter {
                 State::StringSeq => {
                     let kind = self.string_kind.unwrap_or(StringKind::Osc);
                     self.string_len = self.string_len.saturating_add(1);
+                    if self.string_len > MAX_STRING_BYTES {
+                        // Count every payload byte, including continuation
+                        // bytes that take the early `continue` below.
+                        out.extend_from_slice(b"\x1b\\");
+                        self.end_string();
+                        continue;
+                    }
 
                     // A UTF-8 continuation byte may be 0x9C. Consume the
                     // whole character before looking for an 8-bit ST, or a
                     // Chinese path is cut in half.
                     if self.string_utf8 > 0 {
-                        if (0x80..=0xbf).contains(&byte) {
+                        if (self.string_utf8_min..=self.string_utf8_max).contains(&byte) {
                             self.string_utf8 -= 1;
+                            self.string_utf8_min = 0x80;
+                            self.string_utf8_max = 0xbf;
                             out.push(byte);
                             continue;
                         }
@@ -256,11 +268,18 @@ impl CharsetFilter {
                         self.string_utf8 = 0;
                     }
                     if (0xc2..=0xf4).contains(&byte) {
-                        self.string_utf8 = match byte {
-                            0xc2..=0xdf => 1,
-                            0xe0..=0xef => 2,
-                            _ => 3,
+                        let (remaining, min, max) = match byte {
+                            0xc2..=0xdf => (1, 0x80, 0xbf),
+                            0xe0 => (2, 0xa0, 0xbf),
+                            0xed => (2, 0x80, 0x9f),
+                            0xf0 => (3, 0x90, 0xbf),
+                            0xf4 => (3, 0x80, 0x8f),
+                            0xe1..=0xef => (2, 0x80, 0xbf),
+                            _ => (3, 0x80, 0xbf),
                         };
+                        self.string_utf8 = remaining;
+                        self.string_utf8_min = min;
+                        self.string_utf8_max = max;
                     }
 
                     // 8-bit ST: vte's OSC path treats 0x9C as payload and keeps
@@ -289,15 +308,6 @@ impl CharsetFilter {
                         continue;
                     }
 
-                    // The parser's own OSC buffer is unbounded. At the limit,
-                    // end the string for vte with a synthetic ST instead of
-                    // letting the buffer grow; the remaining bytes are then
-                    // ordinary output rather than a second hidden state.
-                    if self.string_len > MAX_STRING_BYTES {
-                        out.extend_from_slice(b"\x1b\\");
-                        self.end_string();
-                        continue;
-                    }
                     out.push(byte);
                 }
                 State::StringEsc => {
@@ -318,6 +328,8 @@ impl CharsetFilter {
         self.string_kind = None;
         self.string_len = 0;
         self.string_utf8 = 0;
+        self.string_utf8_min = 0x80;
+        self.string_utf8_max = 0xbf;
     }
 
     /// The set currently shifted into the grid.

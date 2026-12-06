@@ -53,12 +53,12 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.10.15](https://github.com/JiHeTuXing/myterm/releases)
+最新版本：[v0.10.16](https://github.com/JiHeTuXing/myterm/releases)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.15_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.15_amd64.deb` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.16_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.16_amd64.deb` |
 | Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases) | 解压后运行 `myterm.exe` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。

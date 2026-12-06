@@ -31,7 +31,7 @@ struct Job {
 struct State {
     queue: VecDeque<Job>,
     active: Option<PathBuf>,
-    error: Option<String>,
+    error: Option<(PathBuf, String)>,
 }
 
 struct Writer {
@@ -133,7 +133,7 @@ pub fn flush(limit: Duration) -> bool {
 ///
 /// The UI polls this on its normal frame path; a failure to persist settings
 /// must be visible instead of only appearing in the journal.
-pub fn take_error() -> Option<String> {
+pub fn take_error() -> Option<(PathBuf, String)> {
     writer()
         .state
         .lock()
@@ -161,7 +161,7 @@ fn run(writer: &'static Writer) {
             let message = format!("{}: {err}", job.path.display());
             log::warn!("saving {}: {err}", job.label);
             let mut state = writer.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.error = Some(message);
+            state.error = Some((job.path.clone(), message));
         }
         {
             let mut state = writer.state.lock().unwrap_or_else(|err| err.into_inner());

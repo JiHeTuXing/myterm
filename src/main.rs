@@ -184,7 +184,7 @@ fn main() -> eframe::Result {
     // JumpServer is exempt from the lock, and a lock failure still opens a
     // window. Both may hold an old snapshot; they must never write the profile.
     #[allow(unused_mut)]
-    let mut read_only = cli.is_jumpserver();
+    let mut read_only = cfg!(unix) && cli.is_jumpserver();
     #[cfg(unix)]
     let mut handoff_seen = None;
     #[cfg(unix)]

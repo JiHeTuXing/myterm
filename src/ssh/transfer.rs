@@ -647,17 +647,19 @@ async fn upload_file(
             bail!("refusing to replace a non-regular file at {remote}");
         }
     }
+    // Preserve a legitimate 0000 mode; only a missing target gets 0600.
     let mode = target
         .as_ref()
         .map(|target| target.mode & 0o777)
-        .filter(|mode| *mode != 0)
         .unwrap_or(0o600);
     let temp = remote_upload_temp(remote);
-    let mut dst = sftp::open_new(sftp, &temp).await?;
-    if let Err(err) = sftp::set_mode(sftp, &temp, mode).await {
-        drop(dst);
-        let _ = sftp.remove_file(&temp).await;
-        return Err(err.context(format!("setting permissions on {temp}")));
+    let mut dst = sftp::open_new(sftp, &temp, mode).await?;
+    if mode != 0 {
+        if let Err(err) = sftp::set_mode(sftp, &temp, mode).await {
+            drop(dst);
+            let _ = sftp.remove_file(&temp).await;
+            return Err(err.context(format!("setting permissions on {temp}")));
+        }
     }
     async fn cleanup(sftp: &SftpSession, temp: &str) {
         let _ = sftp.remove_file(temp).await;
