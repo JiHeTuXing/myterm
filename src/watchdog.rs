@@ -1449,6 +1449,8 @@ fn write_report_with(
          ======================\n\
          pid: {pid}\n\
          version: {}\n\
+         build: {}\n\
+         commit: {}\n\
          uptime: {}s\n\
          time: {}\n\
          \n\
@@ -1460,6 +1462,8 @@ fn write_report_with(
          keeps showing the last frame, so a screenshot cannot tell this state\n\
          from a working window.\n",
         crate::config::APP_VERSION,
+        crate::config::APP_BUILD,
+        crate::config::APP_COMMIT,
         uptime.as_secs(),
         crate::util::clock_time(SystemTime::now()),
         class.label(),

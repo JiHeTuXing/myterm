@@ -136,6 +136,10 @@ pub struct CharsetFilter {
     /// Which string we are inside, and how much payload it has carried.
     string_kind: Option<StringKind>,
     string_len: usize,
+    /// Continuation bytes still expected for a UTF-8 character inside a
+    /// string. A continuation byte can be 0x9C, which must not be mistaken
+    /// for an 8-bit ST.
+    string_utf8: u8,
 }
 
 impl CharsetFilter {
@@ -147,6 +151,7 @@ impl CharsetFilter {
     pub fn translate<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         // Fast path: nothing in this chunk can start a sequence.
         if self.state == State::Ground
+            && self.active() == Charset::Ascii
             && !bytes
                 .iter()
                 .any(|b| matches!(*b, ESCAPE | SHIFT_OUT | SHIFT_IN))
@@ -191,16 +196,19 @@ impl CharsetFilter {
                         b']' => {
                             self.string_kind = Some(StringKind::Osc);
                             self.string_len = 0;
+                            self.string_utf8 = 0;
                             self.state = State::StringSeq;
                         }
                         b'P' => {
                             self.string_kind = Some(StringKind::Dcs);
                             self.string_len = 0;
+                            self.string_utf8 = 0;
                             self.state = State::StringSeq;
                         }
                         b'X' | b'^' | b'_' => {
                             self.string_kind = Some(StringKind::SosPmApc);
                             self.string_len = 0;
+                            self.string_utf8 = 0;
                             self.state = State::StringSeq;
                         }
                         // DECKPAM, DECALN and friends end after one more byte.
@@ -232,6 +240,24 @@ impl CharsetFilter {
                     let kind = self.string_kind.unwrap_or(StringKind::Osc);
                     self.string_len = self.string_len.saturating_add(1);
 
+                    // A UTF-8 continuation byte may be 0x9C. Consume the
+                    // whole character before looking for an 8-bit ST, or a
+                    // Chinese path is cut in half.
+                    if self.string_utf8 > 0 {
+                        if (0x80..=0xbf).contains(&byte) {
+                            self.string_utf8 -= 1;
+                            out.push(byte);
+                            continue;
+                        }
+                        self.string_utf8 = 0;
+                    } else if (0xc2..=0xf4).contains(&byte) {
+                        self.string_utf8 = match byte {
+                            0xc2..=0xdf => 1,
+                            0xe0..=0xef => 2,
+                            _ => 3,
+                        };
+                    }
+
                     // 8-bit ST: vte's OSC path treats 0x9C as payload and keeps
                     // growing `osc_raw`, so normalize it to the 7-bit form.
                     if byte == TERMINATOR {
@@ -252,6 +278,7 @@ impl CharsetFilter {
                         continue;
                     }
                     if byte == ESCAPE {
+                        self.string_utf8 = 0;
                         out.push(byte);
                         self.state = State::StringEsc;
                         continue;
@@ -285,6 +312,7 @@ impl CharsetFilter {
         self.state = State::Ground;
         self.string_kind = None;
         self.string_len = 0;
+        self.string_utf8 = 0;
     }
 
     /// The set currently shifted into the grid.
@@ -321,6 +349,35 @@ mod tests {
     #[test]
     fn a_box_comes_out_as_lines() {
         assert_eq!(drawn(b"\x1b(0lqqqqk\x1b(B"), "\u{1b}(0┌────┐\u{1b}(B");
+    }
+
+    /// Translate byte by byte, the way a network chunk can split anywhere.
+    fn drawn_in_chunks(bytes: &[u8]) -> String {
+        let mut filter = CharsetFilter::default();
+        let mut out = Vec::new();
+        for byte in bytes {
+            out.extend_from_slice(&filter.translate(std::slice::from_ref(byte)));
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_graphic_set_survives_a_chunk_boundary() {
+        let bytes = b"\x1b(0lqqk\x1b(B";
+        assert_eq!(drawn_in_chunks(bytes), drawn(bytes));
+        let mut filter = CharsetFilter::default();
+        let _ = filter.translate(b"\x1b(0");
+        assert_eq!(
+            filter.translate(b"q").as_ref(),
+            "─".as_bytes(),
+            "the plain-text fast path skipped an active graphics set"
+        );
+    }
+
+    #[test]
+    fn a_chinese_osc_is_not_cut_at_0x9c() {
+        let bytes = "\x1b]7;file://host/亜\x07".as_bytes();
+        assert_eq!(drawn_in_chunks(bytes), String::from_utf8_lossy(bytes));
     }
 
     #[test]

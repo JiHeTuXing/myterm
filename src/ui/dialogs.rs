@@ -1826,6 +1826,23 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                             false,
                         );
                         row(
+                            &t!("Build"),
+                            if crate::config::APP_BUILD == "local" {
+                                "local".to_string()
+                            } else {
+                                format!("build {}", crate::config::APP_BUILD)
+                            },
+                            true,
+                        );
+                        row(
+                            &t!("Commit"),
+                            crate::config::APP_COMMIT
+                                .get(..7)
+                                .unwrap_or(crate::config::APP_COMMIT)
+                                .to_string(),
+                            true,
+                        );
+                        row(
                             &t!("Settings"),
                             crate::config::store_dir_display(),
                             true,
@@ -1848,7 +1865,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                     ui.ctx().copy_text(format!(
                         "{} {} ({})",
                         crate::config::APP_NAME,
-                        crate::config::APP_VERSION,
+                        crate::config::app_build_label(),
                         std::env::consts::OS,
                     ));
                 }

@@ -17,6 +17,38 @@ use crate::vault;
 
 pub const APP_NAME: &str = "myterm";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The CI run number, or `local` for a build made outside CI.
+pub const APP_BUILD: &str = env!("MYTERM_BUILD");
+/// The source commit, or `unknown` for a local build.
+pub const APP_COMMIT: &str = env!("MYTERM_COMMIT");
+/// `--version --verbose` identity: product version plus build and commit.
+pub const APP_VERSION_LONG: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (build ",
+    env!("MYTERM_BUILD"),
+    ", ",
+    env!("MYTERM_COMMIT"),
+    ")"
+);
+
+/// A short identity for About and the status bar.
+pub fn app_build_label() -> String {
+    let commit = APP_COMMIT.get(..7).unwrap_or(APP_COMMIT);
+    if APP_BUILD == "local" {
+        format!("v{APP_VERSION} · local")
+    } else {
+        format!("v{APP_VERSION} · build {APP_BUILD} · {commit}")
+    }
+}
+
+/// Shorter still, for the status bar corner.
+pub fn app_build_short() -> String {
+    if APP_BUILD == "local" {
+        format!("v{APP_VERSION}")
+    } else {
+        format!("v{APP_VERSION} · {APP_BUILD}")
+    }
+}
 /// Where the source lives: the about window shows it and the Help menu opens it.
 pub const REPOSITORY_URL: &str = "https://github.com/JiHeTuXing/myterm";
 /// Who wrote it, as the about window says.
@@ -1556,6 +1588,12 @@ impl Store {
     fn sessions_bytes(&self) -> Result<Option<Vec<u8>>> {
         let text = match &self.access {
             SessionsAccess::Locked | SessionsAccess::Unavailable => return Ok(None),
+            // A history key in a plaintext session file would make the
+            // encrypted history readable to anyone who can read this file.
+            // This is a last line of defence against a failed migration.
+            SessionsAccess::Plain if self.history_key.is_some() => {
+                anyhow::bail!("refusing to write a history key in clear text")
+            }
             SessionsAccess::Plain
                 if self.needs_encryption_prompt()
                     || (self.sessions.is_empty()
@@ -1603,6 +1641,15 @@ impl Store {
     }
 
     fn session_text(&self) -> Result<Zeroizing<String>> {
+        self.session_text_with(self.history_key.as_ref())
+    }
+
+    /// Serialize the session payload with an explicit history key.
+    ///
+    /// A migration must be able to build the candidate bytes before it commits
+    /// `access`/`history_key`; writing those fields first was how a failed
+    /// history rotation could fall back to a plaintext save.
+    fn session_text_with(&self, history_key: Option<&vault::Key>) -> Result<Zeroizing<String>> {
         let mut folders = self.folders.clone();
         // A folder some session names exists whether or not it was ever added
         // by hand, so the file only has to carry the ones nothing names. Kept
@@ -1622,7 +1669,7 @@ impl Store {
                 .cloned()
                 .collect(),
             folder: folders,
-            history_key: self.history_key.as_ref().map(vault::Key::to_hex),
+            history_key: history_key.map(vault::Key::to_hex),
         })?))
     }
 
@@ -1692,8 +1739,20 @@ impl Store {
     }
 
     /// Re-encrypt only after the current password has authenticated the on-disk file.
+    ///
+    /// The candidate session bytes are built with the new history key before
+    /// any in-memory state changes. Once the encrypted session file has been
+    /// replaced, `access` and `history_key` are committed together; a failed
+    /// history rotation is reported, but must never leave the store able to
+    /// write the key back in clear text.
     pub fn set_encryption(&mut self, current: &str, password: Option<&str>) -> Result<()> {
         anyhow::ensure!(self.sessions_writable(), "Unlock sessions first");
+        // Old snapshots may still be in the background writer. Let them land
+        // before the protection level changes, or a late plaintext snapshot
+        // can overwrite the file just written.
+        if !crate::persist::flush(std::time::Duration::from_secs(5)) {
+            anyhow::bail!("pending settings writes did not finish; try again");
+        }
         if self.sessions_encrypted() {
             vault::Key::open(&std::fs::read(&self.sessions_path)?, current)?;
         }
@@ -1717,37 +1776,65 @@ impl Store {
                 "the command history is encrypted but its key is not in the session vault"
             );
         }
+        if key.is_some()
+            && old_history_key.is_none()
+            && crate::history::is_encrypted(self.directory())
+        {
+            anyhow::bail!(
+                "the command history is encrypted but its key is not in the session vault"
+            );
+        }
         // Turning encryption off: decrypt the history first. If the session
-        // write then fails, the vault still holds the key and the plaintext
-        // history can be sealed again; the reverse order would strand it.
+        // write then fails, the old key is still in memory and the history is
+        // sealed again below; the reverse order would strand the history.
         if key.is_none() && old_history_key.is_some() {
-            crate::history::rotate(
-                self.directory(),
-                old_history_key.as_ref(),
-                None,
-            )?;
+            crate::history::rotate(self.directory(), old_history_key.as_ref(), None)?;
         }
+        let write = (|| -> Result<()> {
+            let text = self.session_text_with(new_history_key.as_ref())?;
+            let data = Zeroizing::new(match &key {
+                Some(key) => key.seal(text.as_bytes())?,
+                None => text.as_bytes().to_vec(),
+            });
+            // The vault file is replaced atomically; no stale auto-unlock
+            // credential is kept.
+            atomic_write(&self.sessions_path, &data)
+        })();
+        if let Err(err) = write {
+            // Disabling has already decrypted the history. Put the old
+            // protection back before reporting any later failure (including
+            // serialization or sealing, not just the rename); if that also
+            // fails, the next unlocked save retries through the normal writer.
+            if key.is_none() {
+                if let Some(old) = old_history_key.as_ref() {
+                    if let Err(reseal) =
+                        crate::history::rotate(self.directory(), None, Some(old))
+                    {
+                        log::error!("could not reseal history after a failed disable: {reseal:#}");
+                    }
+                }
+            }
+            return Err(err);
+        }
+        // The session file is encrypted now, so these two fields have to move
+        // together immediately. A history rotation failure is reported to the
+        // caller, but the store is already in the safe (encrypted) state.
         self.history_key = new_history_key.clone();
-        let text = self.session_text()?;
-        let data = Zeroizing::new(match &key {
-            Some(key) => key.seal(text.as_bytes())?,
-            None => text.as_bytes().to_vec(),
-        });
-        // The vault file is replaced atomically; no stale auto-unlock credential is kept.
-        atomic_write(&self.sessions_path, &data)?;
-        // Enabling: the key is now in sessions.toml, so sealing the history
-        // cannot strand it. A crash between the two writes leaves plaintext
-        // history, which the next unlocked run seals again.
-        if key.is_some() {
-            crate::history::rotate(
-                self.directory(),
-                old_history_key.as_ref(),
-                new_history_key.as_ref(),
-            )?;
-        }
         self.access = key
             .map(SessionsAccess::Encrypted)
             .unwrap_or(SessionsAccess::Plain);
+        if let Some(new) = new_history_key.as_ref() {
+            let unchanged = old_history_key
+                .as_ref()
+                .is_some_and(|old| old.same_secret(new));
+            if !unchanged {
+                crate::history::rotate(
+                    self.directory(),
+                    old_history_key.as_ref(),
+                    Some(new),
+                )?;
+            }
+        }
         self.config.session_encryption_prompted = true;
         write_toml(&self.config_path, &self.config)
     }
@@ -2624,6 +2711,15 @@ scp_direction = "download"
     /// really is under the home directory: shortening a path set elsewhere
     /// would name a directory that does not exist.
     #[test]
+    fn the_build_label_names_the_product_version() {
+        let label = app_build_label();
+        assert!(label.contains(APP_VERSION), "{label}");
+        if APP_BUILD != "local" {
+            assert!(label.contains(APP_BUILD), "{label}");
+        }
+    }
+
+    #[test]
     fn the_settings_path_is_shown_from_the_home_directory() {
         let _env = crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner());
         let home = std::env::var("HOME")
@@ -2795,6 +2891,50 @@ scp_direction = "download"
         assert!(!crate::history::is_encrypted(dir.path()));
         assert!(reopened.history_key().is_none());
         assert_eq!(crate::history::History::load_from(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_history_rotation_never_writes_sessions_in_clear_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        // A directory at the history path makes the rotation fail after the
+        // encrypted session file has already been replaced.
+        std::fs::create_dir(dir.path().join("history.toml")).unwrap();
+
+        assert!(store.set_encryption("", Some("master-one")).is_err());
+        assert!(
+            store.sessions_encrypted(),
+            "the store fell back to plaintext after a failed history rotation"
+        );
+        store.save().unwrap();
+        let data = std::fs::read(&store.sessions_path).unwrap();
+        assert!(vault::is_encrypted(&data), "sessions were written in clear text");
+        assert!(
+            !String::from_utf8_lossy(&data).contains("history_key"),
+            "the history key leaked into a plaintext session file"
+        );
+
+        let mut reopened = Store::load_from(dir.path(), false);
+        assert!(reopened.sessions_locked());
+        reopened.unlock("master-one").unwrap();
+        assert_eq!(reopened.sessions[0].name, "production-secret");
+    }
+
+    #[test]
+    fn a_plaintext_store_refuses_to_serialize_a_history_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.history_key = Some(vault::Key::random().unwrap());
+        assert!(
+            store.save().is_err(),
+            "a history key was written into a plaintext sessions file"
+        );
+        assert!(
+            !store.sessions_path.exists() || std::fs::read(&store.sessions_path).unwrap().is_empty(),
+            "a plaintext session file was created"
+        );
     }
 
     #[test]

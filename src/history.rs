@@ -45,6 +45,9 @@ enum Cipher {
     /// The file is encrypted and the vault has not been unlocked yet. Never
     /// write in this state: that would replace ciphertext with plaintext.
     Locked,
+    /// The file exists but could not be read or parsed. Preserve it; do not
+    /// replace it with an empty list.
+    Unavailable,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -78,21 +81,38 @@ impl History {
 
     /// Read the history, decrypting it when the vault is already unlocked.
     ///
-    /// When the file is encrypted and no key is supplied, the list is empty
-    /// and locked: `save` refuses to replace it, and the app calls
-    /// [`History::sync_key`] after the vault is unlocked.
-    pub(crate) fn load_from_with_key(dir: &Path, key: Option<&Key>) -> Self {
+    /// `locked` is the vault policy, not a property of the file. Without it a
+    /// missing or plaintext history looked like a writable plaintext store even
+    /// while the session vault was locked.
+    pub(crate) fn load_from_with_key_locked(
+        dir: &Path,
+        key: Option<&Key>,
+        locked: bool,
+    ) -> Self {
+        if locked && key.is_none() {
+            // Do not display old plaintext history while the user has not
+            // unlocked the vault. New commands stay in memory until unlock.
+            return Self {
+                cipher: Cipher::Locked,
+                ..Self::default()
+            };
+        }
+        let idle = match key {
+            Some(key) => Cipher::Sealed(key.clone()),
+            None if locked => Cipher::Locked,
+            None => Cipher::Plain,
+        };
         let data = match std::fs::read(dir.join(FILE)) {
             Ok(data) => data,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Self {
-                    cipher: key.cloned().map(Cipher::Sealed).unwrap_or(Cipher::Plain),
+                    cipher: idle,
                     ..Self::default()
                 };
             }
             Err(_) => {
                 return Self {
-                    cipher: key.cloned().map(Cipher::Sealed).unwrap_or(Cipher::Plain),
+                    cipher: Cipher::Unavailable,
                     ..Self::default()
                 };
             }
@@ -119,6 +139,10 @@ impl History {
         Self::from_text(&data, cipher, false)
     }
 
+    pub(crate) fn load_from_with_key(dir: &Path, key: Option<&Key>) -> Self {
+        Self::load_from_with_key_locked(dir, key, false)
+    }
+
     fn from_text(data: &[u8], cipher: Cipher, encrypted: bool) -> Self {
         match toml::from_slice::<Self>(data) {
             Ok(mut history) => {
@@ -126,12 +150,16 @@ impl History {
                 history.cipher = cipher;
                 history
             }
-            Err(err) => {
-                log::warn!("could not read the command history: {err}");
+            Err(_) => {
+                // Do not log the TOML diagnostic: it can quote the command
+                // that failed to parse. Either way the file is preserved.
+                log::warn!("could not read the command history");
                 Self {
-                    // A broken encrypted file is preserved, not overwritten
-                    // with an empty list on the next autosave.
-                    cipher: if encrypted { Cipher::Locked } else { cipher },
+                    cipher: if encrypted {
+                        Cipher::Locked
+                    } else {
+                        Cipher::Unavailable
+                    },
                     ..Self::default()
                 }
             }
@@ -145,8 +173,8 @@ impl History {
     /// merged ahead of the file's contents; nothing is thrown away.
     pub(crate) fn sync_key(&mut self, dir: &Path, key: Option<Key>) {
         match (&self.cipher, key) {
-            (Cipher::Locked, Some(key)) => {
-                let disk = Self::load_from_with_key(dir, Some(&key));
+            (Cipher::Locked | Cipher::Unavailable, Some(key)) => {
+                let disk = Self::load_from_with_key_locked(dir, Some(&key), false);
                 if !matches!(disk.cipher, Cipher::Sealed(_)) {
                     return;
                 }
@@ -161,11 +189,19 @@ impl History {
                 self.revision = self.revision.wrapping_add(1);
                 self.cipher = Cipher::Sealed(key);
             }
-            (Cipher::Plain, Some(key)) => self.cipher = Cipher::Sealed(key),
+            (Cipher::Plain, Some(key)) => {
+                self.cipher = Cipher::Sealed(key);
+                // A format migration must be written even with no new input.
+                self.revision = self.revision.wrapping_add(1);
+            }
             (Cipher::Sealed(current), Some(key)) if !current.same_secret(&key) => {
                 self.cipher = Cipher::Sealed(key);
+                self.revision = self.revision.wrapping_add(1);
             }
-            (Cipher::Sealed(_), None) => self.cipher = Cipher::Plain,
+            (Cipher::Sealed(_), None) => {
+                self.cipher = Cipher::Plain;
+                self.revision = self.revision.wrapping_add(1);
+            }
             _ => {}
         }
     }
@@ -205,9 +241,9 @@ impl History {
             Cipher::Sealed(key) => key
                 .seal_for(MAGIC, text.as_bytes())
                 .map_err(|err| std::io::Error::other(err.to_string())),
-            Cipher::Locked => Err(std::io::Error::new(
+            Cipher::Locked | Cipher::Unavailable => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "the command history is locked until the session vault is unlocked",
+                "the command history cannot be written until the session vault is unlocked or repaired",
             )),
         }
     }
@@ -440,6 +476,65 @@ mod tests {
         assert_eq!(History::load_from(dir.path()).len(), 0, "no file");
         std::fs::write(dir.path().join(FILE), b"this is not toml [").unwrap();
         assert_eq!(History::load_from(dir.path()).len(), 0, "garbage");
+    }
+
+    #[test]
+    fn a_locked_vault_keeps_history_in_memory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::random().unwrap();
+        let mut locked = History::load_from_with_key_locked(dir.path(), None, true);
+        assert!(matches!(locked.cipher, Cipher::Locked));
+        locked.push("secret command");
+        assert!(
+            locked.save_to(dir.path()).is_err(),
+            "a locked vault wrote a plaintext history"
+        );
+        assert!(!dir.path().join(FILE).exists(), "a file was created while locked");
+
+        locked.sync_key(dir.path(), Some(key.clone()));
+        locked.save_to(dir.path()).unwrap();
+        assert!(is_encrypted(dir.path()));
+        let opened = History::load_from_with_key_locked(dir.path(), Some(&key), false);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            opened.recent().next().map(String::as_str),
+            Some("secret command")
+        );
+    }
+
+    #[test]
+    fn a_locked_vault_does_not_show_old_plaintext_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = History::default();
+        old.push("old command");
+        old.save_to(dir.path()).unwrap();
+
+        let locked = History::load_from_with_key_locked(dir.path(), None, true);
+        assert_eq!(locked.len(), 0, "plaintext was shown while the vault was locked");
+
+        let key = Key::random().unwrap();
+        let mut unlocked = locked;
+        unlocked.sync_key(dir.path(), Some(key));
+        assert_eq!(unlocked.len(), 1);
+        assert_eq!(
+            unlocked.recent().next().map(String::as_str),
+            Some("old command")
+        );
+        unlocked.save_to(dir.path()).unwrap();
+        assert!(is_encrypted(dir.path()));
+    }
+
+    #[test]
+    fn a_broken_plaintext_history_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, b"not toml [").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let history = History::load_from(dir.path());
+        assert_eq!(history.len(), 0);
+        assert!(matches!(history.cipher, Cipher::Unavailable));
+        assert!(history.save_to(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

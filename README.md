@@ -53,12 +53,12 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.10.13](https://github.com/JiHeTuXing/myterm/releases/latest)
+最新版本：[v0.10.14](https://github.com/JiHeTuXing/myterm/releases/latest)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.13_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.13_amd64.deb` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.14_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.14_amd64.deb` |
 | Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases/latest) | 解压后运行 `myterm.exe` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。
@@ -409,6 +409,8 @@ cargo test --test live_server -- --ignored --nocapture --test-threads=1
 ## 安全与限制
 
 - 未启用会话文件加密时，`sessions.toml` 可能明文保存连接密码。可在设置中启用加密；共享机器上建议使用私钥、ssh-agent 或 Pageant，并关闭密码保存。
+- 启用加密后，`history.toml` 会用同一 vault 保护的独立随机密钥加密；vault 锁定时新历史只留在内存，不会写成明文。`window.toml` 不保存密码、启动脚本或启动命令。
+- 启用了会话加密后不要再降级到 0.10.14 之前的版本：旧版本不认识会话文件里的 history key，重新保存可能丢失该密钥。升级/降级前请成对备份 `sessions.toml`、`history.toml` 和 `config.toml`。
 - 首次连接会校验主机密钥；指纹变化时会阻断连接并要求确认。
 - 主机密钥会从应用数据目录和 `~/.ssh/known_hosts` 读取，新接受的密钥写入应用数据目录；目前不匹配 OpenSSH 的哈希主机名条目。
 - 文件传输使用 SFTP 子系统，服务器需要启用 SFTP 服务。

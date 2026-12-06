@@ -515,6 +515,8 @@ fn zh(key: &'static str) -> &'static str {
         "Commands are recorded either way; this only turns the list off." => "无论是否开启都会记录，这里只控制是否弹出提示。",
         "License" => "许可",
         "Copyright" => "版权",
+        "Build" => "构建",
+        "Commit" => "提交",
         "Export log..." => "导出日志…",
         "Saves this view's whole buffer, scrollback included" => "保存这个视图的完整缓冲，含回滚历史",
         "Show timestamps" => "显示时间戳",

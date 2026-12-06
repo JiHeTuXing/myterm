@@ -641,13 +641,14 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
         st.cwd_command = looks_like_directory_command(&typed);
         return;
     }
+    // The directory trigger does not need the screen: it is a boolean that
+    // only starts a probe, never a path. Keep it independent of the history
+    // decision below, or a slow echo also loses `cd` following.
+    let mut directory_command = looks_like_directory_command(&typed);
     let term = emu.lock().unwrap();
     // The screen answers with everything from the origin to the caret, prompt
     // included; the origin was taken at the prompt's end, so what comes back is
-    // the command as the shell has it - Tab completion included. The buffer's
-    // own text is the prefix of it (the shell may have rewritten the tail), so
-    // a screen that does not start with it is a screen this cannot explain and
-    // the buffer is the safer answer.
+    // the command as the shell has it - Tab completion included.
     let seen = origin
         .and_then(|(row, col, cols)| {
             // A resize between the two moments makes the columns meaningless.
@@ -658,36 +659,33 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
         .unwrap_or_default();
     // An echo-off prompt (sudo, ssh, mysql) leaves the screen unchanged. The
     // buffer still holds the password, but filing it would put a secret in the
-    // plaintext history file and the history window. A genuinely slow echo is
-    // worth losing one command from the history; a password is not.
+    // plaintext history file and the history window. The `cd` trigger is still
+    // allowed: it is only a boolean probe request.
     if origin.is_some() && seen.trim().is_empty() && !typed.trim().is_empty() {
+        st.cwd_command = directory_command;
         drop(term);
         return;
     }
-    // The screen only wins when it carries what the buffer holds, or when a
-    // completion changed the first token but kept the rest of the line. A
-    // masked or redrawn prompt does not; with an origin present that means the
-    // line was not echoed and must not be filed (a password prompt looks
-    // exactly like this). Without an origin the buffer is the only account.
-    let line = if seen.starts_with(typed.as_str()) || line_was_completed(&typed, &seen) {
-        seen
-    } else if !seen.trim().is_empty() && typed.starts_with(seen.as_str()) {
-        // The remote echo is still a character or two behind the local buffer
-        // when Enter arrives. That is normal on a slow link, not an echo-off
-        // prompt: the screen shows the start of the line, so the buffer is the
-        // authority for the rest. Refusing here dropped both the history entry
-        // and the `cd` trigger on exactly those connections.
-        typed
-    } else if origin.is_some() {
-        drop(term);
-        return;
+    // History is written only when the screen proves the whole line. A remote
+    // echo that is a true prefix of the local buffer is a slow link, not a
+    // complete echo; record nothing, but keep the directory trigger. This is
+    // deliberate: a password prompt that echoes one character is exactly a
+    // prefix too, and history is plaintext once the vault is off.
+    let line = if !typed.is_empty() && seen.starts_with(typed.as_str()) {
+        Some(seen)
+    } else if !typed.is_empty() && line_was_completed(&typed, &seen) {
+        Some(seen)
     } else {
-        typed
+        None
     };
+    if let Some(line) = line.as_deref() {
+        directory_command |= looks_like_directory_command(line);
+    }
     drop(term);
-    // The history file filters leading spaces and long lines; the trigger must
-    // not. `line` is the screen-authoritative command, Tab completion and all.
-    st.cwd_command = looks_like_directory_command(&line);
+    st.cwd_command = directory_command;
+    let Some(line) = line else {
+        return;
+    };
     let Some(history) = &st.history else {
         return;
     };
@@ -2740,10 +2738,10 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 0);
     }
 
-    /// A screen that is one character behind the buffer is a slow echo, not a
-    /// masked prompt. Refusing it lost both the history and the `cd` trigger.
+    /// A screen that is one character behind the buffer is a slow echo. The
+    /// `cd` probe still runs, but the unverified tail is not written to history.
     #[test]
-    fn a_lagging_echo_still_files_the_typed_line() {
+    fn a_lagging_echo_still_triggers_follow_without_filing_the_tail() {
         let history = Arc::new(Mutex::new(crate::history::History::default()));
         let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
         emu.lock().unwrap().feed(b"cd /t");
@@ -2754,10 +2752,25 @@ mod tests {
         commit_line(&mut st, &emu);
         assert!(st.cwd_command, "the cd trigger was lost");
         assert_eq!(
-            history.lock().unwrap().recent().next().map(String::as_str),
-            Some("cd /tmp"),
-            "the line was not filed"
+            history.lock().unwrap().recent().next(),
+            None,
+            "an unproven tail was written to history"
         );
+    }
+
+    /// A password prompt that echoed only its first character is a prefix, not
+    /// permission to file the whole secret.
+    #[test]
+    fn a_partial_password_echo_is_not_recorded() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock().unwrap().feed(b"h");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        st.line = "hunter2".into();
+        st.line_origin = Some((0, 0, 40));
+        commit_line(&mut st, &emu);
+        assert_eq!(history.lock().unwrap().recent().next(), None);
     }
 
     /// A pasted line is followed but never filed: a certificate or a

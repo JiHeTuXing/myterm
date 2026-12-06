@@ -264,12 +264,12 @@ impl Queue {
                     } else {
                         let name = crate::util::remote_file_name(&remote);
                         let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
-                        download_file(&sftp, &remote, &target, &worker_state, &worker_cancel).await
+                        download_file(&sftp, &remote, &target, &worker_state, &worker_cancel, false).await
                     }
                 } else {
                     let name = crate::util::remote_file_name(&remote);
                     let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
-                    download_file(&sftp, &remote, &target, &worker_state, &worker_cancel).await
+                    download_file(&sftp, &remote, &target, &worker_state, &worker_cancel, false).await
                 }
             })
             .await;
@@ -293,7 +293,7 @@ impl Queue {
             let (worker_state, worker_cancel) = (state.clone(), cancel.clone());
             run(state, cancel, Direction::Download, async move {
                 let sftp = conn.sftp().await?;
-                download_file(&sftp, &remote, &local, &worker_state, &worker_cancel).await
+                download_file(&sftp, &remote, &local, &worker_state, &worker_cancel, true).await
             })
             .await;
         });
@@ -557,10 +557,11 @@ async fn download_file(
     local: &Path,
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
+    replace: bool,
 ) -> Result<()> {
     let src = sftp::open_read(sftp, remote).await?;
     let total = src.metadata().await.map(|m| m.len()).unwrap_or(0);
-    receive_download(src, remote, local, total, state, cancel).await
+    receive_download(src, remote, local, total, state, cancel, replace).await
 }
 
 async fn receive_download(
@@ -570,6 +571,7 @@ async fn receive_download(
     total: u64,
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
+    replace: bool,
 ) -> Result<()> {
     let parent = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
@@ -593,17 +595,17 @@ async fn receive_download(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
+    {
+        let mut p = state.lock().unwrap();
+        // Once per file, not once per read: a multi-chunk file would otherwise
+        // keep increasing its own denominator.
+        p.total = p.total.saturating_add(total);
+        p.current = remote.to_string();
+    }
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
-        }
-        {
-            let mut p = state.lock().unwrap();
-            // Recursive downloads call this once per file; adding keeps the
-            // percentage meaningful. A single file starts from zero.
-            p.total = p.total.saturating_add(total);
-            p.current = remote.to_string();
         }
         let n = src.read(&mut buf).await?;
         if n == 0 {
@@ -617,7 +619,14 @@ async fn receive_download(
     if cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
     }
-    path.persist(local)?;
+    if replace {
+        path.persist(local)?;
+    } else {
+        // Automatic names must never overwrite a file another task created
+        // after `unique_local_path` looked. The caller can choose a new name.
+        path.persist_noclobber(local)
+            .map_err(|err| err.error)?;
+    }
     Ok(())
 }
 
@@ -628,29 +637,75 @@ async fn upload_file(
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
     let meta = tokio::fs::metadata(local).await?;
     let mut file = tokio::fs::File::open(local).await?;
-    let mut dst = sftp::open_write(sftp, remote).await?;
-    let mut buf = vec![0u8; 256 * 1024];
+    let temp = remote_upload_temp(remote);
+    let mut dst = sftp::open_write(sftp, &temp).await?;
     {
         let mut p = state.lock().unwrap();
         p.total = p.total.saturating_add(meta.len());
         p.current = remote.to_string();
     }
+    async fn cleanup(sftp: &SftpSession, temp: &str) {
+        let _ = sftp.remove_file(temp).await;
+    }
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
+            cleanup(sftp, &temp).await;
             bail!("cancelled");
         }
-        let n = file.read(&mut buf).await?;
+        let n = match file.read(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => {
+                cleanup(sftp, &temp).await;
+                return Err(err.into());
+            }
+        };
         if n == 0 {
             break;
         }
-        dst.write_all(&buf[..n]).await?;
+        if let Err(err) = dst.write_all(&buf[..n]).await {
+            cleanup(sftp, &temp).await;
+            return Err(err.into());
+        }
         state.lock().unwrap().done += n as u64;
     }
-    dst.flush().await?;
-    dst.shutdown().await.ok();
+    if let Err(err) = dst.flush().await {
+        cleanup(sftp, &temp).await;
+        return Err(err.into());
+    }
+    // `shutdown` waits for outstanding writes and sends CLOSE; its error must
+    // not be discarded, or a damaged upload is reported as success.
+    if let Err(err) = dst.shutdown().await {
+        cleanup(sftp, &temp).await;
+        return Err(err.into());
+    }
+    drop(dst);
+    if cancel.load(Ordering::Relaxed) {
+        cleanup(sftp, &temp).await;
+        bail!("cancelled");
+    }
+    if let Err(err) = sftp::rename(sftp, &temp, remote).await {
+        // Keep the complete temporary file for manual recovery.
+        return Err(err.context(format!(
+            "could not replace {remote}; the uploaded copy is at {temp}"
+        )));
+    }
     Ok(())
+}
+
+/// A sibling path for the staged upload.
+fn remote_upload_temp(remote: &str) -> String {
+    let parent = crate::util::remote_parent(remote);
+    let name = crate::util::remote_file_name(remote);
+    crate::util::remote_join(
+        &parent,
+        &format!(".{name}.myterm-upload-{}", uuid::Uuid::new_v4().simple()),
+    )
 }
 
 async fn pull_tree(
@@ -660,7 +715,10 @@ async fn pull_tree(
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let entries = sftp::list(sftp, remote).await?;
+    let (entries, truncated) = sftp::list_with_status(sftp, remote).await?;
+    if truncated {
+        bail!("remote folder has more than 10,000 entries; copy aborted");
+    }
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
@@ -670,7 +728,7 @@ async fn pull_tree(
             std::fs::create_dir_all(&target).ok();
             Box::pin(pull_tree(sftp, &entry.path, &target, state, cancel)).await?;
         } else {
-            download_file(sftp, &entry.path, &target, state, cancel).await?;
+            download_file(sftp, &entry.path, &target, state, cancel, false).await?;
         }
     }
     Ok(())
@@ -739,17 +797,39 @@ mod tests {
         let state = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let partial = (&b"incomplete"[..]).chain(Disconnect);
-        assert!(receive_download(partial, "/report", &dst, 20, &state, &cancel).await.is_err());
+        assert!(receive_download(partial, "/report", &dst, 20, &state, &cancel, true).await.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         cancel.store(true, Ordering::Relaxed);
-        assert!(receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel).await.is_err());
+        assert!(receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true).await.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
         cancel.store(false, Ordering::Relaxed);
-        receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel).await.unwrap();
+        receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true).await.unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_download_never_clobbers_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("report");
+        std::fs::write(&dst, b"previous").unwrap();
+        let state = Arc::new(Mutex::new(Progress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(receive_download(
+            &b"new"[..],
+            "/report",
+            &dst,
+            3,
+            &state,
+            &cancel,
+            false
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+        assert_eq!(state.lock().unwrap().total, 3, "total was counted twice");
     }
 
     #[test]
@@ -771,6 +851,14 @@ mod tests {
         files.clear();
         collect_local_files(dir.path(), "/dest", &mut files).unwrap();
         assert_eq!(files.len(), MAX_PER_FILE_JOBS + 1);
+    }
+
+    #[test]
+    fn an_upload_is_staged_beside_its_target() {
+        let temp = remote_upload_temp("/srv/data/report.txt");
+        assert!(temp.starts_with("/srv/data/."), "{temp}");
+        assert!(temp.contains("report.txt.myterm-upload-"), "{temp}");
+        assert_ne!(temp, remote_upload_temp("/srv/data/report.txt"));
     }
 
     #[test]

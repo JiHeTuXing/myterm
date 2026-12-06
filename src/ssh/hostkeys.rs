@@ -5,6 +5,7 @@
 //! OpenSSH tools (and vice versa). New approvals are written to ours.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use russh::keys::{parse_public_key_base64, PublicKey};
@@ -177,8 +178,23 @@ pub fn check(host: &str, port: u16, key: &PublicKey) -> Status {
     }
 }
 
+/// One read/modify/write at a time. Two simultaneous approvals used to race
+/// and one could erase the other's line.
+static TRUST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Read our own database. Only a missing file is an empty database; a read
+/// error must not be treated as "no hosts" or the rewrite would erase them.
+fn read_own_database(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Append an approval to our own database.
 pub fn trust(host: &str, port: u16, key: &PublicKey) -> Result<()> {
+    let _guard = TRUST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let path = known_hosts_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -191,27 +207,37 @@ pub fn trust(host: &str, port: u16, key: &PublicKey) -> Result<()> {
         replace_host_entry(host, port, &line)?;
         return Ok(());
     }
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text = read_own_database(&path)?;
     text.push_str(&line);
     crate::config::atomic_write(&path, text.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
+/// Remove every line that names `target`, including hashed entries.
+fn without_target(text: &str, target: &str) -> String {
+    let mut kept = String::new();
+    for existing in text.lines() {
+        let first = existing.split_whitespace().next().unwrap_or("");
+        let belongs = if first.starts_with('|') {
+            hashed_matches(first, target)
+        } else {
+            matches_pattern(first, target)
+        };
+        if !belongs {
+            kept.push_str(existing);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
 /// Drop every line for `host:port` in our own file and append `line`.
 fn replace_host_entry(host: &str, port: u16, line: &str) -> Result<()> {
     let path = known_hosts_path();
     let target = pattern(host, port);
-    let mut kept = String::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        for existing in text.lines() {
-            let first = existing.split_whitespace().next().unwrap_or("");
-            if first.starts_with('|') || !matches_pattern(first, &target) {
-                kept.push_str(existing);
-                kept.push('\n');
-            }
-        }
-    }
+    let text = read_own_database(&path)?;
+    let mut kept = without_target(&text, &target);
     kept.push_str(line);
     crate::config::atomic_write(&path, kept.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
@@ -252,6 +278,15 @@ mod tests {
         assert!(hashed_matches(entry, "example.com"));
         assert!(!hashed_matches(entry, "other.example.com"));
         assert!(!hashed_matches("|1|bad", "example.com"));
+    }
+
+    #[test]
+    fn replacing_a_key_removes_its_hashed_record_too() {
+        let hashed = "|1|MDEyMzQ1Njc4OWFiY2RlZg==|SRLY8gP13Q2WpJBR1mnYWd8QETQ=";
+        let text = format!("{hashed} ssh-ed25519 AAAA\nother.example.com ssh-ed25519 BBBB\n");
+        let kept = without_target(&text, "example.com");
+        assert!(!kept.contains("|1|"), "the old hashed key survived");
+        assert!(kept.contains("other.example.com"));
     }
 
     #[test]

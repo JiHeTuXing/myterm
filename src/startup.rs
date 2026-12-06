@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{ArgGroup, Parser};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Protocol, Session, APP_VERSION};
+use crate::config::{Config, Protocol, Session, APP_VERSION, APP_VERSION_LONG};
 
 /// What to open automatically when the window appears.
 /// Deliberately has no Debug implementation: connection credentials are private.
@@ -30,7 +30,7 @@ pub struct Startup {
 }
 
 #[derive(Parser, Serialize, Deserialize)]
-#[command(name = "myterm", version = APP_VERSION,
+#[command(name = "myterm", version = APP_VERSION, long_version = APP_VERSION_LONG,
     about = "SSH / SFTP client")]
 #[command(group(ArgGroup::new("destination").args(["host", "hostname"])))]
 pub struct Args {

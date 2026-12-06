@@ -2203,6 +2203,27 @@ mod colors {
     }
 
     #[test]
+    fn a_chinese_osc7_path_is_not_cut_at_a_0x9c_continuation_byte() {
+        let mut emu = Emulator::new(4, 20, 0);
+        let sequence = "\x1b]7;file://myhost/亜\x07".as_bytes();
+        for byte in sequence {
+            emu.feed(std::slice::from_ref(byte));
+        }
+        assert_eq!(emu.cwd.as_deref(), Some("/亜"));
+        assert_eq!(emu.cwd_tick, 1);
+    }
+
+    #[test]
+    fn an_eight_bit_st_ends_a_chinese_osc7_path() {
+        let mut emu = Emulator::new(4, 20, 0);
+        let mut sequence = b"\x1b]7;file://myhost/".to_vec();
+        sequence.extend_from_slice("目录".as_bytes());
+        sequence.push(0x9c);
+        emu.feed(&sequence);
+        assert_eq!(emu.cwd.as_deref(), Some("/目录"));
+    }
+
+    #[test]
     fn osc9_9_reports_a_plain_path() {
         let mut emu = Emulator::new(4, 20, 0);
         feed_osc(&mut emu, b"9;9;/opt/data");

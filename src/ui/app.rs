@@ -860,6 +860,7 @@ impl App {
         // An encrypted history stays locked until the vault is unlocked. The
         // app adopts the key below, after the security dialog reports success.
         let history_key = store.history_key();
+        let history_locked = store.sessions_locked();
         let history_dir = store.directory().to_path_buf();
         let mut app = Self {
             #[cfg(windows)]
@@ -898,10 +899,13 @@ impl App {
             send_queue: Default::default(),
             send_due: None,
             show_about: false,
-            history: Arc::new(Mutex::new(crate::history::History::load_from_with_key(
-                &history_dir,
-                history_key.as_ref(),
-            ))),
+            history: Arc::new(Mutex::new(
+                crate::history::History::load_from_with_key_locked(
+                    &history_dir,
+                    history_key.as_ref(),
+                    history_locked,
+                ),
+            )),
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -1573,7 +1577,12 @@ impl App {
                 // password belongs in sessions.toml, which can be encrypted;
                 // this file is plain text on disk, and a saved tab comes back
                 // asking for the password like any other reconnect would.
+                // Startup scripts and commands are runtime instructions that
+                // can carry tokens, so they stay out of the plaintext layout
+                // as well.
                 session.password.clear();
+                session.startup_script.clear();
+                session.startup_command.clear();
                 // Each view's own orientation, taken from the split that
                 // created it. The first view is never a split, so it is flat.
                 let panes = (0..tab.panes.len())
@@ -1821,6 +1830,11 @@ impl App {
             // saved session with the same host, port and user supplies it, and
             // clicking Connect then just connects.
             let mut session = tab_state.session;
+            // Older layouts may still carry a startup script/command. Do not
+            // execute it on restore or watchdog recovery; reading the file is
+            // as important as writing it cleanly.
+            session.startup_script.clear();
+            session.startup_command.clear();
             // The layout's id is only a copy, and older builds minted it
             // separately from the sessions file. Resolve it against the store
             // and adopt the store's identity, so the password lookup - and
@@ -3403,6 +3417,10 @@ impl eframe::App for App {
                 }
             }
         }
+        // A partial encryption migration may have left the vault unlocked but
+        // history still in its old cipher state. Adopt the key before the last
+        // save, or closing the window would write one plaintext snapshot.
+        self.sync_history_cipher();
         if let Err(err) = self.history.lock().unwrap().save_async() {
             log::warn!("saving the command history: {err}");
         }
@@ -3683,19 +3701,26 @@ impl App {
     /// another thread. Both `logic` and `ui` must keep a frame scheduled, or
     /// the answer waits for the next click.
     fn background_work(&self) -> bool {
+        // Only the active tab's focused pane can advance follow. Counting a
+        // background pane's probe kept an idle window repainting for ever once
+        // the user switched away before the answer arrived.
+        let follow_pending = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.panes.get(tab.focused))
+            .is_some_and(|pane| {
+                pane.cwd_check.is_some() || pane.probe_rx.is_some() || pane.force_probe
+            });
         self.saving_log.is_some()
-            || self.tabs.iter().any(|tab| {
-                tab.browser
-                    .as_ref()
-                    .is_some_and(Browser::has_pending_work)
-                    // A cwd check waits for the shell to go quiet, and a probe
-                    // answers on a worker thread. Without frames the UI sleeps
-                    // through both, and follow only moves after the next key
-                    // press - which is exactly how it looked broken.
-                    || tab.panes.iter().any(|pane| {
-                        pane.cwd_check.is_some() || pane.probe_rx.is_some() || pane.force_probe
-                    })
-            })
+            || self
+                .tabs
+                .iter()
+                .any(|tab| {
+                    tab.browser
+                        .as_ref()
+                        .is_some_and(Browser::has_pending_work)
+                })
+            || follow_pending
     }
 
     fn poll_prompts(&mut self) {
@@ -6679,6 +6704,19 @@ impl App {
             .is_live();
         let show = self.tabs[index].show_browser;
         let follow_on = show && running && self.tabs[index].follow_cwd_enabled();
+        if !follow_on {
+            // Nothing can advance follow until the dock, the connection or the
+            // switch comes back. Do not leave a check/force flag that asks the
+            // UI for frames for ever.
+            let pane = &mut self.tabs[index].panes[pane];
+            pane.cwd_check = None;
+            pane.probe_rx = None;
+            pane.force_probe = false;
+            pane.probed_cwd = None;
+            pane.prefer_probe = false;
+            pane.probe_fallback_osc7 = false;
+            return;
+        }
         let now = std::time::Instant::now();
         {
             let pane = &mut self.tabs[index].panes[pane];
@@ -7050,7 +7088,7 @@ impl App {
 /// The version, kept out of the way in a corner.
 fn version_label(ui: &mut Ui, color: Color32) {
     ui.label(
-        egui::RichText::new(format!("v{}", crate::config::APP_VERSION))
+        egui::RichText::new(crate::config::app_build_short())
             .size(11.0)
             .color(color),
     );
@@ -11219,9 +11257,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hiding_the_dock_stops_follow_from_asking_for_frames() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.1".into();
+        app.new_tab(session);
+        let mut browser = Browser::new();
+        browser.follow_cwd = true;
+        app.tabs[0].browser = Some(browser);
+        app.tabs[0].show_browser = false;
+        app.tabs[0].panes[0].request_cwd_check();
+        app.tabs[0].panes[0].force_probe = true;
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        app.tabs[0].panes[0].probed_cwd = Some("/stale".into());
+
+        app.follow_cwd_tick(0);
+        assert!(app.tabs[0].panes[0].cwd_check.is_none());
+        assert!(app.tabs[0].panes[0].probe_rx.is_none());
+        assert!(!app.tabs[0].panes[0].force_probe);
+        assert!(app.tabs[0].panes[0].probed_cwd.is_none());
+        assert!(!app.background_work(), "a hidden dock kept the UI awake");
+    }
+
+    #[test]
+    fn a_background_pane_does_not_keep_the_ui_awake() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.1".into();
+        app.new_tab(session);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        assert!(app.background_work());
+        session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.2".into();
+        app.new_tab(session);
+        assert_eq!(app.active, 1);
+        assert!(
+            !app.background_work(),
+            "a probe left behind on another tab kept the UI awake"
+        );
+    }
+
     /// A check and a probe both finish on worker timers, not on input. The
     /// UI must keep drawing until they do, or follow only moves after the
     /// next key press - the bug users described as "it does not follow".
+    #[test]
+    fn the_window_layout_never_carries_startup_scripts() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "example.test".into();
+        session.startup_script = "export TOKEN=layout-secret".into();
+        session.startup_command = "run --password layout-secret".into();
+        app.new_tab(session);
+
+        let mut state = app.window_state();
+        let text = toml::to_string(&state).unwrap();
+        assert!(!text.contains("layout-secret"), "a startup secret was saved");
+        assert!(state.tabs[0].session.startup_script.is_empty());
+        assert!(state.tabs[0].session.startup_command.is_empty());
+
+        // An old layout on disk can still contain the fields. Restoring it
+        // must not execute them either.
+        state.tabs[0].session.startup_script = "export TOKEN=old-layout-secret".into();
+        state.tabs[0].session.startup_command = "run --password old-layout-secret".into();
+        app.tabs.clear();
+        app.active = 0;
+        app.restore(state);
+        assert!(app.tabs[0].session.startup_script.is_empty());
+        assert!(app.tabs[0].session.startup_command.is_empty());
+    }
+
     #[test]
     fn a_pending_cwd_check_keeps_the_ui_awake() {
         let (mut app, _dir) = test_app();

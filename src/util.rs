@@ -196,7 +196,13 @@ pub fn unique_local_path(path: &Path) -> std::path::PathBuf {
             return candidate;
         }
     }
-    path.to_path_buf()
+    // A thousand siblings is pathological, but returning the original name
+    // here would silently overwrite it. A random suffix is still unique; the
+    // download itself also commits with no-clobber.
+    parent.join(format!(
+        "{stem}-{}{ext}",
+        uuid::Uuid::new_v4().simple()
+    ))
 }
 
 /// Truncate a string on a character boundary with an ellipsis.
@@ -378,6 +384,15 @@ mod tests {
         assert_eq!(remote_file_name("/var/log/a.txt"), "a.txt");
         assert_eq!(remote_clean("/a/./b/../c"), "/a/c");
         assert_eq!(remote_clean("/../etc"), "/etc");
+    }
+
+    #[test]
+    fn a_download_name_never_overwrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("report.txt");
+        std::fs::write(&first, b"one").unwrap();
+        let second = unique_local_path(&first);
+        assert_eq!(second.file_name().and_then(|n| n.to_str()), Some("report (1).txt"));
     }
 
     #[test]

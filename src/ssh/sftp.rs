@@ -81,6 +81,14 @@ pub fn sort_entries(entries: &mut [Entry]) {
 
 /// List a remote directory.
 pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
+    Ok(list_with_status(sftp, path).await?.0)
+}
+
+/// List a directory and report whether the 10,000-entry cap was reached.
+///
+/// Browsing may show a truncated folder with a warning; a recursive copy or
+/// delete must not treat that partial list as complete.
+pub async fn list_with_status(sftp: &SftpSession, path: &str) -> Result<(Vec<Entry>, bool)> {
     // A server can return an arbitrarily large directory. The UI cannot show
     // more than a screen at once, and an unbounded Vec here is a remote OOM
     // lever; the same cap the workspace HTTP API uses is enough for a person.
@@ -90,9 +98,11 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
         .await
         .with_context(|| format!("listing {path}"))?;
     let mut out = Vec::new();
+    let mut truncated = false;
     for entry in read {
         if out.len() >= MAX_ENTRIES {
             log::warn!("listing {path}: stopping at {MAX_ENTRIES} entries");
+            truncated = true;
             break;
         }
         let name = entry.file_name();
@@ -128,7 +138,7 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
         });
     }
     sort_entries(&mut out);
-    Ok(out)
+    Ok((out, truncated))
 }
 
 fn to_unix(time: std::io::Result<SystemTime>) -> i64 {
@@ -257,7 +267,13 @@ pub async fn remove_all(sftp: &SftpSession, entry: &Entry) -> Result<()> {
     if entry.kind != Kind::Directory {
         return remove(sftp, entry).await;
     }
-    for child in list(sftp, &entry.path).await? {
+    let (children, truncated) = list_with_status(sftp, &entry.path).await?;
+    if truncated {
+        anyhow::bail!(
+            "refusing to delete a folder with more than 10,000 entries; the delete is incomplete"
+        );
+    }
+    for child in children {
         Box::pin(remove_all(sftp, &child)).await?;
     }
     sftp.remove_dir(&entry.path)

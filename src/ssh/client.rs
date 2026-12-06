@@ -1665,7 +1665,9 @@ walk() {{
         esac
         ;;
       *)
-        walk "$_myterm_sp" $((_myterm_depth + 1))
+        # A subshell gives each recursive frame its own shell variables; the
+        # parent loop's pid and depth must survive two sibling branches.
+        ( walk "$_myterm_sp" $((_myterm_depth + 1)) )
         ;;
     esac
   done

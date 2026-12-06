@@ -245,7 +245,10 @@ impl LocalSftp {
         self.next += 1;
         value
     }
-    fn path(&self, value: &str) -> Result<PathBuf, StatusCode> {
+    /// Build an unresolved path below the shared root.
+    ///
+    /// Absolute components and `..` are rejected; `.` and `/` are harmless.
+    fn join_unresolved(&self, value: &str) -> Result<PathBuf, StatusCode> {
         if value.contains(['\\', ':', '\0']) {
             return Err(StatusCode::NoSuchFile);
         }
@@ -257,6 +260,31 @@ impl LocalSftp {
                 _ => return Err(StatusCode::PermissionDenied),
             }
         }
+        Ok(out)
+    }
+
+    /// Resolve the parent directory and keep the final name unresolved.
+    ///
+    /// `path()` follows the last component, which is right for opening a file
+    /// but wrong for lstat/unlink/rename: removing a symlink must remove the
+    /// link, not the file it points at. The parent is still canonicalized and
+    /// checked against the shared root, so a link chain cannot escape.
+    fn path_leaf(&self, value: &str) -> Result<PathBuf, StatusCode> {
+        let out = self.join_unresolved(value)?;
+        if out == self.root {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let parent = out.parent().unwrap_or(&self.root);
+        let name = out.file_name().ok_or(StatusCode::NoSuchFile)?;
+        let parent = fs::canonicalize(parent).map_err(|_| StatusCode::NoSuchFile)?;
+        if !parent.starts_with(&self.root_canonical) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(parent.join(name))
+    }
+
+    fn path(&self, value: &str) -> Result<PathBuf, StatusCode> {
+        let out = self.join_unresolved(value)?;
         // Follow links only to check where they land, then require the result
         // to stay inside the shared root. A missing final component (create)
         // resolves its parent, so the parent chain is checked too.
@@ -329,10 +357,19 @@ impl russh_sftp::server::Handler for LocalSftp {
         flags: russh_sftp::protocol::OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
-        if flags.contains(russh_sftp::protocol::OpenFlags::WRITE)
-            || flags.contains(russh_sftp::protocol::OpenFlags::CREATE)
-        {
-            self.writable()?;
+        if !self.writable {
+            // A read-only mount accepts exactly a plain read. APPEND and
+            // TRUNCATE are write side effects even when WRITE is absent.
+            if flags.bits() != russh_sftp::protocol::OpenFlags::READ.bits() {
+                return Err(StatusCode::PermissionDenied);
+            }
+        } else if flags.intersects(
+            russh_sftp::protocol::OpenFlags::WRITE
+                | russh_sftp::protocol::OpenFlags::CREATE
+                | russh_sftp::protocol::OpenFlags::TRUNCATE
+                | russh_sftp::protocol::OpenFlags::APPEND,
+        ) {
+            // The workspace is writable, so these are allowed.
         }
         let path = self.path(&filename)?;
         let file: LocalFile = OpenOptions::from(flags)
@@ -486,7 +523,10 @@ impl russh_sftp::server::Handler for LocalSftp {
         id: u32,
         path: String,
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
-        self.stat(id, path).await
+        Ok(russh_sftp::protocol::Attrs {
+            id,
+            attrs: Self::attrs(&self.path_leaf(&path)?)?,
+        })
     }
     async fn mkdir(
         &mut self,
@@ -505,7 +545,7 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::remove_file(self.path(&path)?).map_err(|_| StatusCode::Failure)?;
+        fs::remove_file(self.path_leaf(&path)?).map_err(|_| StatusCode::Failure)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -515,7 +555,7 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::remove_dir(self.path(&path)?).map_err(|_| StatusCode::Failure)?;
+        fs::remove_dir(self.path_leaf(&path)?).map_err(|_| StatusCode::Failure)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -525,7 +565,8 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::rename(self.path(&old)?, self.path(&new)?).map_err(|_| StatusCode::Failure)?;
+        fs::rename(self.path_leaf(&old)?, self.path_leaf(&new)?)
+            .map_err(|_| StatusCode::Failure)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -1302,6 +1343,75 @@ fn append_log(snapshot: &mut JobSnapshot, stderr: bool, bytes: &[u8]) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use russh_sftp::server::Handler;
+
+    #[tokio::test]
+    async fn deleting_a_symlink_does_not_delete_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("target"), b"keep").unwrap();
+        std::fs::write(outside.path().join("outside"), b"outside").unwrap();
+        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("inside"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("outside"), root.path().join("escape"))
+            .unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+
+        sftp.remove(0, "/inside".into()).await.unwrap();
+        assert!(root.path().join("target").exists(), "the target was deleted");
+        assert!(!root.path().join("inside").exists());
+
+        sftp.remove(0, "/escape".into()).await.unwrap();
+        assert!(outside.path().join("outside").exists(), "the outside target was deleted");
+        assert!(!root.path().join("escape").exists());
+        assert!(
+            sftp.remove(0, "/".into()).await.is_err(),
+            "the shared root was removable"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_a_symlink_moves_the_link_not_the_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("target"), b"keep").unwrap();
+        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("link"))
+            .unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        sftp.rename(0, "/link".into(), "/moved".into()).await.unwrap();
+        assert!(root.path().join("target").exists());
+        assert!(std::fs::symlink_metadata(root.path().join("moved"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!root.path().join("link").exists());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_workspace_rejects_write_flags() {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"keep").unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), false);
+        for flags in [
+            OpenFlags::WRITE,
+            OpenFlags::CREATE,
+            OpenFlags::TRUNCATE,
+            OpenFlags::APPEND,
+            OpenFlags::WRITE | OpenFlags::APPEND,
+        ] {
+            assert!(
+                sftp.open(0, "/file".into(), flags, FileAttributes::default())
+                    .await
+                    .is_err(),
+                "{flags:?} was accepted on a read-only workspace"
+            );
+        }
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
+        assert!(sftp
+            .open(0, "/file".into(), OpenFlags::READ, FileAttributes::default())
+            .await
+            .is_ok());
+    }
 
     #[test]
     fn a_dangling_symlink_cannot_be_created_outside_the_root() {

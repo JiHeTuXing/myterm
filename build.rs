@@ -21,6 +21,15 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-env-changed=MYTERM_RC");
 
+    // Build identity is independent of the icon path below: a Linux build
+    // must get it too, and a local build gets a truthful local/unknown label.
+    println!("cargo:rerun-if-env-changed=MYTERM_BUILD");
+    println!("cargo:rerun-if-env-changed=MYTERM_COMMIT");
+    let build = std::env::var("MYTERM_BUILD").unwrap_or_else(|_| "local".into());
+    let commit = std::env::var("MYTERM_COMMIT").unwrap_or_else(|_| "unknown".into());
+    println!("cargo:rustc-env=MYTERM_BUILD={build}");
+    println!("cargo:rustc-env=MYTERM_COMMIT={commit}");
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
