@@ -5768,8 +5768,10 @@ impl App {
             if !sessions && !session_switch_right && session_list_switch(ui) {
                 toggle_sidebar = true;
             }
-            if show_dock && !dock_switch_right {
-                toggle_dock |= browser_switch(ui, dock_shown);
+            // Only the fallback belongs in this row. While the dock is open,
+            // its hide button sits in the browser toolbar beside swap-side.
+            if show_dock && !dock_shown && !dock_switch_right {
+                toggle_dock |= browser_switch(ui, false);
             }
             if (!sessions && session_switch_right) || (show_dock && dock_switch_right) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5779,8 +5781,8 @@ impl App {
                     if !sessions && session_switch_right && session_list_switch(ui) {
                         toggle_sidebar = true;
                     }
-                    if show_dock && dock_switch_right {
-                        toggle_dock |= browser_switch(ui, dock_shown);
+                    if show_dock && !dock_shown && dock_switch_right {
+                        toggle_dock |= browser_switch(ui, false);
                     }
                 });
             }
@@ -6400,6 +6402,7 @@ impl App {
     fn browser_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
         let conn = self.tabs[index].conn.lock().unwrap().clone();
         let status = self.tabs[index].status.lock().unwrap().clone();
+        let mut hide_dock = false;
         let mut follow_change: Option<bool> = None;
         let mut columns_change: Option<(f32, f32)> = None;
         let mut sort_change: Option<(crate::ui::browser::Sort, crate::ui::browser::Sort)> = None;
@@ -6444,6 +6447,10 @@ impl App {
             browser.ui(ui, conn.as_ref(), queue);
             // Both of these are settings rather than per-pane state, and both
             // have to be applied after the borrow of `self.tabs` ends.
+            if browser.hide_requested {
+                browser.hide_requested = false;
+                hide_dock = true;
+            }
             if browser.swap_side {
                 browser.swap_side = false;
                 swap_side = true;
@@ -6461,6 +6468,10 @@ impl App {
             if let Some(sorts) = browser.pending_sort.take() {
                 sort_change = Some(sorts);
             }
+        }
+        if hide_dock {
+            self.toggle_browser_for(index);
+            ui.ctx().request_repaint();
         }
         if let Some((name, size)) = columns_change {
             // Only on release, and only when the numbers actually moved: the

@@ -326,6 +326,9 @@ pub struct Browser {
     /// `to_lowercase` allocations per entry and a full sort on unchanged data.
     remote_rows: Option<(u64, String, Sort, Arc<Vec<usize>>)>,
     local_rows: Option<(u64, String, Sort, Arc<Vec<usize>>)>,
+    /// The toolbar's hide button was pressed. The app owns the dock, so it
+    /// applies the toggle after the browser borrow ends.
+    pub hide_requested: bool,
     /// A sort choice waiting to be written to the config, so it survives a
     /// restart instead of resetting to name order.
     pub pending_sort: Option<(Sort, Sort)>,
@@ -519,6 +522,7 @@ impl Browser {
             sort_remote: Sort::default(),
             sort_local: Sort::default(),
             pending_sort: None,
+            hide_requested: false,
             column_name: 260.0,
             column_size: 78.0,
             columns: vec![
@@ -693,6 +697,7 @@ impl Browser {
         // the old folder's files sitting under the new path, which looks like
         // a navigation that silently did nothing.
         self.entries.clear();
+        self.remote_rows = None;
         self.error = None;
         self.selected.clear();
         self.anchor = None;
@@ -922,6 +927,7 @@ impl Browser {
         self.failed = None;
         self.booted = false;
         self.entries.clear();
+        self.remote_rows = None;
         self.selected.clear();
         self.anchor = None;
         self.saving = None;
@@ -957,6 +963,7 @@ impl Browser {
         // Do not leave folder A's rows under folder B's path while the worker
         // reads B: Delete/Upload index into this vec.
         self.local.clear();
+        self.local_rows = None;
         self.local_booted = true;
         self.local_buffer = self.local_path.to_string_lossy().into_owned();
         let path = self.local_path.clone();
@@ -1039,6 +1046,10 @@ impl Browser {
                             self.path = path.clone();
                             self.path_buffer = path;
                             self.entries = entries;
+                            // The loading frame cached an empty row list
+                            // under the same generation. Drop it when the
+                            // answer lands or the table stays blank.
+                            self.remote_rows = None;
                             self.selected.clear();
                             self.anchor = None;
                             self.error = None;
@@ -1053,6 +1064,7 @@ impl Browser {
                             // skipped rather than fired at a server that has
                             // already answered.
                             self.entries.clear();
+                            self.remote_rows = None;
                             self.selected.clear();
                             self.anchor = None;
                             self.error = Some(err.clone());
@@ -1073,6 +1085,7 @@ impl Browser {
                     // delete comes back and the file reappears.
                     if path == self.local_path && generation == self.local_generation {
                         self.local = entries;
+                        self.local_rows = None;
                         // A selection made while the read was in flight names
                         // rows in the old listing; clear it when the new one
                         // lands.
@@ -2056,11 +2069,15 @@ impl Browser {
     /// Navigation buttons and an editable path box for each visible pane.
     fn toolbar(&mut self, ui: &mut Ui, conn: Option<&Connection>, wide: bool) {
         ui.horizontal_wrapped(|ui| {
-            // No hide switch here: this toolbar goes away with the dock, and a
-            // switch that hides itself is no way back. The tab's own row draws
-            // it now, above the panels.
-            // One swap control, before Refresh. It used to be repeated in the
-            // tab's own switch row, which read as a duplicate icon.
+            // The hide button and the swap-side button belong together. When
+            // the dock is open this is the only copy of the hide control; the
+            // top row keeps a folder fallback only while the dock is hidden.
+            if theme::ghost(ui, "\u{1f4c2}")
+                .on_hover_text(t!("Hide the file browser"))
+                .clicked()
+            {
+                self.hide_requested = true;
+            }
             if theme::ghost(ui, "\u{21c4}")
                 .on_hover_text(t!("Move this panel to the other side"))
                 .clicked()
@@ -3822,6 +3839,30 @@ impl LocalNames {
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Layout, RawInput, Shape};
+
+    #[test]
+    fn a_loading_frame_does_not_leave_the_rows_cached_empty() {
+        let mut browser = Browser::new();
+        browser.remote_generation = 7;
+        browser.requested = Some("/".into());
+        browser.loading = true;
+        browser.entries.clear();
+        // This is what the table does on the loading frame. Before the cache
+        // was invalidated on the answer, the empty vector stayed under the
+        // same generation and the pane never showed the files that arrived.
+        assert!(browser.remote_row_indexes().is_empty());
+        browser
+            .tx
+            .send(Loaded::Remote {
+                requested: "/".into(),
+                path: "/".into(),
+                generation: 7,
+                result: Ok(vec![folder("zulu")]),
+            })
+            .unwrap();
+        browser.poll();
+        assert_eq!(browser.remote_row_indexes().len(), 1);
+    }
 
     /// The folders to list, spelled so no other label in the pane contains them.
     const NAMES: [&str; 4] = ["zulu", "kilo", "lima", "mike"];
