@@ -184,6 +184,13 @@ async fn listen(
             Err(_) => return,
         };
         let mut client = std::mem::replace(&mut server, next);
+        // The pipe name is predictable and its default DACL lets other local
+        // users connect. Check the client's token before reading a single
+        // byte; a rejected client gets no acknowledgement and no parsed input.
+        if !peer_is_current_user(client.as_raw_handle()) {
+            log::warn!("rejected a launch request from another user");
+            continue;
+        }
         let tx = tx.clone();
         let repaint = repaint.clone();
         tokio::spawn(async move {
@@ -210,6 +217,109 @@ async fn listen(
     }
 }
 
+/// Whether the process at the other end of the pipe runs as this user.
+///
+/// `GetNamedPipeClientProcessId` names the peer, and its process token names
+/// the user. A pipe held by another account must not be able to open a tab
+/// with attacker-chosen credentials.
+fn peer_is_current_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let current = match current_user_sid() {
+        Ok(sid) => sid,
+        Err(err) => {
+            log::warn!("could not read the current user SID: {err}");
+            return false;
+        }
+    };
+    // SAFETY: every handle is checked before use and closed exactly once.
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+            return false;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut token = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        let _ = CloseHandle(process);
+        if !opened || token.is_null() {
+            return false;
+        }
+        let sid = sid_from_token(token);
+        let _ = CloseHandle(token);
+        matches!(sid, Ok(sid) if sid == current)
+    }
+}
+
+fn current_user_sid() -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: the pseudo-handle from GetCurrentProcess is always valid and
+    // must not be closed; the token is closed after the query.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sid = sid_from_token(token);
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+/// Copy the user SID out of an access token.
+///
+/// # Safety
+///
+/// `token` must be a valid token handle opened with `TOKEN_QUERY`.
+unsafe fn sid_from_token(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_USER};
+
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    if GetTokenInformation(
+        token,
+        TokenUser,
+        buffer.as_mut_ptr().cast(),
+        needed,
+        &mut needed,
+    ) == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // `Vec<u8>` is not aligned for `TOKEN_USER`; read the small header with
+    // `read_unaligned` and copy the SID bytes it points at.
+    let info = std::ptr::read_unaligned(buffer.as_ptr().cast::<TOKEN_USER>());
+    let sid = info.User.Sid;
+    if sid.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "token has no user SID",
+        ));
+    }
+    let len = GetLengthSid(sid) as usize;
+    if len == 0 || len > needed as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid user SID"));
+    }
+    Ok(std::slice::from_raw_parts(sid.cast::<u8>(), len).to_vec())
+}
+
 fn invalid_request() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid myterm launch request")
 }
@@ -229,6 +339,12 @@ mod tests {
             Launch::Window(Some(instance)) => instance,
             _ => panic!("expected a receiving window"),
         }
+    }
+
+    #[test]
+    fn the_current_user_has_a_sid() {
+        let sid = current_user_sid().expect("the process token must yield a user SID");
+        assert!(sid.len() >= 8, "a SID is at least its 8-byte header");
     }
 
     #[test]
