@@ -3688,6 +3688,13 @@ impl App {
                 tab.browser
                     .as_ref()
                     .is_some_and(Browser::has_pending_work)
+                    // A cwd check waits for the shell to go quiet, and a probe
+                    // answers on a worker thread. Without frames the UI sleeps
+                    // through both, and follow only moves after the next key
+                    // press - which is exactly how it looked broken.
+                    || tab.panes.iter().any(|pane| {
+                        pane.cwd_check.is_some() || pane.probe_rx.is_some() || pane.force_probe
+                    })
             })
     }
 
@@ -6196,6 +6203,7 @@ impl App {
             .inner;
 
         if out.cwd_command {
+            log::debug!("terminal committed a directory command");
             // The command line said cd/pushd/popd. Wait for the shell to print
             // its prompt, then ask /proc once unless a fresh OSC 7 arrives.
             view.request_cwd_check();
@@ -6696,6 +6704,10 @@ impl App {
                     let quiet = output_tick != check.output_tick
                         && now.duration_since(pane.last_output_at) >= QUIET;
                     if quiet || now.duration_since(check.at) >= FALLBACK {
+                        log::debug!(
+                            "cwd check finished: quiet={quiet} fallback={}",
+                            now.duration_since(check.at) >= FALLBACK
+                        );
                         pane.cwd_check = None;
                         pane.force_probe = true;
                         pane.prefer_probe = true;
@@ -6817,16 +6829,23 @@ impl App {
         }
         self.tabs[index].panes[pane].force_probe = false;
         self.tabs[index].panes[pane].probed_at = Some(now);
+        log::debug!("starting cwd probe (force={force})");
         let Some(conn) = self.tabs[index].conn.lock().unwrap().clone() else {
             return;
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.tabs[index].panes[pane].probe_rx = Some(rx);
+        let ctx = self.ctx.clone();
         self.runtime.clone().spawn(async move {
             let mut paths = conn.probe_cwd().await;
             // Two sessions for the same user: do not guess which shell is ours.
             let cwd = if paths.len() == 1 { paths.pop() } else { None };
             let _ = tx.send(cwd);
+            // The answer arrives after the shell has gone quiet; wake the
+            // window so the browser can walk there without another key press.
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -11198,6 +11217,24 @@ mod tests {
             first,
             "a new tab did not reach the layout file"
         );
+    }
+
+    /// A check and a probe both finish on worker timers, not on input. The
+    /// UI must keep drawing until they do, or follow only moves after the
+    /// next key press - the bug users described as "it does not follow".
+    #[test]
+    fn a_pending_cwd_check_keeps_the_ui_awake() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.1".into();
+        app.new_tab(session);
+        assert!(!app.background_work());
+        app.tabs[0].panes[0].request_cwd_check();
+        assert!(app.background_work(), "a cwd check did not ask for frames");
+        app.tabs[0].panes[0].cwd_check = None;
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        assert!(app.background_work(), "a probe did not ask for frames");
     }
 
     /// The whole follow chain, from an OSC 7 report to the pane's path.

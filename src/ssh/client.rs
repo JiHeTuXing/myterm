@@ -275,7 +275,7 @@ pub struct TerminalHandle {
 }
 
 impl TerminalHandle {
-    #[cfg(test)]
+#[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::UnboundedReceiver<TermInput>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
@@ -726,42 +726,7 @@ impl Connection {
         // Every candidate is printed, not just the newest: with two sessions
         // for the same user, guessing which one is ours can make the file pane
         // jump to another shell. The caller accepts only a unique answer.
-        let script = format!(
-            r#"u={user}; me=$$; parent=$(awk '{{print $4}}' /proc/$me/stat 2>/dev/null) || exit 0
-# The exec channel can share the interactive sshd process, in which case the
-# shell is a sibling of this script. On servers that give the exec channel its
-# own `sshd: user@notty`, it is a sibling under the same `[priv]` instead.
-for s in /proc/[0-9]*; do
-  sp=${{s#/proc/}}
-  [ "$sp" = "$me" ] && continue
-  spp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
-  [ "$spp" = "$parent" ] || continue
-  child=$(tr '\000' ' ' < "$s/cmdline" 2>/dev/null) || continue
-  case "$child" in *sftp-server*) continue;; esac
-  cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
-  case "$cwd" in /*) printf '%s\n' "$cwd";; esac
-done
-grand=$(awk '{{print $4}}' /proc/$parent/stat 2>/dev/null) || exit 0
-for d in /proc/[0-9]*; do
-  pid=${{d#/proc/}}
-  [ "$pid" = "$parent" ] && continue
-  [ "$pid" = "$me" ] && continue
-  pp=$(awk '{{print $4}}' "$d/stat" 2>/dev/null) || continue
-  [ "$pp" = "$grand" ] || continue
-  cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null) || continue
-  case "$cmd" in *"sshd: $u@pts/"*) ;; *) continue;; esac
-  for s in /proc/[0-9]*; do
-    sp=${{s#/proc/}}
-    spp=$(awk '{{print $4}}' "$s/stat" 2>/dev/null) || continue
-    [ "$spp" = "$pid" ] || continue
-    child=$(tr '\000' ' ' < "$s/cmdline" 2>/dev/null) || continue
-    case "$child" in *sftp-server*) continue;; esac
-    cwd=$(readlink "$s/cwd" 2>/dev/null) || continue
-    case "$cwd" in /*) printf '%s\n' "$cwd";; esac
-  done
-done
-true"#
-        );
+        let script = cwd_probe_script(&user);
         let Ok(result) = self.exec(&script).await else {
             return Vec::new();
         };
@@ -771,7 +736,9 @@ true"#
                 unique.insert(line.to_string());
             }
         }
-        unique.into_iter().collect()
+        let paths: Vec<String> = unique.into_iter().collect();
+        log::debug!("cwd probe returned {} candidate(s): {paths:?}", paths.len());
+        paths
     }
 
     /// The connection's SFTP subsystem, opened once and shared by every caller.
@@ -1657,9 +1624,101 @@ async fn connect_agent() -> Option<AgentClient<Box<dyn AgentStream + Send + Unpi
     }
 }
 
+/// The POSIX shell probe used when a shell does not send OSC 7.
+///
+/// Kept as a free function so a test can syntax-check it: a typo here makes
+/// follow mode silently stop, because the exec's stderr is never shown.
+fn cwd_probe_script(user: &str) -> String {
+    format!(
+        r#"u={user}; me=$$
+# Read /proc with the shell itself. Spawning awk for every process made this
+# probe take ten seconds on a busy host, which looked like follow doing
+# nothing at all, and a minimal server may not have awk.
+IFS= read -r _myterm_line < /proc/$me/stat 2>/dev/null || exit 0
+_myterm_rest=${{_myterm_line##*) }}
+_myterm_pp=${{_myterm_rest#* }}
+parent=${{_myterm_pp%% *}}
+walk() {{
+  _myterm_pid=$1; _myterm_depth=$2
+  [ "$_myterm_depth" -gt 6 ] && return
+  for _myterm_s in /proc/[0-9]*; do
+    _myterm_sp=${{_myterm_s#/proc/}}
+    [ "$_myterm_sp" = "$me" ] && continue
+    IFS= read -r _myterm_line < "$_myterm_s/stat" 2>/dev/null || continue
+    _myterm_rest=${{_myterm_line##*) }}
+    _myterm_pp=${{_myterm_rest#* }}
+    _myterm_pp=${{_myterm_pp%% *}}
+    [ "$_myterm_pp" = "$_myterm_pid" ] || continue
+    _myterm_comm=${{_myterm_line#*(}}
+    _myterm_comm=${{_myterm_comm%%)*}}
+    _myterm_comm=${{_myterm_comm#-}}
+    case "$_myterm_comm" in
+      bash|zsh|fish|sh|dash|ash|ksh|mksh|tcsh|csh|nu|elvish|xonsh|pwsh|powershell)
+        _myterm_cmd=$(tr '\000' ' ' < "$_myterm_s/cmdline" 2>/dev/null) || _myterm_cmd=
+        case "$_myterm_cmd" in
+          # An exec helper (`sh -c ...`) is not an interactive shell.
+          *" -c "*) ;;
+          *)
+            _myterm_cwd=$(readlink "$_myterm_s/cwd" 2>/dev/null) || continue
+            case "$_myterm_cwd" in /*) printf '%s\n' "$_myterm_cwd";; esac
+            ;;
+        esac
+        ;;
+      *)
+        walk "$_myterm_sp" $((_myterm_depth + 1))
+        ;;
+    esac
+  done
+}}
+# Some servers run the exec channel and the pty in the same sshd process.
+_myterm_parent_cmd=$(tr '\000' ' ' < /proc/$parent/cmdline 2>/dev/null) || exit 0
+case "$_myterm_parent_cmd" in
+  *"$u@pts/"*) walk "$parent" 0; exit 0;;
+esac
+# Normally the exec channel is a sibling under the connection's [priv]
+# process. OpenSSH 9.8 calls the session process sshd-session, so match the
+# user@pts part rather than the old sshd: prefix.
+IFS= read -r _myterm_line < /proc/$parent/stat 2>/dev/null || exit 0
+_myterm_rest=${{_myterm_line##*) }}
+_myterm_pp=${{_myterm_rest#* }}
+grand=${{_myterm_pp%% *}}
+for _myterm_d in /proc/[0-9]*; do
+  _myterm_pid=${{_myterm_d#/proc/}}
+  IFS= read -r _myterm_line < "$_myterm_d/stat" 2>/dev/null || continue
+  _myterm_rest=${{_myterm_line##*) }}
+  _myterm_pp=${{_myterm_rest#* }}
+  _myterm_pp=${{_myterm_pp%% *}}
+  [ "$_myterm_pp" = "$grand" ] || continue
+  _myterm_cmd=$(tr '\000' ' ' < "$_myterm_d/cmdline" 2>/dev/null) || continue
+  case "$_myterm_cmd" in *"$u@pts/"*) ;; *) continue;; esac
+  walk "$_myterm_pid" 0
+done
+true"#,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cwd_probe_script_is_valid_posix_shell() {
+        #[cfg(unix)]
+        {
+            let script = cwd_probe_script("root");
+            let Ok(output) = std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .output()
+            else {
+                return; // a container without /bin/sh; the release hosts have one
+            };
+            assert!(
+                output.status.success(),
+                "sh rejected the cwd probe: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     fn prompt(text: &str, echo: bool) -> SecretPrompt {
         SecretPrompt {

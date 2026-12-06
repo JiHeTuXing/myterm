@@ -671,6 +671,13 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
     // exactly like this). Without an origin the buffer is the only account.
     let line = if seen.starts_with(typed.as_str()) || line_was_completed(&typed, &seen) {
         seen
+    } else if !seen.trim().is_empty() && typed.starts_with(seen.as_str()) {
+        // The remote echo is still a character or two behind the local buffer
+        // when Enter arrives. That is normal on a slow link, not an echo-off
+        // prompt: the screen shows the start of the line, so the buffer is the
+        // authority for the rest. Refusing here dropped both the history entry
+        // and the `cd` trigger on exactly those connections.
+        typed
     } else if origin.is_some() {
         drop(term);
         return;
@@ -2731,6 +2738,26 @@ mod tests {
         st.line_origin = Some((0, 0, 40));
         commit_line(&mut st, &emu);
         assert_eq!(history.lock().unwrap().len(), 0);
+    }
+
+    /// A screen that is one character behind the buffer is a slow echo, not a
+    /// masked prompt. Refusing it lost both the history and the `cd` trigger.
+    #[test]
+    fn a_lagging_echo_still_files_the_typed_line() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        emu.lock().unwrap().feed(b"cd /t");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        st.line = "cd /tmp".into();
+        st.line_origin = Some((0, 0, 40));
+        commit_line(&mut st, &emu);
+        assert!(st.cwd_command, "the cd trigger was lost");
+        assert_eq!(
+            history.lock().unwrap().recent().next().map(String::as_str),
+            Some("cd /tmp"),
+            "the line was not filed"
+        );
     }
 
     /// A pasted line is followed but never filed: a certificate or a
