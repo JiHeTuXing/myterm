@@ -796,8 +796,8 @@ fn zh(key: &'static str) -> &'static str {
         "Transfers that were in progress were not restored." => "进行中的传输未恢复。",
         "Approximately {0} MB per view at the default width" => "默认宽度下每个视图约 {0} MB",
         "{0} was unbound because {1} now uses it" => "{0} 已解绑，因为 {1} 现在使用该组合键",
-        "Command history is stored separately and is not covered by this password." => {
-            "命令历史单独存储，不受此密码保护。"
+        "Command history is stored separately and is encrypted only while session encryption is enabled." => {
+            "命令历史单独存储，仅在启用会话加密时加密。"
         }
         "Fullscreen" => "全屏",
         "Focus mode" => "专注模式",
@@ -956,7 +956,7 @@ mod tests {
             "Transfers that were in progress were not restored.",
             "Approximately {0} MB per view at the default width",
             "{0} was unbound because {1} now uses it",
-            "Command history is stored separately and is not covered by this password.",
+            "Command history is stored separately and is encrypted only while session encryption is enabled.",
             "File browser side",
             "Collapse the side tab bar to icons until hovered",
             "Expanded width",

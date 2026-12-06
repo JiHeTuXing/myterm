@@ -857,6 +857,10 @@ impl App {
                 .as_ref()
                 .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string())
         });
+        // An encrypted history stays locked until the vault is unlocked. The
+        // app adopts the key below, after the security dialog reports success.
+        let history_key = store.history_key();
+        let history_dir = store.directory().to_path_buf();
         let mut app = Self {
             #[cfg(windows)]
             instance: None,
@@ -894,7 +898,10 @@ impl App {
             send_queue: Default::default(),
             send_due: None,
             show_about: false,
-            history: Arc::new(Mutex::new(crate::history::History::load())),
+            history: Arc::new(Mutex::new(crate::history::History::load_from_with_key(
+                &history_dir,
+                history_key.as_ref(),
+            ))),
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -7846,6 +7853,7 @@ impl App {
             let was_locked = self.store.sessions_locked();
             if dialog.show(ctx, &mut self.store) {
                 self.security = None;
+                self.sync_history_cipher();
                 if was_locked && !self.store.sessions_locked() {
                     self.editor = None;
                     self.editor_origin = None;
@@ -7920,6 +7928,19 @@ impl App {
         }
     }
 
+    /// Adopt the vault key after an unlock or an encryption change.
+    ///
+    /// Locked history is decrypted and merged here, not on the UI's startup
+    /// path: the key only exists after the user authenticates.
+    fn sync_history_cipher(&mut self) {
+        let key = self.store.history_key();
+        let dir = self.store.directory().to_path_buf();
+        self.history
+            .lock()
+            .unwrap()
+            .sync_key(&dir, key);
+    }
+
     /// Write the command history when the last write is old enough.
     ///
     /// Cheaper to lose than the layout - the shell on the far end keeps its own
@@ -7933,6 +7954,9 @@ impl App {
                 return;
             }
         }
+        // The vault may have been unlocked, locked, or re-keyed since the
+        // last tick. `sync_key` is a no-op unless the state changed.
+        self.sync_history_cipher();
         let history = self.history.lock().unwrap();
         // Nothing typed since the last write: skip it. The save goes through
         // `sync_all`, which is a real disk flush, and running one every ten

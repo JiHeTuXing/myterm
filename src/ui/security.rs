@@ -213,7 +213,7 @@ fn security_note(ui: &mut Ui) {
     );
     ui.label(
         RichText::new(tl!(
-            "Command history is stored separately and is not covered by this password."
+            "Command history is stored separately and is encrypted only while session encryption is enabled."
         ))
         .small()
         .color(theme::tones(ui).3),

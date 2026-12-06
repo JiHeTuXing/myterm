@@ -1295,6 +1295,12 @@ pub struct Store {
     /// would destroy the very file the user needs to repair.
     config_write_blocked: bool,
     legacy_sessions: bool,
+    /// Random key for the command-history file, wrapped by the session vault.
+    ///
+    /// Keeping it stable across password changes means the history file does
+    /// not have to be rewritten when the vault password changes; only this
+    /// field inside the encrypted session payload changes.
+    history_key: Option<vault::Key>,
 }
 
 enum SessionsAccess {
@@ -1480,15 +1486,17 @@ impl Store {
             config_error,
             config_write_blocked,
             legacy_sessions: false,
+            history_key: None,
         };
         match std::fs::read(&store.sessions_path) {
             Ok(data) if vault::is_encrypted(&data) => {
                 store.access = SessionsAccess::Locked;
             }
             Ok(data) => match Self::parse_sessions(&data) {
-                Ok((sessions, folders)) => {
+                Ok((sessions, folders, history_key)) => {
                     store.sessions = sessions;
                     store.folders = folders;
+                    store.history_key = history_key;
                     store.legacy_sessions = true;
                 }
                 Err(_) => {
@@ -1565,7 +1573,7 @@ impl Store {
         }))
     }
 
-    fn parse_sessions(bytes: &[u8]) -> Result<(Vec<Session>, Vec<String>)> {
+    fn parse_sessions(bytes: &[u8]) -> Result<(Vec<Session>, Vec<String>, Option<vault::Key>)> {
         let text = std::str::from_utf8(bytes).context("Invalid session encoding")?;
         // TOML diagnostics may quote secrets: never return the original parse error.
         toml::from_str::<SessionsFile>(text)
@@ -1582,7 +1590,14 @@ impl Store {
                         seen.insert(session.id.clone());
                     }
                 }
-                (sessions, f.folder)
+                let history_key = f.history_key.as_deref().and_then(|hex| {
+                    let key = vault::Key::from_hex(hex);
+                    if key.is_none() {
+                        log::warn!("ignoring a malformed history key in sessions.toml");
+                    }
+                    key
+                });
+                (sessions, f.folder, history_key)
             })
             .map_err(|_| anyhow::anyhow!("Invalid session data"))
     }
@@ -1607,11 +1622,17 @@ impl Store {
                 .cloned()
                 .collect(),
             folder: folders,
+            history_key: self.history_key.as_ref().map(vault::Key::to_hex),
         })?))
     }
 
     pub fn sessions_locked(&self) -> bool {
         matches!(self.access, SessionsAccess::Locked)
+    }
+
+    /// The key the command history should use, once the vault is unlocked.
+    pub(crate) fn history_key(&self) -> Option<vault::Key> {
+        self.history_key.clone()
     }
     pub fn sessions_writable(&self) -> bool {
         matches!(
@@ -1642,7 +1663,7 @@ impl Store {
         anyhow::ensure!(self.sessions_locked(), "Sessions are not locked");
         let data = std::fs::read(&self.sessions_path).context("Reading encrypted sessions")?;
         let (key, text) = vault::Key::open(&data, password)?;
-        let (mut saved, folders) = Self::parse_sessions(&text)?;
+        let (mut saved, folders, history_key) = Self::parse_sessions(&text)?;
         // Sessions made while locked are temporary and must not become persisted on unlock.
         self.sessions.clear();
         self.sessions.append(&mut saved);
@@ -1665,6 +1686,7 @@ impl Store {
             }
         }
         self.folders = merged;
+        self.history_key = history_key;
         self.access = SessionsAccess::Encrypted(key);
         Ok(())
     }
@@ -1676,6 +1698,36 @@ impl Store {
             vault::Key::open(&std::fs::read(&self.sessions_path)?, current)?;
         }
         let key = password.map(vault::Key::new).transpose()?;
+        let old_history_key = self.history_key.clone();
+        // The history key is independent of the vault password, so changing
+        // the password leaves history.toml untouched. Enabling for the first
+        // time creates one; disabling throws it away.
+        let new_history_key = match &key {
+            Some(_) => Some(match old_history_key.clone() {
+                Some(key) => key,
+                None => vault::Key::random()?,
+            }),
+            None => None,
+        };
+        if key.is_none()
+            && old_history_key.is_none()
+            && crate::history::is_encrypted(self.directory())
+        {
+            anyhow::bail!(
+                "the command history is encrypted but its key is not in the session vault"
+            );
+        }
+        // Turning encryption off: decrypt the history first. If the session
+        // write then fails, the vault still holds the key and the plaintext
+        // history can be sealed again; the reverse order would strand it.
+        if key.is_none() && old_history_key.is_some() {
+            crate::history::rotate(
+                self.directory(),
+                old_history_key.as_ref(),
+                None,
+            )?;
+        }
+        self.history_key = new_history_key.clone();
         let text = self.session_text()?;
         let data = Zeroizing::new(match &key {
             Some(key) => key.seal(text.as_bytes())?,
@@ -1683,6 +1735,16 @@ impl Store {
         });
         // The vault file is replaced atomically; no stale auto-unlock credential is kept.
         atomic_write(&self.sessions_path, &data)?;
+        // Enabling: the key is now in sessions.toml, so sealing the history
+        // cannot strand it. A crash between the two writes leaves plaintext
+        // history, which the next unlocked run seals again.
+        if key.is_some() {
+            crate::history::rotate(
+                self.directory(),
+                old_history_key.as_ref(),
+                new_history_key.as_ref(),
+            )?;
+        }
         self.access = key
             .map(SessionsAccess::Encrypted)
             .unwrap_or(SessionsAccess::Plain);
@@ -1862,6 +1924,11 @@ struct SessionsFile {
     /// to drag bookmarks into it. Stored flat: every path, parents included.
     #[serde(default)]
     folder: Vec<String>,
+    /// Random key for the command-history file, hex encoded. It is only
+    /// present in the encrypted session payload, so it never reaches an
+    /// unencrypted sessions.toml.
+    #[serde(default)]
+    history_key: Option<String>,
 }
 
 /// Read a TOML file, distinguishing "absent" from "present but broken".
@@ -2630,6 +2697,7 @@ scp_direction = "download"
             &SessionsFile {
                 session: store.sessions.clone(),
                 folder: Vec::new(),
+                history_key: None,
             },
         )
         .unwrap();
@@ -2681,6 +2749,52 @@ scp_direction = "download"
         }
         // config.toml, sessions.toml and the last-known-good config.bak.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn the_vault_key_encrypts_history_and_survives_password_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        let mut history = crate::history::History::default();
+        history.push("echo history-secret");
+        history.save_to(dir.path()).unwrap();
+
+        store.set_encryption("", Some("master-one")).unwrap();
+        assert!(
+            crate::history::is_encrypted(dir.path()),
+            "enabling the vault left the command history in clear text"
+        );
+        let first_key = store.history_key().unwrap().to_hex();
+
+        let mut locked = Store::load_from(dir.path(), false);
+        assert!(locked.sessions_locked());
+        assert!(locked.history_key().is_none(), "a locked vault has no key");
+        locked.unlock("master-one").unwrap();
+        assert_eq!(locked.history_key().unwrap().to_hex(), first_key);
+
+        // A password change re-wraps this key inside sessions.toml; the
+        // history ciphertext itself is untouched.
+        locked
+            .set_encryption("master-one", Some("master-two"))
+            .unwrap();
+        let mut reopened = Store::load_from(dir.path(), false);
+        reopened.unlock("master-two").unwrap();
+        assert_eq!(reopened.history_key().unwrap().to_hex(), first_key);
+        let opened = crate::history::History::load_from_with_key(
+            dir.path(),
+            reopened.history_key().as_ref(),
+        );
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            opened.recent().next().map(String::as_str),
+            Some("echo history-secret")
+        );
+
+        reopened.set_encryption("master-two", None).unwrap();
+        assert!(!crate::history::is_encrypted(dir.path()));
+        assert!(reopened.history_key().is_none());
+        assert_eq!(crate::history::History::load_from(dir.path()).len(), 1);
     }
 
     #[test]

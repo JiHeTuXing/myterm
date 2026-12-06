@@ -16,9 +16,16 @@ const ROUNDS: u32 = 600_000;
 #[cfg(test)]
 const HEADER_LEN: usize = MAGIC.len() + 1 + SALT_LEN + NONCE_LEN;
 
+#[derive(Clone)]
 pub(crate) struct Key {
     bytes: Zeroizing<[u8; 32]>,
     salt: [u8; SALT_LEN],
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key { .. }")
+    }
 }
 
 pub(crate) fn is_encrypted(data: &[u8]) -> bool {
@@ -26,6 +33,56 @@ pub(crate) fn is_encrypted(data: &[u8]) -> bool {
 }
 
 impl Key {
+    /// A key that is not derived from a password.
+    ///
+    /// Command history uses one of these so a password change only re-wraps
+    /// the key inside the session vault; the history file itself stays put.
+    pub(crate) fn random() -> Result<Self> {
+        let mut bytes = Zeroizing::new([0; 32]);
+        let mut salt = [0; SALT_LEN];
+        let random = SystemRandom::new();
+        random
+            .fill(bytes.as_mut())
+            .map_err(|_| anyhow!("Random generator failed"))?;
+        random
+            .fill(&mut salt)
+            .map_err(|_| anyhow!("Random generator failed"))?;
+        Ok(Self { bytes, salt })
+    }
+
+    /// Encode the key for the encrypted session payload.
+    pub(crate) fn to_hex(&self) -> String {
+        let mut out = String::with_capacity((32 + SALT_LEN) * 2);
+        for byte in self.bytes.iter().chain(self.salt.iter()) {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// Read a key written by [`Key::to_hex`]; malformed text is no key at all.
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.len() != (32 + SALT_LEN) * 2 {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(32 + SALT_LEN);
+        for at in (0..text.len()).step_by(2) {
+            raw.push(u8::from_str_radix(text.get(at..at + 2)?, 16).ok()?);
+        }
+        let mut bytes = Zeroizing::new([0; 32]);
+        bytes.copy_from_slice(&raw[..32]);
+        let mut salt = [0; SALT_LEN];
+        salt.copy_from_slice(&raw[32..]);
+        Some(Self { bytes, salt })
+    }
+
+    pub(crate) fn same_secret(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        self.salt == other.salt
+            && bool::from(self.bytes.as_ref().ct_eq(other.bytes.as_ref()))
+    }
+
     pub(crate) fn new(password: &str) -> Result<Self> {
         if password.is_empty() {
             bail!("Password cannot be empty");
@@ -81,6 +138,41 @@ impl Key {
         Ok(out)
     }
 
+    /// Decrypt bytes sealed with this key, without re-deriving it.
+    ///
+    /// The header still has to carry this key's salt and authenticate it, so
+    /// a history file from another key fails exactly like a wrong password.
+    pub(crate) fn open_sealed_for(
+        &self,
+        magic: &[u8],
+        data: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let header_len = magic.len() + 1 + SALT_LEN + NONCE_LEN;
+        if data.len() < header_len + aead::AES_256_GCM.tag_len() || !data.starts_with(magic) {
+            bail!("Invalid encrypted file");
+        }
+        if data[magic.len()] != VERSION {
+            bail!("Unsupported encryption version");
+        }
+        let salt_start = magic.len() + 1;
+        if data[salt_start..salt_start + SALT_LEN] != self.salt {
+            bail!("The file was encrypted with another key");
+        }
+        let nonce = data[salt_start + SALT_LEN..header_len].try_into().unwrap();
+        let mut body = Zeroizing::new(data[header_len..].to_vec());
+        let len = self
+            .cipher()?
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(&data[..header_len]),
+                &mut body,
+            )
+            .map_err(|_| anyhow!("Incorrect key or damaged file"))?
+            .len();
+        body.truncate(len);
+        Ok(body)
+    }
+
     pub(crate) fn open(data: &[u8], password: &str) -> Result<(Self, Zeroizing<Vec<u8>>)> {
         Self::open_for(MAGIC, data, password)
     }
@@ -119,6 +211,31 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_history_key_round_trips_and_rejects_another_key() {
+        let key = Key::random().unwrap();
+        let other = Key::random().unwrap();
+        let data = key.seal_for(b"myterm-history-v1\0", b"payload").unwrap();
+        assert_eq!(
+            key.open_sealed_for(b"myterm-history-v1\0", &data)
+                .unwrap()
+                .as_slice(),
+            b"payload"
+        );
+        assert!(other
+            .open_sealed_for(b"myterm-history-v1\0", &data)
+            .is_err());
+        let restored = Key::from_hex(&key.to_hex()).unwrap();
+        assert_eq!(
+            restored
+                .open_sealed_for(b"myterm-history-v1\0", &data)
+                .unwrap()
+                .as_slice(),
+            b"payload"
+        );
+        assert!(Key::from_hex("not hex").is_none());
+    }
 
     #[test]
     fn encryption_authenticates_password_header_and_contents() {
