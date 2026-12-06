@@ -82,6 +82,12 @@ pub enum Challenge {
         key: PathBuf,
         incorrect: bool,
     },
+    /// The user chose "always trust" but the known-hosts file could not be
+    /// written. The connection continues with a one-time acceptance.
+    HostKeyNotSaved {
+        host: String,
+        port: u16,
+    },
 }
 
 /// One `keyboard-interactive` question.
@@ -330,6 +336,7 @@ struct Handler {
     port: u16,
     banner: Arc<Mutex<Option<String>>>,
     remote_targets: RemoteTargets,
+    persist_host_keys: bool,
 }
 
 impl client::Handler for Handler {
@@ -356,8 +363,27 @@ impl client::Handler for Handler {
         };
         match self.prompter.ask(Challenge::HostKey(info)).await {
             Reply::TrustKey(Trust::Always) => {
-                if let Err(err) = hostkeys::trust(&self.host, self.port, &key) {
-                    log::warn!("could not update known_hosts: {err}");
+                let stored = self.persist_host_keys
+                    && match hostkeys::trust(&self.host, self.port, &key) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            log::warn!("could not update known_hosts: {err}");
+                            false
+                        }
+                    };
+                if !stored {
+                    // Do not fail a connection the user just approved, but
+                    // say plainly that the approval did not persist. The
+                    // prompt is fire-and-forget: it must not hold the
+                    // handshake open while the UI is busy connecting.
+                    let prompter = self.prompter.clone();
+                    let host = self.host.clone();
+                    let port = self.port;
+                    tokio::spawn(async move {
+                        let _ = prompter
+                            .ask(Challenge::HostKeyNotSaved { host, port })
+                            .await;
+                    });
                 }
                 Ok(true)
             }
@@ -481,6 +507,10 @@ pub struct ConnectOptions {
     /// The SSH layer reads zero the same way, so it is handed straight through.
     pub keepalive_max: usize,
     pub prompter: Prompter,
+    /// Whether a "trust always" answer may change the known-hosts file. A
+    /// read-only window still connects, but must leave the shared profile
+    /// untouched.
+    pub persist_host_keys: bool,
 }
 
 impl ConnectOptions {
@@ -498,6 +528,7 @@ impl ConnectOptions {
             keepalive: session.keepalive_interval(),
             keepalive_max: session.keepalive_max(),
             prompter,
+            persist_host_keys: true,
         }
     }
 }
@@ -534,6 +565,7 @@ impl Connection {
             password,
             private_key,
             use_agent,
+            persist_host_keys,
         } = opts;
 
         let config = Arc::new(client::Config {
@@ -553,6 +585,7 @@ impl Connection {
             port,
             banner: banner.clone(),
             remote_targets: remote_targets.clone(),
+            persist_host_keys,
         };
 
         let mut handle = client::connect(config, (host.as_str(), port), handler)
@@ -745,7 +778,10 @@ impl Connection {
     pub async fn sftp(&self) -> Result<Arc<SftpSession>> {
         let cached = self.sftp.lock().await.clone();
         if let Some(existing) = cached {
-            return Ok(existing);
+            if !existing.is_closed() {
+                return Ok(existing);
+            }
+            *self.sftp.lock().await = None;
         }
         let (reply, rx) = oneshot::channel();
         self.cmds
@@ -860,35 +896,118 @@ async fn actor(
     let mut mounted_paths: Vec<String> = Vec::new();
     // One handle per local/dynamic listener, so shutdown can stop them all.
     let mut listeners: Vec<tokio::task::AbortHandle> = Vec::new();
+    // Slow execs must not accumulate without bound while the actor keeps
+    // serving shells, SFTP and tunnels.
+    let exec_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let (exec_cancel, _exec_cancel_keepalive) = tokio::sync::watch::channel(false);
+    let (exec_abort, mut exec_abort_rx) = tokio::sync::watch::channel(false);
+    let mut execs: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 match cmd {
                     None => break,
-                    Some(Command::Close) => {
-                        for path in mounted_paths.iter().rev() {
-                            let _ = run_exec(&mut handle, &unmount_command(path)).await;
-                        }
-                        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
-                        break;
-                    }
+                    Some(Command::Close) => break,
                     Some(Command::Shell { cols, rows, term, command, sink, reply }) => {
-                        let result = open_shell(&mut handle, cols, rows, &term, command, sink).await;
+                        let result = match tokio::time::timeout(
+                            EXEC_OPEN_TIMEOUT,
+                            open_shell(&mut handle, cols, rows, &term, command, sink),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                disconnect_bounded(&mut handle, "shell open timed out").await;
+                                Err(anyhow!(
+                                    "opening the shell timed out after {}s",
+                                    EXEC_OPEN_TIMEOUT.as_secs()
+                                ))
+                            }
+                        };
                         let _ = reply.send(result);
                     }
                     Some(Command::Exec { command, reply }) => {
-                        let result = run_exec(&mut handle, &command).await;
-                        let _ = reply.send(result);
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let permit = match exec_slots.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let _ = reply.send(Err(anyhow!(
+                                    "too many remote commands are still running"
+                                )));
+                                continue;
+                            }
+                        };
+                        execs.retain(|task| !task.is_finished());
+                        match tokio::time::timeout(
+                            EXEC_OPEN_TIMEOUT,
+                            open_channel(&mut handle),
+                        )
+                        .await
+                        {
+                            Ok(Ok(channel)) => match start_exec(channel, &command, Some(&exec_abort)).await {
+                                Ok(channel) => {
+                                    let mut cancel = exec_cancel.subscribe();
+                                    let abort = exec_abort.clone();
+                                    execs.push(tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let mut reply = reply;
+                                        let result = read_exec(
+                                            channel,
+                                            tokio::time::Instant::now() + EXEC_TIMEOUT,
+                                            &mut cancel,
+                                            Some(&mut reply),
+                                            Some(&abort),
+                                        )
+                                        .await;
+                                        if !reply.is_closed() {
+                                            let _ = reply.send(result);
+                                        }
+                                    }));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                }
+                            },
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(err));
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(anyhow!(
+                                    "opening the remote command timed out after {}s",
+                                    EXEC_OPEN_TIMEOUT.as_secs()
+                                )));
+                                // A late OPEN confirmation would otherwise
+                                // leave a server-side channel nobody owns.
+                                disconnect_bounded(
+                                    &mut handle,
+                                    "exec channel open timed out",
+                                )
+                                .await;
+                            }
+                        }
                     }
                     Some(Command::Sftp { reply }) => {
-                        let result = open_sftp(&mut handle).await;
-                        match result {
-                            Ok(session) => {
+                        match tokio::time::timeout(
+                            EXEC_OPEN_TIMEOUT,
+                            open_sftp(&mut handle),
+                        )
+                        .await
+                        {
+                            Ok(Ok(session)) => {
                                 *sftp.lock().await = Some(session.clone());
                                 let _ = reply.send(Ok(session));
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 let _ = reply.send(Err(err));
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(anyhow!(
+                                    "opening SFTP timed out after {}s",
+                                    EXEC_OPEN_TIMEOUT.as_secs()
+                                )));
+                                disconnect_bounded(&mut handle, "SFTP open timed out").await;
                             }
                         }
                     }
@@ -1047,14 +1166,38 @@ async fn actor(
                         let _ = reply.send(result);
                     }
                     Some(Command::Pump { host, port, socket }) => {
-                        match handle
-                            .channel_open_direct_tcpip(&host, u32::from(port), "127.0.0.1", 0)
-                            .await
+                        match tokio::time::timeout(
+                            EXEC_OPEN_TIMEOUT,
+                            handle.channel_open_direct_tcpip(
+                                &host,
+                                u32::from(port),
+                                "127.0.0.1",
+                                0,
+                            ),
+                        )
+                        .await
                         {
-                            Ok(channel) => { tokio::spawn(pump_socket(channel, *socket)); }
-                            Err(err) => log::warn!("cannot forward to {host}:{port}: {err}"),
+                            Ok(Ok(channel)) => {
+                                tokio::spawn(pump_socket(channel, *socket));
+                            }
+                            Ok(Err(err)) => {
+                                log::warn!("cannot forward to {host}:{port}: {err}");
+                            }
+                            Err(_) => {
+                                log::warn!("forward to {host}:{port} timed out");
+                                disconnect_bounded(&mut handle, "tunnel channel open timed out")
+                                    .await;
+                            }
                         }
                     }
+                }
+            }
+            _ = exec_abort_rx.changed() => {
+                if *exec_abort_rx.borrow() {
+                    log::warn!("closing an exec channel failed; disconnecting the session");
+                    alive.store(false, Ordering::SeqCst);
+                    disconnect_bounded(&mut handle, "exec close failed").await;
+                    break;
                 }
             }
             result = &mut handle => {
@@ -1071,8 +1214,19 @@ async fn actor(
         }
     }
     alive.store(false, Ordering::SeqCst);
+    // Cancel in-flight execs before teardown, then unmount exactly once.
+    // This used to unmount in the Close branch and again here.
+    let _ = exec_cancel.send(true);
     for path in mounted_paths.iter().rev() {
         let _ = run_exec(&mut handle, &unmount_command(path)).await;
+    }
+    disconnect_bounded(&mut handle, "connection closed").await;
+    let deadline = tokio::time::Instant::now() + EXEC_CLOSE_TIMEOUT;
+    for mut task in execs.drain(..) {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
     }
     // Stop the listeners before their record is dropped: a task still holding
     // the TCP port is a port the next session with the same tunnel cannot
@@ -1174,30 +1328,261 @@ async fn open_shell(
     Ok(TerminalHandle { tx })
 }
 
-async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result<ExecResult> {
-    /// A server-side command that never closes its channel used to park the
-    /// connection actor for ever, taking SFTP, tunnels and new shells with it.
-    const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
-    let work = async {
-        let channel = handle.channel_open_session().await?;
-        channel.exec(true, command).await?;
-        let mut channel = channel;
-        let mut out = ExecResult::default();
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => out.stdout.extend_from_slice(&data),
-                Some(ChannelMsg::ExtendedData { data, .. }) => out.stderr.extend_from_slice(&data),
-                Some(ChannelMsg::ExitStatus { exit_status }) => out.exit = Some(exit_status),
-                Some(ChannelMsg::Close) | None => break,
-                Some(_) => {}
+/// A server-side command that never closes its channel used to park the
+/// connection actor for ever, taking SFTP, tunnels and new shells with it.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const EXEC_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_EXEC_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// An exec channel whose owner has not installed a reader yet. Dropping it
+/// (a reply cancellation or the actor's open timeout) spawns a bounded CLOSE
+/// instead of dropping the bare channel, which has no close-on-drop.
+struct ExecChannel {
+    channel: Option<Channel<Msg>>,
+}
+
+impl ExecChannel {
+    fn new(channel: Channel<Msg>) -> Self {
+        Self {
+            channel: Some(channel),
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Channel<Msg> {
+        self.channel.as_mut().expect("exec channel already closed")
+    }
+
+    /// Returns true when CLOSE was queued successfully. On timeout the
+    /// channel remains in `self`, so Drop gets another bounded attempt.
+    async fn close(&mut self) -> bool {
+        let Some(channel) = self.channel.as_ref() else {
+            return true;
+        };
+        match tokio::time::timeout(EXEC_CLOSE_TIMEOUT, channel.close()).await {
+            Ok(Ok(())) => {
+                self.channel = None;
+                true
+            }
+            Ok(Err(err)) => {
+                log::debug!("closing an exec channel failed: {err}");
+                false
+            }
+            Err(_) => {
+                log::debug!("closing an exec channel timed out");
+                false
             }
         }
-        Ok::<_, anyhow::Error>(out)
-    };
-    match tokio::time::timeout(EXEC_TIMEOUT, work).await {
-        Ok(result) => result,
-        Err(_) => bail!("remote command timed out after {}s", EXEC_TIMEOUT.as_secs()),
     }
+}
+
+impl Drop for ExecChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = tokio::time::timeout(EXEC_CLOSE_TIMEOUT, channel.close()).await;
+                });
+            }
+        }
+    }
+}
+
+async fn disconnect_bounded(
+    handle: &mut client::Handle<Handler>,
+    reason: &'static str,
+) {
+    if tokio::time::timeout(
+        EXEC_CLOSE_TIMEOUT,
+        handle.disconnect(Disconnect::ByApplication, reason, "en"),
+    )
+    .await
+    .is_err()
+    {
+        log::warn!("ssh disconnect timed out: {reason}");
+    }
+}
+
+async fn open_channel(handle: &mut client::Handle<Handler>) -> Result<Channel<Msg>> {
+    Ok(handle.channel_open_session().await?)
+}
+
+/// Submit `exec` on a channel that already exists. A send timeout is not an
+/// unconfirmed OPEN; close this channel instead of taking down the shells that
+/// share the connection.
+async fn start_exec(
+    channel: Channel<Msg>,
+    command: &str,
+    abort: Option<&tokio::sync::watch::Sender<bool>>,
+) -> Result<ExecChannel> {
+    let mut channel = ExecChannel::new(channel);
+    match tokio::time::timeout(
+        EXEC_OPEN_TIMEOUT,
+        channel.get_mut().exec(true, command),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(channel),
+        Ok(Err(err)) => {
+            if !channel.close().await {
+                if let Some(abort) = abort {
+                    let _ = abort.send(true);
+                }
+            }
+            Err(err.into())
+        }
+        Err(_) => {
+            if !channel.close().await {
+                if let Some(abort) = abort {
+                    let _ = abort.send(true);
+                }
+            }
+            bail!(
+                "sending the remote command timed out after {}s",
+                EXEC_OPEN_TIMEOUT.as_secs()
+            )
+        }
+    }
+}
+
+fn append_exec_output(
+    out: &mut ExecResult,
+    data: &[u8],
+    stderr: bool,
+    total: &mut usize,
+    limit: usize,
+) -> Result<()> {
+    let next = total
+        .checked_add(data.len())
+        .filter(|next| *next <= limit)
+        .with_context(|| format!("remote command output exceeded {limit} bytes"))?;
+    *total = next;
+    if stderr {
+        out.stderr.extend_from_slice(data);
+    } else {
+        out.stdout.extend_from_slice(data);
+    }
+    Ok(())
+}
+
+/// Read an exec channel to its close, keeping the channel so a timeout or an
+/// output-limit error can still send CLOSE.
+///
+/// `cancelled` is polled on every message: when the caller drops the reply
+/// receiver nobody will use the result, so continuing to run the remote
+/// command only wastes a channel and memory.
+async fn read_exec(
+    mut channel: ExecChannel,
+    deadline: tokio::time::Instant,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    mut caller: Option<&mut tokio::sync::oneshot::Sender<Result<ExecResult>>>,
+    abort: Option<&tokio::sync::watch::Sender<bool>>,
+) -> Result<ExecResult> {
+    let mut out = ExecResult::default();
+    let mut total = 0usize;
+    let mut interrupted = false;
+    let failure = loop {
+        if *cancel.borrow() {
+            break Some(anyhow!("the remote command was cancelled"));
+        }
+        // Closing the reply receiver must interrupt an idle read, not wait
+        // for the next message or the 30 second deadline.
+        let caller_closed = async {
+            if let Some(reply) = caller.as_mut() {
+                (**reply).closed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let message = tokio::select! {
+            _ = cancel.changed() => {
+                break Some(anyhow!("the remote command was cancelled"));
+            }
+            _ = caller_closed => {
+                break Some(anyhow!("the remote command was cancelled"));
+            }
+            message = tokio::time::timeout_at(deadline, channel.get_mut().wait()) => message,
+        };
+        match message {
+            Err(_) => {
+                break Some(anyhow!(
+                    "remote command timed out after {}s",
+                    EXEC_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => {
+                // The actor saw the transport end without a channel CLOSE.
+                interrupted = true;
+                break None;
+            }
+            Ok(Some(ChannelMsg::Data { data })) => {
+                if let Err(err) =
+                    append_exec_output(&mut out, &data, false, &mut total, MAX_EXEC_OUTPUT)
+                {
+                    break Some(err);
+                }
+            }
+            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                if let Err(err) =
+                    append_exec_output(&mut out, &data, true, &mut total, MAX_EXEC_OUTPUT)
+                {
+                    break Some(err);
+                }
+            }
+            Ok(Some(ChannelMsg::ExitStatus { exit_status })) => out.exit = Some(exit_status),
+            Ok(Some(ChannelMsg::Close)) => break None,
+            Ok(Some(_)) => {}
+        }
+    };
+    // A detached future used to drop the channel on every error path, leaving
+    // the server holding a command nobody would read. CLOSE is best effort and
+    // bounded; the command may keep running on the far end, but the channel
+    // does not.
+    let closed = channel.close().await;
+    if !closed {
+        if let Some(abort) = abort {
+            let _ = abort.send(true);
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if interrupted {
+        bail!("the connection closed before the remote command finished");
+    }
+    if !closed {
+        bail!("the remote command channel could not be closed");
+    }
+    Ok(out)
+}
+
+async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result<ExecResult> {
+    let channel = match tokio::time::timeout(
+        EXEC_OPEN_TIMEOUT,
+        open_channel(handle),
+    )
+    .await
+    {
+        Ok(Ok(channel)) => channel,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            disconnect_bounded(handle, "remote command open timed out").await;
+            bail!(
+                "opening the remote command timed out after {}s",
+                EXEC_OPEN_TIMEOUT.as_secs()
+            )
+        }
+    };
+    let channel = start_exec(channel, command, None).await?;
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    read_exec(
+        channel,
+        tokio::time::Instant::now() + EXEC_TIMEOUT,
+        &mut cancel_rx,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn workspace_request(
@@ -1702,6 +2087,18 @@ true"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_output_is_limited_across_stdout_and_stderr_together() {
+        let mut out = ExecResult::default();
+        let mut total = 0;
+        append_exec_output(&mut out, b"abc", false, &mut total, 4).unwrap();
+        append_exec_output(&mut out, b"d", true, &mut total, 4).unwrap();
+        assert_eq!(total, 4);
+        assert!(append_exec_output(&mut out, b"e", true, &mut total, 4).is_err());
+        assert_eq!(out.stdout, b"abc");
+        assert_eq!(out.stderr, b"d");
+    }
 
     #[test]
     fn the_cwd_probe_script_is_valid_posix_shell() {

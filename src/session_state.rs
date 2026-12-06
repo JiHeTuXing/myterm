@@ -129,8 +129,11 @@ impl WindowState {
         // here still names a host, a user and a key path (the password is
         // stripped before it gets this far), and a crash mid-write must leave
         // the previous layout rather than half a file.
-        crate::config::atomic_write(&path, text.as_bytes())
-            .map_err(|err| std::io::Error::other(err.to_string()))
+        let bytes = text.into_bytes();
+        crate::config::atomic_write(&path, &bytes)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        crate::persist::note_written(path, bytes);
+        Ok(())
     }
 
     /// Queue the layout for the background writer.
@@ -138,13 +141,20 @@ impl WindowState {
         std::fs::create_dir_all(dir)?;
         let text = toml::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        crate::persist::submit(dir.join(FILE), text.into_bytes(), "window layout");
+        if !crate::persist::submit(dir.join(FILE), text.into_bytes(), "window layout") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the session vault is being changed",
+            ));
+        }
         Ok(())
     }
 
     /// Drop the layout, which is what "start clean" means.
     pub fn clear() {
-        let _ = std::fs::remove_file(store_dir().join(FILE));
+        let path = store_dir().join(FILE);
+        let _ = std::fs::remove_file(&path);
+        crate::persist::note_source(path, None);
     }
 }
 

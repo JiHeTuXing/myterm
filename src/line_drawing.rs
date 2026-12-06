@@ -241,12 +241,14 @@ impl CharsetFilter {
                 }
                 State::StringSeq => {
                     let kind = self.string_kind.unwrap_or(StringKind::Osc);
-                    self.string_len = self.string_len.saturating_add(1);
-                    if self.string_len > MAX_STRING_BYTES {
-                        // Count every payload byte, including continuation
-                        // bytes that take the early `continue` below.
-                        out.extend_from_slice(b"\x1b\\");
-                        self.end_string();
+                    // A 7-bit ST's ESC is a terminator, not payload. Handle it
+                    // before the budget so a string exactly at the limit ends
+                    // cleanly instead of emitting a synthetic ST and then
+                    // making the terminating backslash visible.
+                    if byte == ESCAPE {
+                        self.string_utf8 = 0;
+                        out.push(byte);
+                        self.state = State::StringEsc;
                         continue;
                     }
 
@@ -258,6 +260,12 @@ impl CharsetFilter {
                             self.string_utf8 -= 1;
                             self.string_utf8_min = 0x80;
                             self.string_utf8_max = 0xbf;
+                            self.string_len = self.string_len.saturating_add(1);
+                            if self.string_len > MAX_STRING_BYTES {
+                                out.extend_from_slice(b"\x1b\\");
+                                self.end_string();
+                                continue;
+                            }
                             out.push(byte);
                             continue;
                         }
@@ -301,13 +309,13 @@ impl CharsetFilter {
                         self.end_string();
                         continue;
                     }
-                    if byte == ESCAPE {
-                        self.string_utf8 = 0;
-                        out.push(byte);
-                        self.state = State::StringEsc;
+
+                    self.string_len = self.string_len.saturating_add(1);
+                    if self.string_len > MAX_STRING_BYTES {
+                        out.extend_from_slice(b"\x1b\\");
+                        self.end_string();
                         continue;
                     }
-
                     out.push(byte);
                 }
                 State::StringEsc => {
@@ -448,6 +456,15 @@ mod tests {
         let text = "中文 ✓";
         assert_eq!(drawn(b"\x1b(0"), "\u{1b}(0");
         assert_eq!(drawn(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn a_terminator_at_the_payload_limit_is_not_counted_as_payload() {
+        let mut input = b"\x1b]".to_vec();
+        input.extend(std::iter::repeat(b'a').take(MAX_STRING_BYTES));
+        input.extend_from_slice(b"\x1b\\Z");
+        let out = CharsetFilter::default().translate(&input).into_owned();
+        assert_eq!(out, input, "the 7-bit ST at the limit was miscounted");
     }
 
     #[test]

@@ -651,6 +651,7 @@ pub fn challenge_dialog(
         Challenge::Passphrase { key, .. } => t!("Passphrase for {0}", key.display()),
         Challenge::KeyboardInteractive { host, .. } => t!("Two-factor authentication - {0}", host),
         Challenge::HostKey(_) => t!("Host key").to_string(),
+        Challenge::HostKeyNotSaved { .. } => t!("Host key could not be saved").to_string(),
     };
     let (_, _, bad, _) = theme::tones(ui);
     egui::Window::new(title)
@@ -716,6 +717,18 @@ pub fn challenge_dialog(
                     }
                 }
                 Challenge::HostKey(_) => {}
+                Challenge::HostKeyNotSaved { host, port } => {
+                    ui.label(
+                        t!(
+                            "The host key for {0} was accepted for this connection only. The known-hosts file could not be written, so the next connection will ask again.",
+                            if *port == 22 {
+                                host.clone()
+                            } else {
+                                format!("{host}:{port}")
+                            }
+                        ),
+                    );
+                }
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -734,10 +747,13 @@ pub fn challenge_dialog(
                         Challenge::KeyboardInteractive { .. } => {
                             Reply::Responses(buffer.responses.clone())
                         }
+                        Challenge::HostKeyNotSaved { .. } => Reply::Cancel,
                         _ => Reply::Secret(buffer.secret.clone()),
                     });
                 }
-                if ui.button(tl!("Cancel")).clicked() {
+                if !matches!(challenge, Challenge::HostKeyNotSaved { .. })
+                    && ui.button(tl!("Cancel")).clicked()
+                {
                     answer = Some(Reply::Cancel);
                 }
             });
@@ -920,6 +936,7 @@ pub fn settings_dialog(
     config: &mut Config,
     open: &mut bool,
     encrypted: bool,
+    encryption_manageable: bool,
     security: &mut bool,
     // Set when the lock password dialog should open.
     lock_prompt: &mut bool,
@@ -963,7 +980,16 @@ pub fn settings_dialog(
                 .auto_shrink([false, false])
                 .show(ui, |ui| match page {
                     1 => {
-                        changed |= config_page(ui, config, encrypted, security, lock_prompt, muted, warn);
+                        changed |= config_page(
+                            ui,
+                            config,
+                            encrypted,
+                            encryption_manageable,
+                            security,
+                            lock_prompt,
+                            muted,
+                            warn,
+                        );
                     }
                     2 => {
                         theme::section(ui, tl!("Keyboard shortcuts"));
@@ -1164,6 +1190,7 @@ fn config_page(
     ui: &mut Ui,
     config: &mut Config,
     encrypted: bool,
+    encryption_manageable: bool,
     security: &mut bool,
     lock_prompt: &mut bool,
     muted: egui::Color32,
@@ -1520,7 +1547,14 @@ fn config_page(
     } else {
         t!("Session file is not encrypted")
     });
-    if ui.button(tl!("Manage encryption and password")).clicked() {
+    if ui
+        .add_enabled(
+            encryption_manageable,
+            egui::Button::new(tl!("Manage encryption and password")),
+        )
+        .on_disabled_hover_text(tl!("This window is read-only"))
+        .clicked()
+    {
         *security = true;
     }
     if config.store_passwords && !encrypted {
@@ -2024,6 +2058,7 @@ mod tests {
                         &mut config,
                         &mut open,
                         false,
+                        true,
                         &mut security,
                         &mut lock_prompt,
                     );
@@ -2076,6 +2111,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
+                        true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2091,6 +2127,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
+                        true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2106,6 +2143,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
+                        true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2123,6 +2161,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
+                        true,
                 &mut security,
                 &mut lock_prompt,
             );

@@ -20,6 +20,7 @@ use crate::startup::Args;
 
 const MAX_REQUEST: usize = 64 * 1024;
 const ACK: u8 = 1;
+const PROTOCOL: u8 = 1;
 
 /// The owner's listening socket.
 pub struct Server {
@@ -93,7 +94,7 @@ fn start_at(path: &Path) -> Result<Server> {
         let _ = std::fs::remove_file(&temp);
         return Err(err).with_context(|| format!("installing launch socket {}", path.display()));
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(64);
     let ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     let thread_ctx = ctx.clone();
     std::thread::Builder::new()
@@ -109,8 +110,10 @@ fn start_at(path: &Path) -> Result<Server> {
                 let Some(args) = read_request(&mut stream) else {
                     continue;
                 };
-                if tx.send(args).is_err() {
-                    break;
+                // A full queue means the owner is not draining. Do not ACK a
+                // request that will never be processed.
+                if tx.try_send(args).is_err() {
+                    continue;
                 }
                 if let Some(ctx) = thread_ctx
                     .lock()
@@ -156,6 +159,9 @@ fn forward_at(path: &Path, args: &Args) -> Result<()> {
             }
         }
     };
+    if !peer_is_current_user(&stream) {
+        bail!("the launch socket belongs to another user");
+    }
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     // The payload can contain a password. Keep the bytes zeroized once sent.
@@ -165,6 +171,7 @@ fn forward_at(path: &Path, args: &Args) -> Result<()> {
     if payload.len() > MAX_REQUEST {
         bail!("launch request is too large");
     }
+    stream.write_all(&[PROTOCOL])?;
     stream.write_all(&(payload.len() as u32).to_be_bytes())?;
     stream.write_all(&payload)?;
     let mut ack = [0u8; 1];
@@ -176,6 +183,11 @@ fn forward_at(path: &Path, args: &Args) -> Result<()> {
 }
 
 fn read_request(stream: &mut UnixStream) -> Option<Args> {
+    let mut version = [0u8; 1];
+    stream.read_exact(&mut version).ok()?;
+    if version[0] != PROTOCOL {
+        return None;
+    }
     let mut length = [0u8; 4];
     stream.read_exact(&mut length).ok()?;
     let length = u32::from_be_bytes(length) as usize;
@@ -209,9 +221,36 @@ fn peer_is_current_user(stream: &UnixStream) -> bool {
     cred.uid == unsafe { libc::getuid() }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn peer_is_current_user(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut uid = 0;
+    let mut gid = 0;
+    // SAFETY: the descriptor is valid and both pointers refer to initialized
+    // integers for the duration of the call.
+    let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 };
+    ok && uid == unsafe { libc::geteuid() }
+}
+
+/// No portable kernel credential check on this Unix. Refusing is the safe
+/// choice: the request can carry a password, and a socket path alone is not
+/// proof of the peer's identity.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 fn peer_is_current_user(_stream: &UnixStream) -> bool {
-    true
+    false
 }
 
 #[cfg(test)]

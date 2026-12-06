@@ -506,6 +506,8 @@ pub struct Emulator {
     pub scroll_offset: usize,
     /// Set when the server asked us to resize (xterm `CSI 8 ; r ; c t`).
     pub pending_resize: Option<(u16, u16)>,
+    /// Actual rendered cell pixels, for `CSI 16 t`.
+    cell_px: (u16, u16),
     /// Text the remote app copied via OSC 52.
     pub clipboard_request: Option<String>,
     /// The shell's working directory, last reported via `OSC 7` / `OSC 9 ; 9`.
@@ -570,6 +572,7 @@ impl Emulator {
             title: String::new(),
             scroll_offset: 0,
             pending_resize: None,
+            cell_px: (8, 16),
             clipboard_request: None,
             cwd: None,
             cwd_tick: 0,
@@ -592,6 +595,11 @@ impl Emulator {
         self.parser.screen().size()
     }
 
+    /// How many times the alternate screen was entered or left.
+    pub fn alternate_generation(&self) -> u64 {
+        self.parser.screen().alternate_generation()
+    }
+
     /// Feed server output. `responses` must be written back to the channel.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         if bytes.is_empty() {
@@ -612,7 +620,7 @@ impl Emulator {
             self.version += 1;
             return Vec::new();
         }
-        let cell = (8u16, 16u16);
+        let cell = self.cell_px;
         let palette = self.effective_rgb();
         let mut out = Vec::new();
         for q in queries {
@@ -726,6 +734,11 @@ impl Emulator {
         self.version += 1;
     }
 
+    /// Tell the emulator the size of a cell on screen, for `CSI 16 t`.
+    pub fn set_cell_pixels(&mut self, width: u16, height: u16) {
+        self.cell_px = (width.max(1), height.max(1));
+    }
+
     /// The palette the app is configured with. Server overrides start over.
     pub fn set_palette_colors(&mut self, foreground: [u8; 3], background: [u8; 3]) {
         self.base = PaletteRgb {
@@ -809,7 +822,7 @@ impl Emulator {
         // depth is found by asking for more than could ever be there.
         let saved = self.scroll_offset;
         self.parser.screen_mut().set_scrollback(usize::MAX);
-        let max = self.parser.screen().scrollback();
+        let depth = self.parser.screen().scrollback();
         let mut hits = Vec::new();
         // Each scroll offset only brings *one* new line into view - the one at
         // the top - so walking the history by its top row reads the whole
@@ -817,7 +830,7 @@ impl Emulator {
         // the difference between a search over a 50 000 line scrollback costing
         // 50 000 reads and costing 50 000 x 40 of them, and it is also why no
         // row can be counted twice: every physical line is visited once.
-        let scan = |line: String, offset: usize, row: u16, hits: &mut Vec<SearchHit>| {
+        let scan = |line: String, offset: usize, row: u16, absolute: usize, hits: &mut Vec<SearchHit>| {
             if line.is_empty() {
                 return;
             }
@@ -825,6 +838,7 @@ impl Emulator {
             for (col, _) in lowered.match_indices(&needle) {
                 hits.push(SearchHit {
                     scrollback: offset,
+                    absolute,
                     row,
                     col: col.min(cols.saturating_sub(1) as usize) as u16,
                     len: needle.chars().count().min(cols as usize) as u16,
@@ -837,18 +851,18 @@ impl Emulator {
         // search it will never show the end of runs. A screenful of hits is
         // already more than a person walks through; the newest ones are the
         // ones being looked for.
-        let max = max.min(SEARCH_DEPTH);
+        let max = depth.min(SEARCH_DEPTH);
         // Deepest first, so the hits come out oldest first and get reversed
         // below; the newest match is where the user's eye already is.
         for offset in (1..=max).rev() {
             self.parser.screen_mut().set_scrollback(offset);
             let line = self.row_text(0, cols);
-            scan(line, offset, 0, &mut hits);
+            scan(line, offset, 0, depth.saturating_sub(offset), &mut hits);
         }
         self.parser.screen_mut().set_scrollback(0);
         for row in 0..rows {
             let line = self.row_text(row, cols);
-            scan(line, 0, row, &mut hits);
+            scan(line, 0, row, depth + usize::from(row), &mut hits);
         }
         // Leave the screen where the user had it.
         self.parser.screen_mut().set_scrollback(saved);
@@ -1238,6 +1252,9 @@ impl Emulator {
 pub struct SearchHit {
     /// How far into the scrollback the row is; 0 is the live screen.
     pub scrollback: usize,
+    /// Distance from the top of the retained buffer. It stays stable when new
+    /// output scrolls old lines upward, unlike `scrollback`.
+    pub absolute: usize,
     /// Where the match sits once the screen is scrolled to `scrollback`.
     ///
     /// A hit in the history is found by reading the top row at that offset, so
@@ -1897,6 +1914,114 @@ mod tests {
         let reply = emu.feed(b"\x1b[c\x1b[5n\x1b[>c");
         assert!(reply.contains(&b'c'));
         assert!(reply.windows(4).any(|w| w == b"\x1b[0n"));
+    }
+
+    #[test]
+    fn alternate_screen_generation_counts_enter_and_leave_in_one_feed() {
+        let mut emu = Emulator::new(24, 80, 0);
+        let before = emu.alternate_generation();
+        emu.feed(b"\x1b[?1049h\x1b[?1049l");
+        assert!(!emu.screen().alternate_screen());
+        assert_eq!(
+            emu.alternate_generation(),
+            before + 2,
+            "a quick enter/leave was invisible to the UI"
+        );
+    }
+
+    #[test]
+    fn osc8_rejects_a_target_at_the_parameter_limit() {
+        let mut emu = Emulator::new(24, 80, 0);
+        // 12 semicolon fields beyond `8;params` are still inside vte's
+        // 16-slot array and must survive byte-for-byte.
+        let valid = format!("https://example.com/{}", vec!["a"; 12].join(";"));
+        emu.feed(format!("\x1b]8;;{valid}\x1b\\x").as_bytes());
+        assert_eq!(emu.screen().hyperlink_at(0, 0), Some(valid.as_str()));
+
+        let mut emu = Emulator::new(24, 80, 0);
+        let overflow = format!("https://example.com/{}", vec!["a"; 14].join(";"));
+        emu.feed(format!("\x1b]8;;{overflow}\x1b\\x").as_bytes());
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 0),
+            None,
+            "a target truncated by vte's parameter array was clickable"
+        );
+    }
+
+    #[test]
+    fn osc8_wide_characters_link_both_halves_and_a_repaint_clears_the_second() {
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.feed(b"\x1b]8;;https://example.com\x1b\\\xe4\xb8\xad\x1b]8;;\x1b\\");
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 0),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 1),
+            Some("https://example.com"),
+            "the continuation cell was not linked"
+        );
+
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.feed(b"\x1b]8;;https://example.com\x1b\\\xe4\xb8\xad\x1b]8;;\x1b\\");
+        emu.feed(b"\r\x1b]8;;https://example.com/x\x1b\\x\x1b]8;;\x1b\\");
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 0),
+            Some("https://example.com/x")
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 1),
+            None,
+            "the leftover half of the wide character kept a link"
+        );
+    }
+
+    #[test]
+    fn osc8_target_table_has_a_total_byte_budget() {
+        let mut emu = Emulator::new(24, 80, 0);
+        let long = "a".repeat(4000);
+        for index in 0..67 {
+            let uri = format!("https://example.com/{index}/{long}");
+            emu.feed(format!("\x1b]8;;{uri}\x1b\\x").as_bytes());
+        }
+        emu.feed(b"\x1b]8;;\x1b\\");
+        assert!(
+            emu.screen().hyperlink_at(0, 63).is_some(),
+            "the table filled too early"
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 65),
+            None,
+            "an over-budget target was still clickable"
+        );
+    }
+
+    #[test]
+    fn osc8_hyperlinks_follow_the_text_and_end_with_an_empty_uri() {
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.feed(
+            b"\x1b]8;;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\after",
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 0),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 3),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(
+            emu.screen().hyperlink_at(0, 4),
+            None,
+            "the empty OSC 8 URI did not end the link"
+        );
+    }
+
+    #[test]
+    fn csi_16_reports_the_actual_cell_pixels() {
+        let mut emu = Emulator::new(24, 80, 0);
+        emu.set_cell_pixels(7, 13);
+        assert_eq!(emu.feed(b"\x1b[16t"), b"\x1b[6;13;7t");
     }
 
     #[test]

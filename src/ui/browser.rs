@@ -196,7 +196,7 @@ enum Loaded {
         /// Which request this answers. Path equality alone lets two refreshes
         /// of the same folder land out of order.
         generation: u64,
-        result: Result<Vec<Entry>, String>,
+        result: Result<(Vec<Entry>, bool), String>,
     },
     /// A local folder read on a worker thread.
     ///
@@ -371,6 +371,8 @@ pub struct Browser {
     anchor_local: Option<usize>,
     pub loading: bool,
     pub error: Option<String>,
+    /// The listing hit the client-side entry cap, so it is not complete.
+    pub truncated: bool,
     pub filter: String,
     pub path_buffer: String,
     /// Local text of the local pane path box.
@@ -552,6 +554,7 @@ impl Browser {
             anchor_local: None,
             loading: false,
             error: None,
+            truncated: false,
             filter: String::new(),
             path_buffer: String::new(),
             local_buffer: String::new(),
@@ -699,6 +702,7 @@ impl Browser {
         self.entries.clear();
         self.remote_rows = None;
         self.error = None;
+        self.truncated = false;
         self.selected.clear();
         self.anchor = None;
         let tx = self.tx.clone();
@@ -711,18 +715,18 @@ impl Browser {
                 let resolved = sftp::canonicalize(&sftp, &path)
                     .await
                     .unwrap_or(path.clone());
-                sftp::list(&sftp, &resolved)
+                sftp::list_with_status(&sftp, &resolved)
                     .await
-                    .map(|entries| (resolved, entries))
+                    .map(|(entries, truncated)| (resolved, entries, truncated))
                     .map_err(|e| format!("{e:#}"))
             }
             .await;
             let _ = tx.send(match result {
-                Ok((resolved, entries)) => Loaded::Remote {
+                Ok((resolved, entries, truncated)) => Loaded::Remote {
                     requested: asked,
                     path: resolved,
                     generation,
-                    result: Ok(entries),
+                    result: Ok((entries, truncated)),
                 },
                 Err(err) => Loaded::Remote {
                     requested: asked,
@@ -928,6 +932,7 @@ impl Browser {
         self.booted = false;
         self.entries.clear();
         self.remote_rows = None;
+        self.truncated = false;
         self.selected.clear();
         self.anchor = None;
         self.saving = None;
@@ -1042,10 +1047,11 @@ impl Browser {
                     }
                     self.loading = false;
                     match result {
-                        Ok(entries) => {
+                        Ok((entries, truncated)) => {
                             self.path = path.clone();
                             self.path_buffer = path;
                             self.entries = entries;
+                            self.truncated = truncated;
                             // The loading frame cached an empty row list
                             // under the same generation. Drop it when the
                             // answer lands or the table stays blank.
@@ -1065,6 +1071,7 @@ impl Browser {
                             // already answered.
                             self.entries.clear();
                             self.remote_rows = None;
+                            self.truncated = false;
                             self.selected.clear();
                             self.anchor = None;
                             self.error = Some(err.clone());
@@ -1707,6 +1714,15 @@ impl Browser {
             let text = error.clone();
             let (_, _, bad, _) = theme::tones(ui);
             ui.label(RichText::new(text).size(11.5).color(bad));
+        } else if self.truncated && !self.loading {
+            let (_, warn, _, _) = theme::tones(ui);
+            ui.label(
+                RichText::new(t!(
+                    "This folder has more entries than the browser can show; only part of it is listed."
+                ))
+                .size(11.5)
+                .color(warn),
+            );
         }
         // Drawn before the panes so the lists get whatever height is left.
         self.transfer_bar(ui);
@@ -3857,7 +3873,7 @@ mod tests {
                 requested: "/".into(),
                 path: "/".into(),
                 generation: 7,
-                result: Ok(vec![folder("zulu")]),
+                result: Ok((vec![folder("zulu")], false)),
             })
             .unwrap();
         browser.poll();
@@ -4411,7 +4427,7 @@ mod tests {
             requested: "/var/www".into(),
             path: "/srv/www".into(),
             generation: 0,
-            result: Ok(vec![folder("inside")]),
+            result: Ok((vec![folder("inside")], false)),
         })
         .unwrap();
         browser.poll();
@@ -4484,7 +4500,7 @@ mod tests {
             requested: "/old".into(),
             path: "/old".into(),
             generation: 0,
-            result: Ok(vec![folder("from-old")]),
+            result: Ok((vec![folder("from-old")], false)),
         })
         .unwrap();
         browser.poll();
@@ -4500,7 +4516,7 @@ mod tests {
             requested: "/new".into(),
             path: "/new".into(),
             generation: 0,
-            result: Ok(vec![folder("from-new")]),
+            result: Ok((vec![folder("from-new")], false)),
         })
         .unwrap();
         browser.poll();

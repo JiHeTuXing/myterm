@@ -17,6 +17,7 @@ use crate::startup::Args;
 
 const MAX_REQUEST: usize = 64 * 1024;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+const PROTOCOL: u8 = 1;
 
 pub enum Launch {
     Forwarded,
@@ -64,6 +65,12 @@ impl Instance {
                 Err(err) if err.raw_os_error() == Some(5) => {
                     match ClientOptions::new().open(name) {
                         Ok(client) => {
+                            if !server_is_current_user(&client) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "the launch pipe belongs to another user",
+                                ));
+                            }
                             allow_foreground(&client);
                             runtime.block_on(async {
                                 tokio::time::timeout(HANDOFF_TIMEOUT, forward(client, args)).await?
@@ -159,6 +166,7 @@ async fn forward(mut client: NamedPipeClient, args: &Args) -> io::Result<()> {
     if payload.len() > MAX_REQUEST {
         return Err(invalid_request());
     }
+    client.write_u8(PROTOCOL).await?;
     client.write_u32(payload.len() as u32).await?;
     client.write_all(&payload).await?;
     if client.read_u8().await? != 1 {
@@ -195,6 +203,9 @@ async fn listen(
         let repaint = repaint.clone();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(HANDOFF_TIMEOUT, async {
+                if client.read_u8().await? != PROTOCOL {
+                    return Err(invalid_request());
+                }
                 let len = client.read_u32().await? as usize;
                 if len == 0 || len > MAX_REQUEST {
                     return Err(invalid_request());
@@ -223,9 +234,37 @@ async fn listen(
 /// the user. A pipe held by another account must not be able to open a tab
 /// with attacker-chosen credentials.
 fn peer_is_current_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+    // SAFETY: the pipe handle is valid for this call.
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+            return false;
+        }
+        process_is_current_user(pid)
+    }
+}
+
+/// Verify the other end before sending a launch request that can carry a
+/// password. The server already verifies the client; this closes the reverse
+/// direction for a pre-created pipe.
+fn server_is_current_user(client: &NamedPipeClient) -> bool {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    // SAFETY: the client handle is valid for this call.
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) == 0 || pid == 0 {
+            return false;
+        }
+        process_is_current_user(pid)
+    }
+}
+
+fn process_is_current_user(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -239,10 +278,6 @@ fn peer_is_current_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
     };
     // SAFETY: every handle is checked before use and closed exactly once.
     unsafe {
-        let mut pid = 0u32;
-        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
-            return false;
-        }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return false;

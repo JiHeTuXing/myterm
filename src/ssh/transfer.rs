@@ -641,7 +641,7 @@ async fn upload_file(
     }
     let meta = tokio::fs::metadata(local).await?;
     let mut file = tokio::fs::File::open(local).await?;
-    let target = sftp::stat(sftp, remote).await.ok();
+    let target = sftp::lstat_opt(sftp, remote).await?;
     if let Some(target) = &target {
         if target.kind != sftp::Kind::File {
             bail!("refusing to replace a non-regular file at {remote}");
@@ -790,7 +790,12 @@ async fn pull_tree(
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let (entries, truncated) = sftp::list_with_status(sftp, remote).await?;
+    let (entries, truncated) = sftp::list_with_status_cancellable(
+        sftp,
+        remote,
+        Some(cancel.as_ref()),
+    )
+    .await?;
     if truncated {
         bail!("remote folder has more than 10,000 entries; copy aborted");
     }

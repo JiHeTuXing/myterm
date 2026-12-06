@@ -13,8 +13,12 @@ pub struct Cell {
     contents: [u8; CONTENT_BYTES],
     len: u8,
     attrs: crate::attrs::Attrs,
+    /// Index into [`Screen::links`](crate::Screen); zero means no link.
+    hyperlink: u32,
 }
-const _: () = assert!(std::mem::size_of::<Cell>() == 32);
+// Keep the scrollback byte budget predictable. The link itself lives in a
+// per-screen table, not in every cell.
+const _: () = assert!(std::mem::size_of::<Cell>() <= 40);
 
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
@@ -22,6 +26,9 @@ impl PartialEq<Self> for Cell {
             return false;
         }
         if self.attrs != other.attrs {
+            return false;
+        }
+        if self.hyperlink != other.hyperlink {
             return false;
         }
         let len = self.len();
@@ -35,6 +42,7 @@ impl Cell {
             contents: Default::default(),
             len: 0,
             attrs: crate::attrs::Attrs::default(),
+            hyperlink: 0,
         }
     }
 
@@ -43,6 +51,7 @@ impl Cell {
     }
 
     pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {
+        self.hyperlink = 0;
         self.len = 0;
         self.append_char(0, c);
         // strings in this context should always be an arbitrary character
@@ -76,6 +85,15 @@ impl Cell {
     pub(crate) fn clear(&mut self, attrs: crate::attrs::Attrs) {
         self.len = 0;
         self.attrs = attrs;
+        self.hyperlink = 0;
+    }
+
+    pub(crate) fn set_hyperlink(&mut self, hyperlink: u32) {
+        self.hyperlink = hyperlink;
+    }
+
+    pub(crate) fn hyperlink(&self) -> u32 {
+        self.hyperlink
     }
 
     /// Returns the text contents of the cell.

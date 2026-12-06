@@ -53,12 +53,12 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.10.16](https://github.com/JiHeTuXing/myterm/releases)
+最新版本：[v0.11.0](https://github.com/JiHeTuXing/myterm/releases)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.16_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.16_amd64.deb` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.11.0_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.11.0_amd64.deb` |
 | Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases) | 解压后运行 `myterm.exe` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。
@@ -66,6 +66,16 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 每个压缩包都包含图形客户端 `myterm`、`LICENSE`、`README.md` 和使用文档。Release 资产页提供每个文件的 SHA-256 摘要。
 
 Linux 版本面向 glibc 2.28 及以上环境，银河麒麟 V10（glibc 2.30）和统信 UOS 可以直接安装。
+
+## v0.11.0 更新
+
+- 会话 vault 升级到格式 v2；0.10.16 及更早版本无法读取，升级/降级前请同时备份三个数据文件。
+- 解锁、启用加密和修改密码的密钥派生移到后台线程，界面在等待期间冻结表单并显示进度；写入协调器会拦住改密期间产生的旧格式快照。
+- Unix 单实例转交增加协议版本、对端身份校验和有界队列，拒绝转交使用退出码 3；Windows 命名管道同时校验两端用户。
+- 只读窗口不再写会话、历史、布局或主机密钥；关闭最后一个可恢复标签会可靠地清空布局。
+- 远程命令执行增加总输出上限、打开/读取超时、并发槽和可回收的 CLOSE 清理。
+- SFTP 列目录限制单次读取条目数并在错误时关闭句柄；浏览器提示截断，递归操作继续拒绝不完整列表。
+- 终端支持 OSC 8 链接点击，`CSI 16 t` 按实际物理像素回复；搜索会随新输出刷新，避免命中位置过期。
 
 ## v0.5.0 更新
 
@@ -316,9 +326,9 @@ Release 构建会在 `target/release/` 生成四个程序。Windows 构建会尝
 
 启用后，启动时需要密码才能读取会话。选择“暂不解锁”后仍可使用软件，但新增会话仅保留在内存中，不会写入 `sessions.toml`，也不会再次提示设置密码；之后解锁会恢复文件中的原会话列表，临时会话不会自动合并保存，已打开的连接仍可继续使用。
 
-“保存密码”使用 Windows 凭据管理器、macOS 钥匙串或 Linux Secret Service，密码不写入 `config.toml`，凭据标识采用混淆及数据目录哈希处理。系统凭据库不可用时会提示错误，可继续手动输入密码。取消保存会删除系统凭据，后续启动恢复手动解锁。移动 `MYTERM_HOME` 后需重新保存自动解锁凭据。
+会话密码只用于派生密钥，不写入 `config.toml`；当前版本不提供系统凭据库自动解锁，启用加密后每次启动都需要手动输入。
 
-加密使用 PBKDF2-HMAC-SHA256（600,000 次迭代、随机盐）派生密钥及 AES-256-GCM，每次保存生成新的随机 nonce 并校验文件完整性。密码无法找回，请单独妥善保管；启用自动解锁意味着当前操作系统账户可以读取密码。下列示例仅适用于未加密文件：
+加密使用 PBKDF2-HMAC-SHA256（600,000 次迭代、随机盐）派生密钥及 AES-256-GCM，每次保存生成新的随机 nonce 并校验文件完整性。密码无法找回，请单独妥善保管。下列示例仅适用于未加密文件：
 
 ```toml
 [[session]]
@@ -410,11 +420,12 @@ cargo test --test live_server -- --ignored --nocapture --test-threads=1
 
 - 未启用会话文件加密时，`sessions.toml` 可能明文保存连接密码。可在设置中启用加密；共享机器上建议使用私钥、ssh-agent 或 Pageant，并关闭密码保存。
 - 启用加密后，`history.toml` 会用同一 vault 保护的独立随机密钥加密；vault 锁定时新历史只留在内存，不会写成明文。`window.toml` 不保存密码、启动脚本或启动命令。
-- 启用了会话加密后不要再降级到 0.10.14 之前的版本：旧版本不认识会话文件里的 history key，重新保存可能丢失该密钥。升级/降级前请成对备份 `sessions.toml`、`history.toml` 和 `config.toml`。
+- 0.11.0 起会话与加密历史使用 vault v2 格式。0.10.16 及更早版本会拒绝打开 v2 文件；升级/降级前请同时备份 `sessions.toml`、`history.toml` 和 `config.toml`，并关闭旧窗口后再启动新版本。只恢复其中一个文件可能造成密码或历史密钥不匹配。
+- Unix 单实例转交使用协议版本 1；升级后需要退出旧窗口再启动新版本，旧窗口不会接受新协议的转交请求。正常转交退出码为 0，拒绝为 3。
 - 首次连接会校验主机密钥；指纹变化时会阻断连接并要求确认。
 - 主机密钥会从应用数据目录和 `~/.ssh/known_hosts` 读取，新接受的密钥写入应用数据目录；支持 OpenSSH `|1|` 哈希主机名条目。
 - 文件传输使用 SFTP 子系统，服务器需要启用 SFTP 服务。
-- 反向工作区默认关闭，文件写入与本机执行分别授权。执行使用客户端当前用户的权限，工作目录不构成沙箱；仅向可信服务器启用执行权限。连接断开后取消运行中的任务，并清理共享服务。
+- 反向工作区默认关闭，文件写入与本机执行分别授权。执行使用客户端当前用户的权限，工作目录不构成沙箱；仅向可信服务器启用执行权限。连接断开后取消运行中的任务，并清理共享服务。Linux 内置 SFTP 在 `openat2` 可用时使用启动时固定的根目录描述符约束路径；旧内核回退到 canonicalize 后重新按名字操作。HTTP 文件接口也使用同一回退语义。两者都要求共享目录及其父目录由可信本机用户管理，不能抵御并发目录替换。
 - JumpServer 接入目前仅提供 Windows 配置适配。SSH/SFTP 已通过本地网关协议测试，真实资产权限、传输和审计仍需在实际部署中验证。
 - JumpServer Client 2.1.4 的接口通过进程参数传递临时令牌，本机有相应权限的进程可能读取；旧版配置会借用 XShell / WinSCP 图标槽位，卸载可恢复。
 - 窗口没有系统标题栏，由程序自己绘制标题、菜单和窗口按钮。拖动标题行移动窗口，四周边缘缩放；不提供系统窗口菜单（右键标题栏）和 Aero Snap 的拖拽吸附。

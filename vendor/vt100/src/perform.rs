@@ -207,6 +207,34 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
+            [b"8", _params, rest @ ..] => {
+                // OSC 8 ends when the URI is empty. Semicolons inside the
+                // URI were split by vte, so join the remaining fields back.
+                // vte has a fixed-size parameter array; a target that used
+                // more fields than it can represent is rejected rather than
+                // turned into a different, possibly clickable, URL.
+                // Two parameters were already consumed (`8`, link params).
+                // vte's fixed array holds 16 total, so 14 remaining fields is
+                // the boundary at which later fields may have been dropped.
+                // Reject the ambiguous target rather than click a truncated
+                // URL.
+                if rest.len() >= 14 {
+                    self.screen.set_hyperlink(None);
+                    return;
+                }
+                let mut uri = Vec::new();
+                for (index, part) in rest.iter().enumerate() {
+                    if index > 0 {
+                        uri.push(b';');
+                    }
+                    uri.extend_from_slice(part);
+                }
+                match std::str::from_utf8(&uri) {
+                    Ok("") => self.screen.set_hyperlink(None),
+                    Ok(uri) => self.screen.set_hyperlink(Some(uri)),
+                    Err(_) => self.screen.set_hyperlink(None),
+                }
+            }
             [b"52", ty, data] => {
                 match (
                     ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)),

@@ -1,6 +1,6 @@
 [package]
 name = "myterm"
-version = "0.10.16"
+version = "0.11.0"
 edition = "2021"
 description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
 
@@ -106,6 +106,7 @@ codegen-units = 16
 # not reach EGL there (see vendor/README.md). One line is changed in a vendored
 # copy; everything else comes from crates.io.
 [patch.crates-io]
+russh-sftp = { path = "vendor/russh-sftp" }
 eframe = { path = "vendor/eframe" }
 egui-winit = { path = "vendor/egui-winit" }
 # winit caches `_NET_WM_STATE`, the inner size and the inner position. Without

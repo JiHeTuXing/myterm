@@ -5,6 +5,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File as LocalFile, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +35,10 @@ use russh_sftp::protocol::{
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_LOG: usize = 1024 * 1024;
+/// A directory listing is collected before the first READDIR reply. Keep one
+/// authenticated client from turning a huge directory into unbounded server
+/// memory; the client's browser caps at 10,000 visible entries anyway.
+const MAX_DIR_ENTRIES: usize = 25_000;
 
 /// Runtime credentials. Intentionally not Debug/Serialize or persisted.
 #[derive(Clone)]
@@ -86,6 +96,10 @@ pub(crate) async fn start_sftp_service(root: PathBuf, writable: bool) -> Result<
         ..Default::default()
     });
     let token = uuid::Uuid::new_v4().to_string();
+    // Pin the authorized directory once. Each SFTP subsystem must use this
+    // descriptor, not reopen the path after a rename.
+    #[cfg(target_os = "linux")]
+    let root_fd: Option<OwnedFd> = LocalFile::open(&root).ok().map(Into::into);
     let limit = Arc::new(tokio::sync::Semaphore::new(16));
     let (stop, mut stopped) = watch::channel(false);
     let session_token = token.clone();
@@ -103,9 +117,24 @@ pub(crate) async fn start_sftp_service(root: PathBuf, writable: bool) -> Result<
                     let config = config.clone();
                     let root = root.clone();
                     let token = session_token.clone();
+                    #[cfg(target_os = "linux")]
+                    let root_fd = match &root_fd {
+                        Some(fd) => match fd.try_clone() {
+                            Ok(fd) => Some(fd),
+                            Err(err) => {
+                                log::warn!("cannot pin the workspace root: {err}");
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Ok(session) = server::run_stream(config, socket, SftpSession::new(root, writable, token)).await {
+                        #[cfg(target_os = "linux")]
+                        let session = SftpSession::new_with_root(root, writable, token, root_fd);
+                        #[cfg(not(target_os = "linux"))]
+                        let session = SftpSession::new(root, writable, token);
+                        if let Ok(session) = server::run_stream(config, socket, session).await {
                             let _ = session.await;
                         }
                     });
@@ -144,16 +173,40 @@ struct SftpSession {
     writable: bool,
     token: String,
     channels: Arc<tokio::sync::Mutex<HashMap<ChannelId, Channel<ServerMsg>>>>,
+    #[cfg(target_os = "linux")]
+    root_fd: Option<OwnedFd>,
 }
 
 impl SftpSession {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn new(root: PathBuf, writable: bool, token: String) -> Self {
+        Self::new_with_root(root, writable, token, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_with_root(
+        root: PathBuf,
+        writable: bool,
+        token: String,
+        root_fd: Option<OwnedFd>,
+    ) -> Self {
         Self {
             root,
             writable,
             token,
             channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            root_fd,
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new_with_root(
+        root: PathBuf,
+        writable: bool,
+        token: String,
+        _root_fd: Option<()>,
+    ) -> Self {
+        Self::new(root, writable, token)
     }
 }
 
@@ -207,11 +260,15 @@ impl server::Handler for SftpSession {
             return Ok(());
         };
         session.channel_success(channel.id())?;
-        russh_sftp::server::run(
-            channel.into_stream(),
-            LocalSftp::new(self.root.clone(), self.writable),
-        )
-        .await;
+        #[cfg(target_os = "linux")]
+        let local = LocalSftp::new_with_root(
+            self.root.clone(),
+            self.writable,
+            self.root_fd.as_ref().and_then(|fd| fd.try_clone().ok()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let local = LocalSftp::new(self.root.clone(), self.writable);
+        russh_sftp::server::run(channel.into_stream(), local).await;
         Ok(())
     }
 }
@@ -226,11 +283,85 @@ struct LocalSftp {
     next: u64,
     files: HashMap<String, LocalFile>,
     dirs: HashMap<String, VecDeque<SftpFile>>,
+    /// A handle to the shared root. Linux operations resolve every component
+    /// through `openat2(RESOLVE_BENEATH)` and then use `*at` calls, so a
+    /// directory swapped after a check cannot move the operation outside it.
+    #[cfg(target_os = "linux")]
+    root_fd: Option<OwnedFd>,
+    /// Whether this kernel accepts `openat2`. Probed once: a container that
+    /// blocks the syscall falls back to the older path checks instead of
+    /// failing every workspace operation.
+    #[cfg(target_os = "linux")]
+    use_beneath: bool,
+    /// Set when the capability probe failed for a reason other than ENOSYS.
+    /// The old resolver must not silently turn a resource or permission
+    /// failure into a weaker path check.
+    #[cfg(target_os = "linux")]
+    beneath_failure: Option<StatusCode>,
 }
 
 impl LocalSftp {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn new(root: PathBuf, writable: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        return Self::new_with_root(root, writable, None);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let root_canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            Self {
+                root,
+                root_canonical,
+                writable,
+                next: 1,
+                files: HashMap::new(),
+                dirs: HashMap::new(),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_with_root(root: PathBuf, writable: bool, provided_fd: Option<OwnedFd>) -> Self {
         let root_canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let (root_fd, root_error): (Option<OwnedFd>, Option<StatusCode>) =
+            match provided_fd {
+                Some(fd) => (Some(fd), None),
+                None => match LocalFile::open(&root) {
+                    Ok(file) => (Some(file.into()), None),
+                    Err(err) => (None, Some(io_status(&err))),
+                },
+            };
+        #[cfg(target_os = "linux")]
+        let (use_beneath, beneath_failure) = match root_fd.as_ref() {
+            Some(fd) => {
+                let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+                how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+                how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+                // SAFETY: the descriptor and `open_how` live for the call.
+                let raw = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat2,
+                        fd.as_raw_fd(),
+                        c".".as_ptr(),
+                        &how,
+                        std::mem::size_of::<libc::open_how>(),
+                    )
+                };
+                if raw >= 0 {
+                    // The probe only needs to know whether the call works;
+                    // close the descriptor it returned.
+                    drop(unsafe { OwnedFd::from_raw_fd(raw as i32) });
+                    (true, None)
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOSYS) {
+                        (false, None)
+                    } else {
+                        (false, Some(io_status(&err)))
+                    }
+                }
+            }
+            None => (false, root_error),
+        };
         Self {
             root,
             root_canonical,
@@ -238,12 +369,311 @@ impl LocalSftp {
             next: 1,
             files: HashMap::new(),
             dirs: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            root_fd,
+            #[cfg(target_os = "linux")]
+            use_beneath,
+            #[cfg(target_os = "linux")]
+            beneath_failure,
         }
     }
     fn handle(&mut self) -> String {
         let value = format!("h{}", self.next);
         self.next += 1;
         value
+    }
+
+    /// Map an OS failure onto the SFTP status the client can act on.
+    /// Collapsing everything to NoSuchFile made an unreadable path look like
+    /// a missing one, and a recursive upload could overwrite the wrong thing.
+    fn status(err: &std::io::Error) -> StatusCode {
+        io_status(err)
+    }
+
+    /// Collect one directory into a handle, with the same ceiling on every
+    /// platform. The SendPage machinery releases 64 at a time, but the whole
+    /// listing is held before the first reply.
+    fn collect_dir(path: PathBuf) -> Result<VecDeque<SftpFile>, StatusCode> {
+        let mut entries = VecDeque::new();
+        for entry in fs::read_dir(path).map_err(|err| Self::status(&err))? {
+            let entry = entry.map_err(|err| Self::status(&err))?;
+            if entries.len() >= MAX_DIR_ENTRIES {
+                return Err(StatusCode::Failure);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push_back(SftpFile::new(name, Self::attrs(&entry.path())?));
+        }
+        Ok(entries)
+    }
+
+    /// Root-relative path with `..`, backslashes and drive prefixes rejected.
+    #[cfg(target_os = "linux")]
+    fn relative(value: &str) -> Result<PathBuf, StatusCode> {
+        if value.contains(['\\', ':', '\0']) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        let mut out = PathBuf::new();
+        for part in Path::new(value).components() {
+            match part {
+                Component::Normal(name) => out.push(name),
+                Component::RootDir | Component::CurDir => {}
+                _ => return Err(StatusCode::PermissionDenied),
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn relative_with_trailing(value: &str) -> Result<PathBuf, StatusCode> {
+        let mut out = Self::relative(value)?;
+        if value != "/" && (value.ends_with('/') || value.ends_with("/.")) {
+            out.push(".");
+        }
+        Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn relative_leaf(value: &str) -> Result<PathBuf, StatusCode> {
+        if value == "/" || value.ends_with('/') || value.ends_with("/.") || value == "." {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let path = Self::relative(value)?;
+        if path.as_os_str().is_empty() {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(path)
+    }
+
+    /// Open a path below the root with `openat2`, which resolves the whole
+    /// path relative to the root descriptor and refuses `..` or an absolute
+    /// symlink that would leave it. Older kernels return ENOSYS; the caller
+    /// falls back to the canonicalize-based path.
+    #[cfg(target_os = "linux")]
+    fn open_beneath(
+        &self,
+        path: &Path,
+        flags: i32,
+        mode: u32,
+    ) -> std::io::Result<OwnedFd> {
+        let root = self.root_fd.as_ref().ok_or_else(|| {
+            std::io::Error::from_raw_os_error(libc::ENOSYS)
+        })?;
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // `open_how` is non-exhaustive, so zero it and fill the three fields
+        // this API defines.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (flags | libc::O_CLOEXEC) as u64;
+        how.mode = u64::from(mode);
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+        // SAFETY: the root descriptor, path pointer and `open_how` all live
+        // for the duration of the syscall, and the returned descriptor is
+        // owned by `OwnedFd` immediately.
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if raw < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
+        }
+    }
+
+    /// The parent directory descriptor and final name for an operation that
+    /// must not follow the last component.
+    #[cfg(target_os = "linux")]
+    fn parent_beneath(&self, path: &Path) -> Result<(OwnedFd, CString), StatusCode> {
+        let name = path.file_name().ok_or(StatusCode::PermissionDenied)?;
+        if path == Path::new("") || path == Path::new(".") {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let fd = self
+            .open_beneath(parent, libc::O_PATH | libc::O_DIRECTORY, 0)
+            .map_err(|err| Self::status(&err))?;
+        let name = CString::new(name.as_bytes()).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok((fd, name))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_path(fd: &OwnedFd, name: Option<&std::ffi::OsStr>) -> PathBuf {
+        let mut path = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        if let Some(name) = name {
+            path.push(name);
+        }
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_safe(
+        &self,
+        value: &str,
+        flags: russh_sftp::protocol::OpenFlags,
+        mode: u32,
+    ) -> Result<LocalFile, StatusCode> {
+        use russh_sftp::protocol::OpenFlags;
+        if !self.use_beneath {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            let path = self.path_follow(value)?;
+            let mut options = OpenOptions::from(flags);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(mode);
+            }
+            return options.open(path).map_err(|err| Self::status(&err));
+        }
+        let path = Self::relative_with_trailing(value)?;
+        let mut raw = 0;
+        if flags.contains(OpenFlags::READ) {
+            raw |= libc::O_RDONLY;
+        }
+        if flags.contains(OpenFlags::WRITE) {
+            raw |= if flags.contains(OpenFlags::READ) {
+                libc::O_RDWR
+            } else {
+                libc::O_WRONLY
+            };
+        }
+        if flags.contains(OpenFlags::APPEND) {
+            if !flags.contains(OpenFlags::WRITE) {
+                raw |= if flags.contains(OpenFlags::READ) {
+                    libc::O_RDWR
+                } else {
+                    libc::O_WRONLY
+                };
+            }
+            raw |= libc::O_APPEND;
+        }
+        if flags.contains(OpenFlags::CREATE) {
+            raw |= libc::O_CREAT;
+            if flags.contains(OpenFlags::EXCLUDE) {
+                raw |= libc::O_EXCL;
+            }
+        }
+        if flags.contains(OpenFlags::TRUNCATE) {
+            raw |= libc::O_TRUNC;
+        }
+        // Linux requires mode == 0 unless the call can create a file. Passing
+        // 0666 on an ordinary OPEN made every read or existing-file write fail
+        // with EINVAL.
+        let mode = if raw & libc::O_CREAT != 0 { mode } else { 0 };
+        match self.open_beneath(&path, raw, mode) {
+            Ok(fd) => Ok(LocalFile::from(fd)),
+            // Kernels before 5.6, or a container that blocks the syscall,
+            // keep the older canonicalize-and-check path. It is weaker under
+            // concurrent renames, but it is the same behaviour those systems
+            // had before; refusing every operation would be a regression.
+            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+                let path = self.path_follow(value)?;
+                let mut options = OpenOptions::from(flags);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(mode);
+                }
+                options.open(path).map_err(|err| Self::status(&err))
+            }
+            Err(err) => Err(Self::status(&err)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stat_safe(&self, value: &str, follow: bool) -> Result<std::fs::Metadata, StatusCode> {
+        if !self.use_beneath {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            // Follow must use the fully checked canonical path, not just the
+            // parent: `metadata(leaf)` would follow a final symlink outside
+            // the shared root.
+            let path = if follow {
+                self.path_follow(value)?
+            } else {
+                self.path_leaf_query(value)?
+            };
+            let metadata = if follow {
+                fs::metadata(path)
+            } else {
+                fs::symlink_metadata(path)
+            };
+            return metadata.map_err(|err| Self::status(&err));
+        }
+        let path = Self::relative_with_trailing(value)?;
+        if follow || path.as_os_str().is_empty() {
+            match self.open_beneath(&path, libc::O_PATH, 0) {
+                Ok(fd) => {
+                    return LocalFile::from(fd)
+                        .metadata()
+                        .map_err(|err| Self::status(&err));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+                    return fs::metadata(self.path_follow(value)?)
+                        .map_err(|err| Self::status(&err));
+                }
+                Err(err) => return Err(Self::status(&err)),
+            }
+        }
+        match self.parent_beneath(&path) {
+            Ok((parent, name)) => {
+                let name_os = std::ffi::OsStr::from_bytes(name.as_bytes());
+                fs::symlink_metadata(Self::proc_path(&parent, Some(name_os)))
+                    .map_err(|err| Self::status(&err))
+            }
+            Err(_) if path.as_os_str().is_empty() => {
+                fs::metadata(&self.root).map_err(|err| Self::status(&err))
+            }
+            Err(status) => Err(status),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_attrs_safe(&self, value: &str, attrs: &FileAttributes) -> Result<(), StatusCode> {
+        if attrs.size.is_none() && attrs.permissions.is_none() {
+            return Ok(());
+        }
+        if !self.use_beneath {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            return apply_attrs(&self.path_follow(value)?, attrs);
+        }
+        let path = Self::relative_with_trailing(value)?;
+        let flags = if attrs.size.is_some() {
+            libc::O_WRONLY
+        } else {
+            libc::O_RDONLY
+        };
+        let file = match self.open_beneath(&path, flags, 0) {
+            Ok(fd) => LocalFile::from(fd),
+            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+                return apply_attrs(&self.path_follow(value)?, attrs);
+            }
+            Err(err) => return Err(Self::status(&err)),
+        };
+        if let Some(size) = attrs.size {
+            file.set_len(size).map_err(|err| Self::status(&err))?;
+        }
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|err| Self::status(&err))?;
+        }
+        Ok(())
     }
     /// Build an unresolved path below the shared root.
     ///
@@ -283,10 +713,22 @@ impl LocalSftp {
     }
 
     /// The same leaf path, but the shared root itself is a valid query target.
+    ///
+    /// A trailing slash or `/.` is a directory requirement, so it follows the
+    /// final link: `lstat("dir-link/.")` describes the target directory, while
+    /// `lstat("dir-link")` still describes the link.
     fn path_leaf_query(&self, value: &str) -> Result<PathBuf, StatusCode> {
         let out = self.join_unresolved(value)?;
         if out == self.root {
             return Ok(self.root.clone());
+        }
+        if value.ends_with('/') || value.ends_with("/.") {
+            let resolved =
+                fs::canonicalize(&out).map_err(|err| Self::status(&err))?;
+            if !resolved.starts_with(&self.root_canonical) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            return Ok(resolved);
         }
         self.leaf_from_out(out)
     }
@@ -334,10 +776,26 @@ impl LocalSftp {
         }
         Ok(resolved)
     }
+    /// Follow a path with the old resolver, preserving a trailing directory
+    /// requirement. `canonicalize` drops `/` and `/.`, which made SETSTAT and
+    /// OPEN on `file/.` act on the file instead of failing with ENOTDIR.
+    fn path_follow(&self, value: &str) -> Result<PathBuf, StatusCode> {
+        let path = self.path(value)?;
+        if value != "/" && (value.ends_with('/') || value.ends_with("/.")) {
+            let is_dir = fs::metadata(&path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                return Err(StatusCode::NoSuchFile);
+            }
+        }
+        Ok(path)
+    }
+
     fn attrs(path: &Path) -> Result<FileAttributes, StatusCode> {
         fs::symlink_metadata(path)
             .map(|meta| FileAttributes::from(&meta))
-            .map_err(|_| StatusCode::NoSuchFile)
+            .map_err(|err| io_status(&err))
     }
     fn writable(&self) -> Result<(), StatusCode> {
         if self.writable {
@@ -348,19 +806,40 @@ impl LocalSftp {
     }
 }
 
+fn io_status(err: &std::io::Error) -> StatusCode {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+        std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        _ => {
+            #[cfg(unix)]
+            {
+                match err.raw_os_error() {
+                    Some(libc::ENOTDIR | libc::ELOOP) => StatusCode::NoSuchFile,
+                    Some(libc::EXDEV) => StatusCode::PermissionDenied,
+                    _ => StatusCode::Failure,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                StatusCode::Failure
+            }
+        }
+    }
+}
+
 fn apply_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusCode> {
     if let Some(size) = attrs.size {
         let file = OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|_| StatusCode::Failure)?;
-        file.set_len(size).map_err(|_| StatusCode::Failure)?;
+            .map_err(|err| io_status(&err))?;
+        file.set_len(size).map_err(|err| io_status(&err))?;
     }
     #[cfg(unix)]
     if let Some(mode) = attrs.permissions {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
-            .map_err(|_| StatusCode::Failure)?;
+            .map_err(|err| io_status(&err))?;
     }
     Ok(())
 }
@@ -376,7 +855,7 @@ impl russh_sftp::server::Handler for LocalSftp {
         id: u32,
         filename: String,
         flags: russh_sftp::protocol::OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
         if !self.writable {
             // A read-only mount accepts exactly a plain read. APPEND and
@@ -392,10 +871,42 @@ impl russh_sftp::server::Handler for LocalSftp {
         ) {
             // The workspace is writable, so these are allowed.
         }
-        let path = self.path(&filename)?;
-        let file: LocalFile = OpenOptions::from(flags)
-            .open(path)
-            .map_err(|_| StatusCode::NoSuchFile)?;
+        if !flags.intersects(
+            russh_sftp::protocol::OpenFlags::READ
+                | russh_sftp::protocol::OpenFlags::WRITE
+                | russh_sftp::protocol::OpenFlags::APPEND,
+        ) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if flags.intersects(
+            russh_sftp::protocol::OpenFlags::CREATE
+                | russh_sftp::protocol::OpenFlags::TRUNCATE,
+        ) && !flags.intersects(
+            russh_sftp::protocol::OpenFlags::WRITE
+                | russh_sftp::protocol::OpenFlags::APPEND,
+        ) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        #[cfg(target_os = "linux")]
+        let file: LocalFile = {
+            let mode = attrs.permissions.map(|mode| mode & 0o7777).unwrap_or(0o666);
+            self.open_safe(&filename, flags, mode)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let file: LocalFile = {
+            let path = self.path_follow(&filename)?;
+            let mut options = OpenOptions::from(flags);
+            #[cfg(unix)]
+            if let Some(mode) = attrs.permissions {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Apply the creation mode in the same open(2), not a later chmod
+                // that leaves a wider default-umask window.
+                options.mode(mode & 0o7777);
+            }
+            options
+                .open(path)
+                .map_err(|err| Self::status(&err))?
+        };
         let handle = self.handle();
         self.files.insert(handle.clone(), file);
         Ok(Handle { id, handle })
@@ -469,7 +980,10 @@ impl russh_sftp::server::Handler for LocalSftp {
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         self.writable()?;
-        apply_attrs(&self.path(&path)?, &attrs)?;
+        #[cfg(target_os = "linux")]
+        self.set_attrs_safe(&path, &attrs)?;
+        #[cfg(not(target_os = "linux"))]
+        apply_attrs(&self.path_follow(&path)?, &attrs)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -496,13 +1010,24 @@ impl russh_sftp::server::Handler for LocalSftp {
         })
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
-        let path = self.path(&path)?;
-        let mut entries = VecDeque::new();
-        for entry in fs::read_dir(path).map_err(|_| StatusCode::NoSuchFile)? {
-            let entry = entry.map_err(|_| StatusCode::Failure)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            entries.push_back(SftpFile::new(name, Self::attrs(&entry.path())?));
-        }
+        #[cfg(target_os = "linux")]
+        let entries = if self.use_beneath {
+            // The directory descriptor pins the inode. `/proc/self/fd/N`
+            // resolves to that same inode, so a rename of the original path
+            // cannot redirect the listing after the check.
+            let relative = Self::relative(&path)?;
+            let fd = self
+                .open_beneath(&relative, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+                .map_err(|err| Self::status(&err))?;
+            Self::collect_dir(Self::proc_path(&fd, None))?
+        } else {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            Self::collect_dir(self.path_follow(&path)?)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let entries = Self::collect_dir(self.path_follow(&path)?)?;
         let handle = self.handle();
         self.dirs.insert(handle.clone(), entries);
         Ok(Handle { id, handle })
@@ -523,6 +1048,10 @@ impl russh_sftp::server::Handler for LocalSftp {
         Ok(Name { id, files })
     }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        #[cfg(target_os = "linux")]
+        if let Some(status) = self.beneath_failure {
+            return Err(status);
+        }
         let _ = self.path(&path)?;
         Ok(Name {
             id,
@@ -534,23 +1063,39 @@ impl russh_sftp::server::Handler for LocalSftp {
         id: u32,
         path: String,
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
-        Ok(russh_sftp::protocol::Attrs {
-            id,
-            attrs: Self::attrs(&self.path(&path)?)?,
-        })
+        #[cfg(target_os = "linux")]
+        let attrs = FileAttributes::from(&self.stat_safe(&path, true)?);
+        #[cfg(not(target_os = "linux"))]
+        let attrs = Self::attrs(&self.path_follow(&path)?)?;
+        Ok(russh_sftp::protocol::Attrs { id, attrs })
     }
     async fn lstat(
         &mut self,
         id: u32,
         path: String,
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
-        let trailing = path.ends_with('/');
-        let leaf = self.path_leaf_query(&path)?;
-        let attrs = Self::attrs(&leaf)?;
-        if trailing && leaf != self.root && !attrs.is_dir() {
-            // POSIX lstat("file/") is ENOTDIR, not the attributes of `file`.
-            return Err(StatusCode::NoSuchFile);
-        }
+        let trailing = path.ends_with('/') || path.ends_with("/.");
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            // A trailing slash or `/.` requires a directory and follows the
+            // final link, as POSIX lstat does. Without it the final component
+            // itself is described, so deleting a symlink still names the link.
+            let metadata = self.stat_safe(&path, trailing)?;
+            if trailing && !metadata.is_dir() {
+                return Err(StatusCode::NoSuchFile);
+            }
+            FileAttributes::from(&metadata)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let attrs = {
+            let leaf = self.path_leaf_query(&path)?;
+            let attrs = Self::attrs(&leaf)?;
+            if trailing && leaf != self.root && !attrs.is_dir() {
+                // POSIX lstat("file/") is ENOTDIR, not the attributes of `file`.
+                return Err(StatusCode::NoSuchFile);
+            }
+            attrs
+        };
         Ok(russh_sftp::protocol::Attrs { id, attrs })
     }
     async fn mkdir(
@@ -560,7 +1105,33 @@ impl russh_sftp::server::Handler for LocalSftp {
         _attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::create_dir(self.path(&path)?).map_err(|_| StatusCode::Failure)?;
+        #[cfg(target_os = "linux")]
+        if self.use_beneath {
+            let relative = Self::relative(&path)?;
+            if relative.as_os_str().is_empty() || path.ends_with("/.") || path == "." {
+                return Err(StatusCode::PermissionDenied);
+            }
+            let (parent, name) = self.parent_beneath(&relative)?;
+            // SAFETY: both descriptors and the name live for the call.
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+                return Err(Self::status(&std::io::Error::last_os_error()));
+            }
+        } else {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            if path == "." || path.ends_with("/.") {
+                return Err(StatusCode::PermissionDenied);
+            }
+            fs::create_dir(self.path(&path)?).map_err(|err| Self::status(&err))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if path == "." || path.ends_with("/.") {
+                return Err(StatusCode::PermissionDenied);
+            }
+            fs::create_dir(self.path(&path)?).map_err(|err| Self::status(&err))?;
+        }
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -570,7 +1141,22 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::remove_file(self.path_leaf(&path)?).map_err(|_| StatusCode::Failure)?;
+        #[cfg(target_os = "linux")]
+        if self.use_beneath {
+            let relative = Self::relative_leaf(&path)?;
+            let (parent, name) = self.parent_beneath(&relative)?;
+            // SAFETY: the descriptor and name live for the call.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+                return Err(Self::status(&std::io::Error::last_os_error()));
+            }
+        } else {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            fs::remove_file(self.path_leaf(&path)?).map_err(|err| Self::status(&err))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::remove_file(self.path_leaf(&path)?).map_err(|err| Self::status(&err))?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -580,7 +1166,25 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         self.writable()?;
-        fs::remove_dir(self.path_leaf(&path)?).map_err(|_| StatusCode::Failure)?;
+        #[cfg(target_os = "linux")]
+        if self.use_beneath {
+            let relative = Self::relative_leaf(&path)?;
+            let (parent, name) = self.parent_beneath(&relative)?;
+            // SAFETY: the descriptor and name live for the call.
+            if unsafe {
+                libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
+            } < 0
+            {
+                return Err(Self::status(&std::io::Error::last_os_error()));
+            }
+        } else {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            fs::remove_dir(self.path_leaf(&path)?).map_err(|err| Self::status(&err))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::remove_dir(self.path_leaf(&path)?).map_err(|err| Self::status(&err))?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -590,8 +1194,34 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
         self.writable()?;
+        #[cfg(target_os = "linux")]
+        if self.use_beneath {
+            let old = Self::relative_leaf(&old)?;
+            let new = Self::relative_leaf(&new)?;
+            let (old_parent, old_name) = self.parent_beneath(&old)?;
+            let (new_parent, new_name) = self.parent_beneath(&new)?;
+            // SAFETY: every descriptor and name lives for the call.
+            if unsafe {
+                libc::renameat(
+                    old_parent.as_raw_fd(),
+                    old_name.as_ptr(),
+                    new_parent.as_raw_fd(),
+                    new_name.as_ptr(),
+                )
+            } < 0
+            {
+                return Err(Self::status(&std::io::Error::last_os_error()));
+            }
+        } else {
+            if let Some(status) = self.beneath_failure {
+                return Err(status);
+            }
+            fs::rename(self.path_leaf(&old)?, self.path_leaf(&new)?)
+                .map_err(|err| Self::status(&err))?;
+        }
+        #[cfg(not(target_os = "linux"))]
         fs::rename(self.path_leaf(&old)?, self.path_leaf(&new)?)
-            .map_err(|_| StatusCode::Failure)?;
+            .map_err(|err| Self::status(&err))?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -1412,6 +2042,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn creating_a_file_honors_the_open_mode() {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let root = tempfile::tempdir().unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        let attrs = FileAttributes {
+            permissions: Some(0o600),
+            ..Default::default()
+        };
+        sftp.open(
+            0,
+            "/new".into(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            attrs,
+        )
+        .await
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(root.path().join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
     async fn root_lstat_works_but_trailing_slash_mutations_do_not() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("file"), b"keep").unwrap();
@@ -1422,11 +2080,151 @@ mod tests {
             sftp.lstat(0, "/file/".into()).await.is_err(),
             "lstat file/ returned the file's attributes"
         );
+        assert!(
+            sftp.lstat(0, "/file/.".into()).await.is_err(),
+            "lstat file/. returned the file's attributes"
+        );
         assert!(sftp.remove(0, "/file/".into()).await.is_err());
         assert!(sftp.remove(0, "/file/.".into()).await.is_err());
         assert!(root.path().join("file").exists());
         assert!(sftp.rename(0, "/file/".into(), "/moved".into()).await.is_err());
         assert!(root.path().join("file").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fast_path_open_passes_mode_only_when_creating() {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        if !sftp.use_beneath {
+            return;
+        }
+        sftp.open(
+            0,
+            "/file".into(),
+            OpenFlags::READ,
+            FileAttributes::default(),
+        )
+        .await
+        .expect("a plain read passed a nonzero mode");
+        sftp.open(
+            0,
+            "/file".into(),
+            OpenFlags::WRITE | OpenFlags::APPEND,
+            FileAttributes::default(),
+        )
+        .await
+        .expect("append passed a nonzero mode");
+        sftp.open(
+            0,
+            "/new".into(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create with a requested mode failed");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(root.path().join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn openat2_resolution_refuses_an_escape_when_the_kernel_supports_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("inside"), b"inside").unwrap();
+        std::fs::write(outside.path().join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            root.path().join("escape"),
+        )
+        .unwrap();
+        let sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        if !sftp.use_beneath {
+            // This runner's kernel (or seccomp policy) rejects openat2; the
+            // canonicalize fallback is exercised by the other tests.
+            return;
+        }
+        assert!(
+            sftp.open_beneath(Path::new("escape"), libc::O_RDONLY, 0)
+                .is_err(),
+            "an absolute symlink escaped the root"
+        );
+        assert!(
+            sftp.open_beneath(Path::new("inside"), libc::O_RDONLY, 0)
+                .is_ok(),
+            "a normal file was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_directory_link_with_a_trailing_dot_reports_the_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("target")).unwrap();
+        // Relative so RESOLVE_BENEATH accepts it; an absolute link is
+        // intentionally refused by the fast path even when it points inside.
+        std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        let attrs = sftp.lstat(0, "/link/.".into()).await.unwrap().attrs;
+        assert!(attrs.is_dir(), "lstat(link/.) did not follow to the directory");
+        let attrs = sftp.lstat(0, "/link".into()).await.unwrap().attrs;
+        assert!(!attrs.is_dir(), "lstat(link) followed the link");
+    }
+
+    #[tokio::test]
+    async fn open_rejects_side_effects_without_write_access() {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"keep").unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        for flags in [
+            OpenFlags::empty(),
+            OpenFlags::READ | OpenFlags::CREATE,
+            OpenFlags::READ | OpenFlags::TRUNCATE,
+        ] {
+            assert!(
+                sftp.open(0, "/file".into(), flags, FileAttributes::default())
+                    .await
+                    .is_err(),
+                "{flags:?} was accepted without write access"
+            );
+        }
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
+        assert!(!root.path().join("new").exists());
+    }
+
+    #[tokio::test]
+    async fn setstat_with_a_trailing_dot_does_not_modify_a_file() {
+        use russh_sftp::protocol::FileAttributes;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"keep").unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        assert!(
+            sftp.setstat(
+                0,
+                "/file/.".into(),
+                FileAttributes {
+                    size: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "setstat(file/.) truncated the file"
+        );
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
     }
 
     #[tokio::test]

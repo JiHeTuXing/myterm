@@ -9,7 +9,9 @@ use ring::{
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"myterm-session-vault\0";
-const VERSION: u8 = 1;
+/// Written format version. Version 1 is still read; 2 tells older clients
+/// that this file may contain a history key they would silently drop.
+const VERSION: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const ROUNDS: u32 = 600_000;
@@ -118,12 +120,16 @@ impl Key {
     }
 
     pub(crate) fn seal_for(&self, magic: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_with_version(magic, plain, VERSION)
+    }
+
+    fn seal_with_version(&self, magic: &[u8], plain: &[u8], version: u8) -> Result<Vec<u8>> {
         let mut nonce = [0; NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| anyhow!("Random generator failed"))?;
         let mut out = magic.to_vec();
-        out.push(VERSION);
+        out.push(version);
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&nonce);
         let mut body = Zeroizing::new(plain.to_vec());
@@ -151,8 +157,9 @@ impl Key {
         if data.len() < header_len + aead::AES_256_GCM.tag_len() || !data.starts_with(magic) {
             bail!("Invalid encrypted file");
         }
-        if data[magic.len()] != VERSION {
-            bail!("Unsupported encryption version");
+        match data[magic.len()] {
+            1 | 2 => {}
+            _ => bail!("Unsupported encryption version"),
         }
         let salt_start = magic.len() + 1;
         if data[salt_start..salt_start + SALT_LEN] != self.salt {
@@ -186,8 +193,9 @@ impl Key {
         if data.len() < header_len + aead::AES_256_GCM.tag_len() || !data.starts_with(magic) {
             bail!("Invalid encrypted session file");
         }
-        if data[magic.len()] != VERSION {
-            bail!("Unsupported session encryption version");
+        match data[magic.len()] {
+            1 | 2 => {}
+            _ => bail!("Unsupported session encryption version"),
         }
         let salt_start = magic.len() + 1;
         let salt = data[salt_start..salt_start + SALT_LEN].try_into().unwrap();
@@ -211,6 +219,21 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_two_is_written_and_version_one_is_still_read() {
+        let key = Key::new("version test").unwrap();
+        let data = key.seal(b"payload").unwrap();
+        assert_eq!(data[MAGIC.len()], 2);
+        let old = key.seal_with_version(MAGIC, b"payload", 1).unwrap();
+        assert_eq!(
+            Key::open(&old, "version test").unwrap().1.as_slice(),
+            b"payload"
+        );
+        let mut future = data.clone();
+        future[MAGIC.len()] = 3;
+        assert!(Key::open(&future, "version test").is_err());
+    }
 
     #[test]
     fn a_stored_history_key_round_trips_and_rejects_another_key() {

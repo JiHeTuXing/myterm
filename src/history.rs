@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::vault::Key;
@@ -102,9 +103,14 @@ impl History {
             None if locked => Cipher::Locked,
             None => Cipher::Plain,
         };
-        let data = match std::fs::read(dir.join(FILE)) {
-            Ok(data) => data,
+        let path = dir.join(FILE);
+        let data = match std::fs::read(&path) {
+            Ok(data) => {
+                crate::persist::note_source(path.clone(), Some(data.clone()));
+                data
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                crate::persist::note_source(path.clone(), None);
                 return Self {
                     cipher: idle,
                     ..Self::default()
@@ -222,15 +228,23 @@ impl History {
     pub(crate) fn save_async_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let bytes = self.bytes()?;
-        crate::persist::submit(dir.join(FILE), bytes, "history");
+        if !crate::persist::submit(dir.join(FILE), bytes, "history") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the session vault is being changed",
+            ));
+        }
         Ok(())
     }
 
     pub(crate) fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let bytes = self.bytes()?;
-        crate::config::atomic_write(&dir.join(FILE), &bytes)
-            .map_err(|err| std::io::Error::other(err.to_string()))
+        let path = dir.join(FILE);
+        crate::config::atomic_write(&path, &bytes)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        crate::persist::note_written(path, bytes.to_vec());
+        Ok(())
     }
 
     fn bytes(&self) -> std::io::Result<Vec<u8>> {
@@ -355,18 +369,46 @@ pub(crate) fn rotate(
     new: Option<&Key>,
 ) -> anyhow::Result<()> {
     let path = dir.join(FILE);
+    let known = crate::persist::last_written(&path);
+    match crate::persist::matches_known(&path) {
+        Some(Ok(true)) | None => {}
+        Some(Ok(false)) => {
+            crate::persist::report_conflict(path.clone());
+            anyhow::bail!("history.toml changed on disk; not rotating it");
+        }
+        Some(Err(err)) => {
+            return Err(err).context("checking history.toml before rotation");
+        }
+    }
     let data = match std::fs::read(&path) {
         Ok(data) => data,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
+    if let Some(crate::persist::Expected::Bytes(expected)) = known {
+        if data != expected {
+            crate::persist::report_conflict(path.clone());
+            anyhow::bail!("history.toml changed while it was being read");
+        }
+    }
     let plain = if data.starts_with(MAGIC) {
-        let Some(old) = old else {
+        if let Some(old) = old {
+            old.open_sealed_for(MAGIC, &data)?
+        } else if let Some(new) = new {
+            // A previous finish or the normal autosave may already have
+            // encrypted the file with the target key. It is already in the
+            // requested state; do not rewrite it with a new nonce.
+            if new.open_sealed_for(MAGIC, &data).is_ok() {
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!(
+                "the encrypted command history is not sealed with the target key"
+            ));
+        } else {
             anyhow::bail!(
                 "the command history is encrypted but its key is not in the session vault"
             );
-        };
-        old.open_sealed_for(MAGIC, &data)?
+        }
     } else {
         zeroize::Zeroizing::new(data)
     };
@@ -375,13 +417,21 @@ pub(crate) fn rotate(
         None => plain.to_vec(),
     };
     crate::config::atomic_write(&path, &out)?;
+    crate::persist::note_written(path, out.clone());
     Ok(())
 }
 
 pub(crate) fn is_encrypted(dir: &Path) -> bool {
-    std::fs::read(dir.join(FILE))
-        .map(|data| data.starts_with(MAGIC))
-        .unwrap_or(false)
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(dir.join(FILE)) else {
+        return false;
+    };
+    let mut head = [0u8; MAGIC.len()];
+    file.read_exact(&mut head).is_ok() && head == MAGIC
+}
+
+pub(crate) fn path(dir: &Path) -> std::path::PathBuf {
+    dir.join(FILE)
 }
 
 
@@ -607,10 +657,45 @@ mod tests {
             History::load_from_with_key(dir.path(), Some(&key)).len(),
             1
         );
+        // A finish step that arrives after the normal autosave already sealed
+        // the same file must be idempotent, not demand the old key.
+        rotate(dir.path(), None, Some(&key)).unwrap();
+        assert_eq!(
+            History::load_from_with_key(dir.path(), Some(&key)).len(),
+            1
+        );
+        // A normal autosave after the direct rotation must not look like an
+        // external change to the writer's source generation.
+        let mut next = History::load_from_with_key(dir.path(), Some(&key));
+        next.push("second");
+        next.save_async_to(dir.path()).unwrap();
+        assert!(crate::persist::flush(std::time::Duration::from_secs(10)));
+        assert_eq!(
+            History::load_from_with_key(dir.path(), Some(&key)).len(),
+            2
+        );
 
         rotate(dir.path(), Some(&key), None).unwrap();
         assert!(!is_encrypted(dir.path()));
-        assert_eq!(History::load_from(dir.path()).len(), 1);
+        assert_eq!(History::load_from(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_autosave_does_not_overwrite_a_restored_history_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = History::default();
+        original.push("original");
+        original.save_to(dir.path()).unwrap();
+        // Loading records the source generation.
+        let _ = History::load_from_with_key(dir.path(), None);
+        let restored = b"restored history\n".to_vec();
+        std::fs::write(dir.path().join(FILE), &restored).unwrap();
+        let mut changed = History::default();
+        changed.push("new command");
+        changed.save_async_to(dir.path()).unwrap();
+        assert!(crate::persist::flush(std::time::Duration::from_secs(10)));
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), restored);
+        let _ = crate::persist::take_conflicts();
     }
 
     /// Clearing leaves nothing behind on the next read either.

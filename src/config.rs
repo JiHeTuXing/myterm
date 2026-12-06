@@ -1329,6 +1329,11 @@ pub struct Store {
     /// A window that does not own the settings lock (JumpServer or a failed
     /// lock) must read the bookmarks but never write this profile.
     session_write_blocked: bool,
+    /// The on-disk session file changed while a vault transition was being
+    /// prepared. No later save may use the old in-memory key/format.
+    session_conflict: bool,
+    /// The bytes this Store is known to correspond to.
+    session_baseline: SessionBaseline,
     /// The last encryption change replaced the session file before a later
     /// step failed. The new password is already effective.
     encryption_committed: bool,
@@ -1336,6 +1341,13 @@ pub struct Store {
     /// needs the rotating seal. A retry must not skip it just because the key
     /// is unchanged.
     history_migration_pending: bool,
+    /// The old history key needed to finish that migration after the dialog
+    /// (or the process) has moved on. `Some(None)` means the old file was
+    /// plaintext.
+    history_migration_old: Option<Option<vault::Key>>,
+    /// The session change was committed but config.toml still needs the
+    /// "prompted" flag written.
+    encryption_config_pending: bool,
     legacy_sessions: bool,
     /// Random key for the command-history file, wrapped by the session vault.
     ///
@@ -1350,6 +1362,43 @@ enum SessionsAccess {
     Locked,
     Unavailable,
     Encrypted(vault::Key),
+}
+
+/// Decrypted session data prepared off the UI thread.
+pub(crate) struct UnlockedSessions {
+    key: vault::Key,
+    sessions: Vec<Session>,
+    folders: Vec<String>,
+    history_key: Option<vault::Key>,
+    /// The exact encrypted file this unlock read, so an answer cannot install
+    /// a snapshot that was replaced while the KDF ran.
+    source: Vec<u8>,
+}
+
+/// The session-file bytes this Store was loaded from, unlocked, or last
+/// submitted. A transition compares against this, not just against a snapshot
+/// taken after the KDF started.
+#[derive(Clone, Debug)]
+pub(crate) enum SessionBaseline {
+    Missing,
+    Bytes(Vec<u8>),
+    Unknown,
+}
+
+/// What was on disk when an encryption change started.
+enum PreparedSource {
+    Missing,
+    Bytes(Vec<u8>),
+    /// The file's format no longer matches the in-memory Store. This is not a
+    /// password error; no write may use the old state.
+    Conflict(&'static str),
+}
+
+/// Keys and a snapshot prepared off the UI thread.
+pub(crate) struct EncryptionPrepared {
+    new_key: Option<vault::Key>,
+    target_encrypted: bool,
+    source: PreparedSource,
 }
 
 impl Default for Store {
@@ -1377,6 +1426,57 @@ impl Store {
         self.config_path.parent().expect("config path has a parent")
     }
 
+    pub(crate) fn sessions_file(&self) -> &Path {
+        &self.sessions_path
+    }
+
+    /// The persistence writer refused to overwrite a file that changed.
+    pub(crate) fn note_write_conflict(&mut self) {
+        self.flag_session_conflict(
+            "a session file changed on disk; restart myterm to reload it",
+        );
+    }
+
+    fn disk_matches_baseline(&self) -> std::io::Result<bool> {
+        let expected = match crate::persist::last_written(&self.sessions_path) {
+            Some(crate::persist::Expected::Bytes(bytes)) => {
+                SessionBaseline::Bytes(bytes)
+            }
+            Some(crate::persist::Expected::Missing) => SessionBaseline::Missing,
+            Some(crate::persist::Expected::Unknown) => SessionBaseline::Unknown,
+            None => self.session_baseline.clone(),
+        };
+        match expected {
+            SessionBaseline::Unknown => Ok(false),
+            SessionBaseline::Missing => match std::fs::symlink_metadata(&self.sessions_path) {
+                Ok(_) => Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(err) => Err(err),
+            },
+            SessionBaseline::Bytes(bytes) => match std::fs::read(&self.sessions_path) {
+                Ok(actual) => Ok(actual == bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    /// Snapshot the source generation for a worker-side encryption prepare.
+    pub(crate) fn session_baseline(&self) -> SessionBaseline {
+        self.session_baseline.clone()
+    }
+
+    /// Re-queue the known-good settings copy after its write failed.
+    pub(crate) fn retry_config_backup(&self) -> bool {
+        if self.config_write_blocked {
+            return false;
+        }
+        let backup = self
+            .config_path
+            .with_file_name("config.toml.bak");
+        keep_config_backup(&self.config_path, &backup)
+    }
+
     /// Whether settings may be written back to `config.toml` this run.
     pub fn config_writable(&self) -> bool {
         !self.config_write_blocked
@@ -1395,6 +1495,17 @@ impl Store {
 
     pub fn is_read_only(&self) -> bool {
         self.session_write_blocked
+    }
+
+    /// Whether an external change left the in-memory vault unsafe to write.
+    pub fn sessions_conflicted(&self) -> bool {
+        self.session_conflict
+    }
+
+    fn flag_session_conflict(&mut self, reason: &str) {
+        self.session_conflict = true;
+        self.session_error = Some(reason.to_string());
+        log::warn!("freezing session writes: {reason}");
     }
 
     /// Whether a failed `set_encryption` still committed the new session file.
@@ -1527,7 +1638,7 @@ impl Store {
                 // comparison makes this a one-time startup cost, not a write
                 // on every launch. A read-only window queues nothing.
                 if writable {
-                    keep_config_backup(&config_path, &backup_path);
+                    let _ = keep_config_backup(&config_path, &backup_path);
                 }
                 config
             }
@@ -1566,44 +1677,117 @@ impl Store {
             config_error,
             config_write_blocked,
             session_write_blocked: !writable,
+            session_conflict: false,
+            session_baseline: SessionBaseline::Unknown,
             encryption_committed: false,
             history_migration_pending: false,
+            history_migration_old: None,
+            encryption_config_pending: false,
             legacy_sessions: false,
             history_key: None,
         };
         match std::fs::read(&store.sessions_path) {
             Ok(data) if vault::is_encrypted(&data) => {
+                store.session_baseline = SessionBaseline::Bytes(data);
                 store.access = SessionsAccess::Locked;
             }
             Ok(data) => match Self::parse_sessions(&data) {
                 Ok((sessions, folders, history_key)) => {
+                    store.session_baseline = SessionBaseline::Bytes(data);
                     store.sessions = sessions;
                     store.folders = folders;
                     store.history_key = history_key;
                     store.legacy_sessions = true;
                 }
                 Err(_) => {
+                    store.session_baseline = SessionBaseline::Bytes(data);
                     store.access = SessionsAccess::Unavailable;
                     store.session_error =
                         Some("Cannot read sessions.toml; the file will not be overwritten".into());
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                store.session_baseline = SessionBaseline::Missing;
+            }
             Err(_) => {
                 store.access = SessionsAccess::Unavailable;
                 store.session_error =
                     Some("Cannot read sessions.toml; the file will not be overwritten".into());
             }
         }
+        if store.sessions_encrypted()
+            && !store.config.session_encryption_prompted
+            && !store.config_write_blocked
+        {
+            // Recover the prompt flag if a previous enable committed the
+            // session file but failed before writing config.toml.
+            store.encryption_config_pending = true;
+            store.config.session_encryption_prompted = true;
+        }
+        if !store.config_write_blocked {
+            crate::persist::note_source(
+                store.config_path.clone(),
+                std::fs::read(&store.config_path).ok(),
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let baseline = match &store.session_baseline {
+                SessionBaseline::Bytes(bytes) => Some(bytes.clone()),
+                SessionBaseline::Missing => None,
+                SessionBaseline::Unknown => None,
+            };
+            crate::persist::note_source(store.sessions_path.clone(), baseline);
+        }
         store
     }
 
-    pub fn save(&self) -> Result<()> {
-        if !self.config_write_blocked {
-            atomic_write(&self.config_path, &self.config_bytes()?)?;
+    /// Write config.toml only if it still matches what this Store read. A
+    /// restored/edited config is preserved; the rest of the save may proceed.
+    fn write_config_checked(&mut self) -> Result<()> {
+        if self.config_write_blocked {
+            return Ok(());
         }
+        match crate::persist::matches_known(&self.config_path) {
+            Some(Ok(false)) => {
+                log::warn!("config.toml changed on disk; not overwriting it");
+                self.config_write_blocked = true;
+                self.config_error = Some(ConfigErrorKind::Unavailable);
+                return Ok(());
+            }
+            Some(Err(err)) => {
+                return Err(err).context("checking config.toml before saving");
+            }
+            _ => {}
+        }
+        write_toml(&self.config_path, &self.config)
+            .with_context(|| format!("writing {}", self.config_path.display()))
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        // A direct write must not race a queued snapshot for the same file.
+        // The writer checks its own generation, but a stale queued job could
+        // otherwise land after this synchronous replacement.
+        if !crate::persist::flush(std::time::Duration::from_secs(30)) {
+            anyhow::bail!("pending settings writes did not finish; try again");
+        }
+        self.write_config_checked()?;
         if let Some(bytes) = self.sessions_bytes()? {
+            match self.disk_matches_baseline() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.flag_session_conflict(
+                        "sessions.toml changed on disk; restart myterm to reload it",
+                    );
+                    anyhow::bail!("sessions.toml changed on disk; not overwriting it");
+                }
+                Err(err) => {
+                    return Err(err).context("checking sessions.toml before saving");
+                }
+            }
             atomic_write(&self.sessions_path, &bytes)?;
+            crate::persist::note_written(self.sessions_path.clone(), bytes.clone());
+            self.session_baseline = SessionBaseline::Bytes(bytes);
         }
         Ok(())
     }
@@ -1613,16 +1797,32 @@ impl Store {
     /// Serialization and encryption stay here, where the key already lives;
     /// only the fsync and rename move off the UI thread. Errors that can be
     /// detected before the write still surface immediately.
-    pub fn save_async(&self) -> Result<()> {
-        if !self.config_write_blocked {
-            crate::persist::submit(
+    pub fn save_async(&mut self) -> Result<()> {
+        if !self.config_write_blocked
+            && !crate::persist::submit(
                 self.config_path.clone(),
                 self.config_bytes()?,
                 "settings",
-            );
+            )
+        {
+            anyhow::bail!("settings are waiting for a vault change to finish");
         }
         if let Some(bytes) = self.sessions_bytes()? {
-            crate::persist::submit(self.sessions_path.clone(), bytes, "sessions");
+            let expected = match &self.session_baseline {
+                SessionBaseline::Bytes(bytes) => {
+                    crate::persist::Expected::Bytes(bytes.clone())
+                }
+                SessionBaseline::Missing => crate::persist::Expected::Missing,
+                SessionBaseline::Unknown => crate::persist::Expected::Unknown,
+            };
+            if !crate::persist::submit_checked(
+                self.sessions_path.clone(),
+                bytes,
+                "sessions",
+                expected,
+            ) {
+                anyhow::bail!("the session vault is being changed; try again");
+            }
         }
         Ok(())
     }
@@ -1637,7 +1837,7 @@ impl Store {
     /// state must not be written (locked vault, corrupt file, or an empty
     /// database that has never existed).
     fn sessions_bytes(&self) -> Result<Option<Vec<u8>>> {
-        if self.session_write_blocked {
+        if self.session_write_blocked || self.session_conflict {
             return Ok(None);
         }
         let text = match &self.access {
@@ -1760,27 +1960,44 @@ impl Store {
         self.save()
     }
 
-    pub fn unlock(&mut self, password: &str) -> Result<()> {
-        anyhow::ensure!(self.sessions_locked(), "Sessions are not locked");
-        let data = std::fs::read(&self.sessions_path).context("Reading encrypted sessions")?;
+    pub(crate) fn unlock_file(path: &Path, password: &str) -> Result<UnlockedSessions> {
+        let data = std::fs::read(path).context("Reading encrypted sessions")?;
         let (key, text) = vault::Key::open(&data, password)?;
-        let (mut saved, folders, history_key) = Self::parse_sessions(&text)?;
+        let (sessions, folders, history_key) = Self::parse_sessions(&text)?;
+        Ok(UnlockedSessions {
+            key,
+            sessions,
+            folders,
+            history_key,
+            source: data,
+        })
+    }
+
+    pub(crate) fn apply_unlock(&mut self, data: UnlockedSessions) -> Result<()> {
+        anyhow::ensure!(self.sessions_locked(), "Sessions are not locked");
+        let actual = std::fs::read(&self.sessions_path)?;
+        anyhow::ensure!(
+            actual == data.source,
+            "sessions.toml changed while it was being unlocked"
+        );
+        crate::persist::note_source(
+            self.sessions_path.clone(),
+            Some(actual.clone()),
+        );
+        self.session_baseline = SessionBaseline::Bytes(actual);
+        let UnlockedSessions {
+            key,
+            mut sessions,
+            folders,
+            history_key,
+            ..
+        } = data;
         // Sessions made while locked are temporary and must not become persisted on unlock.
         self.sessions.clear();
-        self.sessions.append(&mut saved);
+        self.sessions.append(&mut sessions);
         // Folders made while locked are kept, not replaced.
-        //
-        // They could not be written - `save` refuses while locked - so the
-        // file has no record of them; overwriting the in-memory list with the
-        // file's threw away work the user had done in that session, with
-        // nothing on screen saying the folder was temporary. Union rather than
-        // replace: the file's folders plus whatever was added while locked.
         let mut merged = folders;
         for folder in self.folders.drain(..) {
-            // Normalized before comparing, because `ensure_folder` trims slashes
-            // and `session_text` only drops empty entries: a hand-edited `/Ops`
-            // and an in-memory `Ops` are the same folder and both used to
-            // survive, so the file carried the duplicate forever.
             let normalized = folder.trim_matches('/').to_string();
             if !normalized.is_empty() && !merged.iter().any(|m| m.trim_matches('/') == normalized) {
                 merged.push(normalized);
@@ -1788,9 +2005,19 @@ impl Store {
         }
         self.folders = merged;
         self.history_key = history_key;
-        self.history_migration_pending = false;
+        self.history_migration_pending = self.history_key.is_some()
+            && !crate::history::is_encrypted(self.directory());
+        self.history_migration_old = self
+            .history_migration_pending
+            .then_some(None);
         self.access = SessionsAccess::Encrypted(key);
         Ok(())
+    }
+
+    pub fn unlock(&mut self, password: &str) -> Result<()> {
+        anyhow::ensure!(self.sessions_locked(), "Sessions are not locked");
+        let data = Self::unlock_file(&self.sessions_path, password)?;
+        self.apply_unlock(data)
     }
 
     /// Re-encrypt only after the current password has authenticated the on-disk file.
@@ -1800,24 +2027,135 @@ impl Store {
     /// replaced, `access` and `history_key` are committed together; a failed
     /// history rotation is reported, but must never leave the store able to
     /// write the key back in clear text.
-    pub fn set_encryption(&mut self, current: &str, password: Option<&str>) -> Result<()> {
-        anyhow::ensure!(!self.session_write_blocked, "This window is read-only");
-        anyhow::ensure!(self.sessions_writable(), "Unlock sessions first");
-        self.encryption_committed = false;
-        // Old snapshots may still be in the background writer. Let them land
-        // before the protection level changes, or a late plaintext snapshot
-        // can overwrite the file just written.
-        if !crate::persist::flush(std::time::Duration::from_secs(5)) {
+    pub(crate) fn prepare_encryption(
+        path: &Path,
+        encrypted: bool,
+        current: &str,
+        password: Option<&str>,
+        baseline: SessionBaseline,
+    ) -> Result<EncryptionPrepared> {
+        // Old snapshots may still be in the background writer. The worker may
+        // wait here; it is not the UI thread.
+        if !crate::persist::flush(std::time::Duration::from_secs(30)) {
             anyhow::bail!("pending settings writes did not finish; try again");
         }
-        if self.sessions_encrypted() {
-            vault::Key::open(&std::fs::read(&self.sessions_path)?, current)?;
+        let conflict = |reason: &'static str| EncryptionPrepared {
+            target_encrypted: password.is_some(),
+            new_key: None,
+            source: PreparedSource::Conflict(reason),
+        };
+        let baseline = match crate::persist::last_written(path) {
+            Some(crate::persist::Expected::Bytes(bytes)) => {
+                SessionBaseline::Bytes(bytes)
+            }
+            Some(crate::persist::Expected::Missing) => SessionBaseline::Missing,
+            Some(crate::persist::Expected::Unknown) => baseline,
+            None => baseline,
+        };
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(if matches!(baseline, SessionBaseline::Missing) {
+                    EncryptionPrepared {
+                        target_encrypted: password.is_some(),
+                        new_key: password.map(vault::Key::new).transpose()?,
+                        source: PreparedSource::Missing,
+                    }
+                } else {
+                    conflict("sessions.toml disappeared since this window loaded it")
+                });
+            }
+            Err(err) => {
+                return Err(err).context(
+                    "reading sessions.toml while encryption was being prepared",
+                );
+            }
+        };
+        if !matches!(&baseline, SessionBaseline::Bytes(expected) if expected == &data) {
+            return Ok(conflict(
+                "sessions.toml changed since this window loaded it",
+            ));
         }
-        let key = password.map(vault::Key::new).transpose()?;
+        let source = if encrypted {
+            if !vault::is_encrypted(&data) {
+                return Ok(conflict("sessions.toml is no longer encrypted"));
+            }
+            // Verify the current password before doing any work. The bytes
+            // are kept so apply can refuse a file that changed under us.
+            vault::Key::open(&data, current)?;
+            PreparedSource::Bytes(data)
+        } else {
+            if vault::is_encrypted(&data) {
+                return Ok(conflict(
+                    "sessions.toml is already encrypted by another writer",
+                ));
+            }
+            PreparedSource::Bytes(data)
+        };
+        let new_key = password.map(vault::Key::new).transpose()?;
+        Ok(EncryptionPrepared {
+            target_encrypted: password.is_some(),
+            new_key,
+            source,
+        })
+    }
+
+    pub(crate) fn apply_encryption(&mut self, prepared: EncryptionPrepared) -> Result<()> {
+        anyhow::ensure!(!self.session_write_blocked, "This window is read-only");
+        anyhow::ensure!(self.sessions_writable(), "Unlock sessions first");
+        anyhow::ensure!(
+            !self.session_conflict,
+            "sessions.toml changed; restart myterm to reload it before changing encryption"
+        );
+        let history_path = crate::history::path(self.directory());
+        match crate::persist::matches_known(&history_path) {
+            Some(Ok(false)) => {
+                self.flag_session_conflict(
+                    "history.toml changed on disk; restart myterm to reload it",
+                );
+                anyhow::bail!("history.toml changed on disk; not changing encryption");
+            }
+            Some(Err(err)) => {
+                return Err(err)
+                    .context("checking history.toml before changing encryption");
+            }
+            _ => {}
+        }
+        self.encryption_committed = false;
+        let source_changed = match prepared.source {
+            PreparedSource::Conflict(reason) => Some(reason),
+            PreparedSource::Missing => match std::fs::symlink_metadata(&self.sessions_path)
+            {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(_) => Some("sessions.toml appeared while encryption was being prepared"),
+                Err(err) => {
+                    return Err(err)
+                        .context("checking sessions.toml before encryption commit");
+                }
+            },
+            PreparedSource::Bytes(expected) => match std::fs::read(&self.sessions_path) {
+                Ok(actual) if actual == expected => None,
+                Ok(_) => Some("sessions.toml changed while encryption was being prepared"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Some("sessions.toml disappeared while encryption was being prepared")
+                }
+                Err(err) => {
+                    return Err(err)
+                        .context("re-reading sessions.toml before encryption commit");
+                }
+            },
+        };
+        if let Some(reason) = source_changed {
+            self.flag_session_conflict(reason);
+            anyhow::bail!("{reason}; restart myterm to reload it");
+        }
+        let target_encrypted = prepared.target_encrypted;
+        let key = prepared.new_key;
+        anyhow::ensure!(
+            target_encrypted == key.is_some(),
+            "the encryption target and key disagree"
+        );
         let old_history_key = self.history_key.clone();
-        // The history key is independent of the vault password, so changing
-        // the password leaves history.toml untouched. Enabling for the first
-        // time creates one; disabling throws it away.
         let new_history_key = match &key {
             Some(_) => Some(match old_history_key.clone() {
                 Some(key) => key,
@@ -1841,42 +2179,49 @@ impl Store {
                 "the command history is encrypted but its key is not in the session vault"
             );
         }
-        // Turning encryption off: decrypt the history first. If the session
-        // write then fails, the old key is still in memory and the history is
-        // sealed again below; the reverse order would strand the history.
         if key.is_none() && old_history_key.is_some() {
             crate::history::rotate(self.directory(), old_history_key.as_ref(), None)?;
         }
-        let write = (|| -> Result<()> {
+        let write = (|| -> Result<Vec<u8>> {
             let text = self.session_text_with(new_history_key.as_ref())?;
             let data = Zeroizing::new(match &key {
                 Some(key) => key.seal(text.as_bytes())?,
                 None => text.as_bytes().to_vec(),
             });
-            // The vault file is replaced atomically; no stale auto-unlock
-            // credential is kept.
             atomic_write(&self.sessions_path, &data)
+                .with_context(|| format!("writing {}", self.sessions_path.display()))?;
+            Ok(data.to_vec())
         })();
-        if let Err(err) = write {
-            // Disabling has already decrypted the history. Put the old
-            // protection back before reporting any later failure (including
-            // serialization or sealing, not just the rename); if that also
-            // fails, the next unlocked save retries through the normal writer.
+        let written = match write {
+            Ok(bytes) => bytes,
+            Err(err) => {
             if key.is_none() {
                 if let Some(old) = old_history_key.as_ref() {
                     if let Err(reseal) =
                         crate::history::rotate(self.directory(), None, Some(old))
                     {
                         log::error!("could not reseal history after a failed disable: {reseal:#}");
+                        // The history file may now be plaintext while the
+                        // session store is still encrypted. Leave a retry that
+                        // does not need the session transition to succeed.
+                        self.history_migration_pending = true;
+                        self.history_migration_old = Some(None);
                     }
                 }
             }
             return Err(err);
-        }
-        // The session file is encrypted now, so these two fields have to move
-        // together immediately. A history rotation failure is reported to the
-        // caller, but the store is already in the safe (encrypted) state.
+            }
+        };
         self.encryption_committed = true;
+        crate::persist::note_written(
+            self.sessions_path.clone(),
+            written.clone(),
+        );
+        self.session_baseline = SessionBaseline::Bytes(written);
+        // From here on the session file is committed; both the history seal
+        // and the config prompt flag are part of the same finishing step.
+        self.encryption_config_pending = true;
+        self.config.session_encryption_prompted = true;
         self.history_key = new_history_key.clone();
         self.access = key
             .map(SessionsAccess::Encrypted)
@@ -1887,25 +2232,110 @@ impl Store {
                 .is_some_and(|old| old.same_secret(new));
             if !unchanged || self.history_migration_pending {
                 self.history_migration_pending = true;
+                self.history_migration_old = Some(old_history_key.clone());
                 crate::history::rotate(
                     self.directory(),
                     old_history_key.as_ref(),
                     Some(new),
-                )?;
+                )
+                .context("rotating the command history")?;
                 self.history_migration_pending = false;
+                self.history_migration_old = None;
             }
         } else {
             self.history_migration_pending = false;
+            self.history_migration_old = None;
         }
-        self.config.session_encryption_prompted = true;
         if self.config_write_blocked {
-            // The original config was unreadable and must not be replaced with
-            // defaults. The session file is already migrated; the prompt flag
-            // is best-effort for this run.
             log::warn!("settings are read-only; the encryption change was not recorded in config.toml");
+            self.encryption_config_pending = false;
             return Ok(());
         }
-        write_toml(&self.config_path, &self.config)
+        self.write_config_checked()?;
+        self.encryption_config_pending = false;
+        Ok(())
+    }
+
+    /// Whether a committed encryption change still has a history rotation or
+    /// config flag to finish.
+    pub(crate) fn encryption_pending(&self) -> bool {
+        self.history_migration_pending || self.encryption_config_pending
+    }
+
+    /// Finish the steps that were left after the session file was replaced.
+    /// The new key is already in `self`, so this can run after the dialog was
+    /// closed and reopened.
+    pub(crate) fn finish_encryption_pending(&mut self) -> Result<()> {
+        if !crate::persist::flush(std::time::Duration::from_secs(30)) {
+            anyhow::bail!("pending settings writes did not finish; try again");
+        }
+        match self.disk_matches_baseline() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.flag_session_conflict(
+                    "sessions.toml changed on disk; restart myterm to reload it",
+                );
+                anyhow::bail!("sessions.toml changed on disk; not finishing encryption");
+            }
+            Err(err) => {
+                return Err(err).context("checking sessions.toml before finishing encryption");
+            }
+        }
+        if self.history_migration_pending {
+            let history = crate::history::path(self.directory());
+            match crate::persist::matches_known(&history) {
+                Some(Ok(true)) | None => {}
+                Some(Ok(false)) => {
+                    self.flag_session_conflict(
+                        "history.toml changed on disk; restart myterm to reload it",
+                    );
+                    anyhow::bail!("history.toml changed on disk; not finishing encryption");
+                }
+                Some(Err(err)) => {
+                    return Err(err).context("checking history.toml before finishing encryption");
+                }
+            }
+            let old = self.history_migration_old.clone().unwrap_or(None);
+            crate::history::rotate(
+                self.directory(),
+                old.as_ref(),
+                self.history_key.as_ref(),
+            )
+            .context("rotating the command history")?;
+            self.history_migration_pending = false;
+            self.history_migration_old = None;
+        }
+        if self.encryption_config_pending {
+            if self.config_write_blocked {
+                anyhow::bail!("settings are read-only; the encryption flag cannot be written");
+            }
+            self.write_config_checked()?;
+            self.encryption_config_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Reset the "the new file is already effective" marker before a new
+    /// attempt. A failed prepare must not leave a previous attempt's true
+    /// value in place.
+    pub(crate) fn begin_encryption(&mut self) {
+        self.encryption_committed = false;
+    }
+
+    /// Synchronous helper for tests. Production callers use the hold-taking
+    /// UI job so no autosave can interleave with the transition.
+    #[cfg(test)]
+    pub fn set_encryption(&mut self, current: &str, password: Option<&str>) -> Result<()> {
+        self.begin_encryption();
+        let baseline = self.session_baseline();
+        let prepared = Self::prepare_encryption(
+            &self.sessions_path,
+            self.sessions_encrypted(),
+            current,
+            password,
+            baseline,
+        )?;
+        self.apply_encryption(prepared)
     }
 
     /// Index of a session by its position in [`Store::sessions`].
@@ -2189,7 +2619,10 @@ fn de_tunnel_kind<'de, D: Deserializer<'de>>(
 
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = toml::to_string_pretty(value).context("serialising settings")?;
-    atomic_write(path, text.as_bytes())
+    let bytes = text.into_bytes();
+    atomic_write(path, &bytes)?;
+    crate::persist::note_written(path.to_path_buf(), bytes);
+    Ok(())
 }
 
 /// Keep one known-good config beside the live one.
@@ -2197,17 +2630,26 @@ fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// Best effort: a read-only settings directory must not stop the window from
 /// opening. The backup is what makes recovery from a hand-edit possible
 /// without walking the file through a `String` and losing its types.
-fn keep_config_backup(path: &Path, backup: &Path) {
+fn keep_config_backup(path: &Path, backup: &Path) -> bool {
     let Ok(current) = std::fs::read(path) else {
-        return;
+        return false;
     };
+    // Verify the exact bytes that will be written, not a second read that a
+    // concurrent writer may have changed.
+    if toml::from_slice::<Config>(&current).is_err() {
+        return false;
+    }
     if std::fs::read(backup).ok().as_deref() == Some(current.as_slice()) {
-        return;
+        return false;
     }
     // Do not fsync from the startup thread: a dead home directory would keep
     // the window from ever appearing. The persistence worker writes the same
     // bytes and the next launch can still recover from the previous copy.
-    crate::persist::submit(backup.to_path_buf(), current, "config backup");
+    if !crate::persist::submit(backup.to_path_buf(), current, "config backup") {
+        log::debug!("config backup is waiting for a vault change to finish");
+        return false;
+    }
+    true
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2853,6 +3295,260 @@ scp_direction = "download"
     }
 
     #[test]
+    fn a_changed_session_file_is_not_overwritten_by_a_prepared_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.decline_encryption().unwrap();
+        let baseline = store.session_baseline();
+        let prepared = Store::prepare_encryption(
+            &store.sessions_path,
+            false,
+            "",
+            Some("new-secret"),
+            baseline,
+        )
+        .unwrap();
+        std::fs::write(&store.sessions_path, b"changed by someone else").unwrap();
+        assert!(
+            store.apply_encryption(prepared).is_err(),
+            "an external edit was silently replaced"
+        );
+        assert!(!store.sessions_encrypted());
+        assert!(store.sessions_conflicted());
+        // The failed transition must also freeze the ordinary autosave and
+        // the exit path; otherwise the next frame writes the old plaintext
+        // over the file that just changed.
+        store.save_async().unwrap();
+        assert!(crate::persist::flush(std::time::Duration::from_secs(10)));
+        assert_eq!(
+            std::fs::read(&store.sessions_path).unwrap(),
+            b"changed by someone else"
+        );
+        store.save().unwrap();
+        assert_eq!(
+            std::fs::read(&store.sessions_path).unwrap(),
+            b"changed by someone else"
+        );
+    }
+
+    #[test]
+    fn a_format_flip_before_prepare_freezes_the_old_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.decline_encryption().unwrap();
+        let encrypted = vault::Key::new("someone-else")
+            .unwrap()
+            .seal(b"[[session]]\n")
+            .unwrap();
+        std::fs::write(&store.sessions_path, &encrypted).unwrap();
+        assert!(
+            store
+                .set_encryption("", Some("new-secret"))
+                .is_err(),
+            "a plaintext store overwrote a file another writer encrypted"
+        );
+        assert!(store.sessions_conflicted());
+        store.save().unwrap();
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), encrypted);
+    }
+
+    #[test]
+    fn an_already_queued_snapshot_does_not_overwrite_an_external_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.decline_encryption().unwrap();
+        let external = b"theme = \"retro\"\n[[session]]\nname = \"external\"\n";
+        std::fs::write(&store.sessions_path, external).unwrap();
+        store.save_async().unwrap();
+        assert!(crate::persist::flush(std::time::Duration::from_secs(10)));
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), external);
+        let conflicts = crate::persist::take_conflicts();
+        assert!(
+            conflicts.iter().any(|path| path == &store.sessions_path),
+            "the writer did not report the refused overwrite"
+        );
+        store.note_write_conflict();
+        assert!(store.sessions_conflicted());
+        store.save().unwrap();
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), external);
+    }
+
+    #[test]
+    fn a_same_format_replacement_before_prepare_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.decline_encryption().unwrap();
+        std::fs::write(
+            &store.sessions_path,
+            b"theme = \"retro\"\n[[session]]\nname = \"external\"\n",
+        )
+        .unwrap();
+        let baseline = store.session_baseline();
+        let prepared = Store::prepare_encryption(
+            &store.sessions_path,
+            false,
+            "",
+            Some("new-secret"),
+            baseline,
+        )
+        .unwrap();
+        assert!(store.apply_encryption(prepared).is_err());
+        assert!(store.sessions_conflicted());
+        store.save().unwrap();
+        assert!(std::fs::read_to_string(&store.sessions_path)
+            .unwrap()
+            .contains("external"));
+    }
+
+    #[test]
+    fn an_encrypted_replacement_with_the_same_password_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.set_encryption("", Some("master-one")).unwrap();
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut other = Store::load_from(other_dir.path(), false);
+        let mut session = Session::new(Protocol::Ssh);
+        session.name = "external-secret".into();
+        other.sessions.push(session);
+        other.set_encryption("", Some("master-one")).unwrap();
+        let replacement = std::fs::read(&other.sessions_path).unwrap();
+        std::fs::write(&store.sessions_path, &replacement).unwrap();
+
+        let baseline = store.session_baseline();
+        let prepared = Store::prepare_encryption(
+            &store.sessions_path,
+            true,
+            "master-one",
+            Some("master-two"),
+            baseline,
+        )
+        .unwrap();
+        assert!(store.apply_encryption(prepared).is_err());
+        assert!(store.sessions_conflicted());
+        store.save().unwrap();
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), replacement);
+    }
+
+    #[test]
+    fn finish_refuses_a_restored_session_history_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.set_encryption("", Some("master-one")).unwrap();
+        // Simulate an enable whose history migration is still pending.
+        store.history_migration_pending = true;
+        store.history_migration_old = Some(None);
+        let restored_sessions = b"restored sessions".to_vec();
+        let restored_history = b"restored history".to_vec();
+        std::fs::write(&store.sessions_path, &restored_sessions).unwrap();
+        std::fs::write(dir.path().join("history.toml"), &restored_history).unwrap();
+        assert!(store.finish_encryption_pending().is_err());
+        assert!(store.sessions_conflicted());
+        assert_eq!(
+            std::fs::read(&store.sessions_path).unwrap(),
+            restored_sessions
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("history.toml")).unwrap(),
+            restored_history
+        );
+    }
+
+    #[test]
+    fn apply_refuses_a_restored_history_before_touching_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = crate::history::History::default();
+        history.push("original history");
+        history.save_to(dir.path()).unwrap();
+        let _ = crate::history::History::load_from(dir.path());
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.decline_encryption().unwrap();
+        let baseline = store.session_baseline();
+        let prepared = Store::prepare_encryption(
+            &store.sessions_path,
+            false,
+            "",
+            Some("new-secret"),
+            baseline,
+        )
+        .unwrap();
+        let sessions_before = std::fs::read(&store.sessions_path).unwrap();
+        let restored = b"restored history".to_vec();
+        std::fs::write(dir.path().join("history.toml"), &restored).unwrap();
+        assert!(store.apply_encryption(prepared).is_err());
+        assert!(store.sessions_conflicted());
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), sessions_before);
+        assert_eq!(
+            std::fs::read(dir.path().join("history.toml")).unwrap(),
+            restored
+        );
+    }
+
+    #[test]
+    fn a_wrong_current_password_is_not_a_source_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.set_encryption("", Some("master-one")).unwrap();
+        let baseline = store.session_baseline();
+        assert!(Store::prepare_encryption(
+            &store.sessions_path,
+            true,
+            "wrong-password",
+            Some("master-two"),
+            baseline,
+        )
+        .is_err());
+        assert!(!store.sessions_conflicted());
+        store.save().unwrap();
+    }
+
+    #[test]
+    fn a_file_that_appears_before_apply_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        store.config.session_encryption_prompted = true;
+        let baseline = store.session_baseline();
+        let prepared = Store::prepare_encryption(
+            &store.sessions_path,
+            false,
+            "",
+            Some("new-secret"),
+            baseline,
+        )
+        .unwrap();
+        std::fs::write(&store.sessions_path, b"appeared").unwrap();
+        assert!(store.apply_encryption(prepared).is_err());
+        assert!(store.sessions_conflicted());
+        store.save().unwrap();
+        assert_eq!(std::fs::read(&store.sessions_path).unwrap(), b"appeared");
+    }
+
+    #[test]
+    fn a_stale_unlock_result_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.set_encryption("", Some("master-one")).unwrap();
+        let mut reopened = Store::load_from(dir.path(), false);
+        assert!(reopened.sessions_locked());
+        let unlocked = Store::unlock_file(&reopened.sessions_path, "master-one").unwrap();
+        std::fs::write(&reopened.sessions_path, b"changed after the KDF").unwrap();
+        assert!(
+            reopened.apply_unlock(unlocked).is_err(),
+            "an unlock installed a snapshot the file no longer had"
+        );
+        assert!(reopened.sessions_locked());
+    }
+
+    #[test]
     fn migration_locked_writes_and_password_rotation_preserve_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::load_from(dir.path(), false);
@@ -2985,22 +3681,26 @@ scp_direction = "download"
             "the history key leaked into a plaintext session file"
         );
 
-        // Remove the obstacle and retry with the password that is already
-        // effective. The unchanged history key must not make the retry skip
-        // the pending rotation.
+        // Remove the obstacle and retry from a fresh Store after restarting:
+        // the pending flag must be rebuilt from the plaintext history on disk,
+        // even though the session key is unchanged.
         std::fs::remove_dir(dir.path().join("history.toml")).unwrap();
         let mut plain = crate::history::History::default();
         plain.push("echo history");
         plain.save_to(dir.path()).unwrap();
-        store
-            .set_encryption("master-one", Some("master-one"))
-            .expect("the pending history migration did not retry");
-        assert!(crate::history::is_encrypted(dir.path()));
-
         let mut reopened = Store::load_from(dir.path(), false);
         assert!(reopened.sessions_locked());
         reopened.unlock("master-one").unwrap();
-        assert_eq!(reopened.sessions[0].name, "production-secret");
+        assert!(reopened.history_migration_pending);
+        reopened
+            .set_encryption("master-one", Some("master-one"))
+            .expect("the pending history migration did not retry after restart");
+        assert!(crate::history::is_encrypted(dir.path()));
+
+        let mut final_store = Store::load_from(dir.path(), false);
+        assert!(final_store.sessions_locked());
+        final_store.unlock("master-one").unwrap();
+        assert_eq!(final_store.sessions[0].name, "production-secret");
     }
 
     #[test]
@@ -3093,7 +3793,7 @@ scp_direction = "download"
         assert_eq!(first.config.theme, Theme::Retro);
         assert!(crate::persist::flush_path(
             &dir.path().join("config.toml.bak"),
-            std::time::Duration::from_secs(10)
+            std::time::Duration::from_secs(60)
         ));
 
         std::fs::write(
@@ -3102,7 +3802,7 @@ scp_direction = "download"
         )
         .unwrap();
 
-        let recovered = Store::load_from(dir.path(), false);
+        let mut recovered = Store::load_from(dir.path(), false);
         assert_eq!(recovered.config.theme, Theme::Retro);
         assert_eq!(recovered.config.font_size, 17.5);
         assert_eq!(recovered.config.lock_password_hash, "a".repeat(64));
@@ -3119,12 +3819,33 @@ scp_direction = "download"
     }
 
     #[test]
+    fn a_direct_save_does_not_overwrite_a_restored_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.lock_after_minutes = 17;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        let restored = b"lock_after_minutes = 3\n".to_vec();
+        std::fs::write(dir.path().join("config.toml"), &restored).unwrap();
+        store.save().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("config.toml")).unwrap(),
+            restored
+        );
+        assert!(!store.config_writable());
+    }
+
+    #[test]
     fn a_bad_config_without_a_backup_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let broken = b"theme = \"retro\"\n[broken";
         std::fs::write(dir.path().join("config.toml"), broken).unwrap();
 
-        let store = Store::load_from(dir.path(), false);
+        let mut store = Store::load_from(dir.path(), false);
         assert!(!store.config_writable());
         assert!(store.config_error.is_some());
         assert_eq!(store.config, Config::default());

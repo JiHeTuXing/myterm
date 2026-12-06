@@ -315,7 +315,9 @@ fn refuse_second_launch(reason: &str) -> eframe::Result {
                 .show();
         });
     }
-    Ok(())
+    // A distinct exit status lets a launcher tell a refusal from a normal
+    // handoff or a successful start.
+    std::process::exit(3);
 }
 
 /// The window and taskbar icon: the accent tile from [`icon`], which is also

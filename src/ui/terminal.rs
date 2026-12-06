@@ -157,6 +157,13 @@ pub struct State {
     /// The times themselves are recorded either way - the emulator keeps one
     /// per row - so this only decides whether the column is on screen.
     pub show_marks: bool,
+    /// The alternate-screen state seen on the previous frame, so entering a
+    /// full-screen program clears the tracked command line even when the
+    /// first event is not a key this view recognises.
+    alternate_screen: bool,
+    /// Emulator generation at the previous frame. Unlike the boolean, this
+    /// notices a program that entered and left between two draws.
+    alternate_generation: u64,
 }
 
 #[derive(Default)]
@@ -195,6 +202,8 @@ impl Default for State {
             suggesting: false,
             apply: None,
             show_marks: false,
+            alternate_screen: false,
+            alternate_generation: 0,
         }
     }
 }
@@ -1346,6 +1355,9 @@ pub fn show(
     let (want_cols, want_rows) = fit(fits, style.grid.cell);
     let (rows, cols) = {
         let mut term = emu.lock().unwrap();
+        let (cell_width, cell_height) =
+            cell_pixels(style.grid.cell, ui.ctx().pixels_per_point());
+        term.set_cell_pixels(cell_width, cell_height);
         if (want_cols, want_rows) != term.size() {
             out.resized = Some(term.resize(want_rows, want_cols));
         }
@@ -1369,8 +1381,9 @@ pub fn show(
     let ready = backend.lock().unwrap().is_some();
     let can_focus =
         ui.is_enabled() && !menu_open && ui.memory(|mem| mem.is_above_modal_layer(ui.layer_id()));
+    let requested_focus = st.want_focus;
     if can_focus
-        && (st.want_focus
+        && (requested_focus
             || (ready && !st.connected_focus)
             || response.clicked_by(egui::PointerButton::Primary))
     {
@@ -1378,7 +1391,11 @@ pub fn show(
         st.connected_focus |= ready;
         response.request_focus();
     }
-    let focused = can_focus && response.has_focus();
+    // A request made in this frame may only become `response.has_focus()` on
+    // the next one. Treat the view as focused now, or the very key or paste
+    // that asked for focus is dropped - clicking a terminal and typing
+    // immediately lost the first character.
+    let focused = can_focus && (response.has_focus() || requested_focus);
     st.focused_id = Some(response.id);
     if !focused || response.gained_focus() {
         st.ime = Composition::default();
@@ -1444,7 +1461,24 @@ pub fn show(
     if scrollbar(ui, emu, cells, style, rows) {
         ui.ctx().request_repaint();
     }
-    let term_state = emu.lock().unwrap().state();
+    let (term_state, alternate_generation) = {
+        let term = emu.lock().unwrap();
+        (term.state(), term.alternate_generation())
+    };
+    if alternate_generation != st.alternate_generation {
+        // Entering vim/less/top must discard the shell line even if the
+        // program starts without a keyboard event of its own. The generation
+        // also catches a full-screen program that entered and left between
+        // two draws.
+        st.line.clear();
+        st.line_origin = None;
+        st.pasted = false;
+        st.tabbed = false;
+        st.suggesting = false;
+        st.pick = 0;
+    }
+    st.alternate_generation = alternate_generation;
+    st.alternate_screen = term_state.alternate_screen;
 
     // A clipboard read started by a previous frame may have landed. The UI
     // never waits for `arboard`: a slow owner used to park the whole window
@@ -2063,6 +2097,25 @@ fn widen(emu: &Arc<Mutex<Emulator>>, sel: Selection, pointer: &egui::PointerStat
     Selection { start, end }
 }
 
+/// Actual painted cell size in physical pixels, for `CSI 16 t`.
+///
+/// `style.grid.cell` is in egui points. A 2x display paints each point as two
+/// pixels, and reporting the point value made full-screen programs size their
+/// images for a window half as large as the real one.
+fn cell_pixels(cell: Vec2, pixels_per_point: f32) -> (u16, u16) {
+    let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let convert = |value: f32| {
+        (value * scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u16
+    };
+    (convert(cell.x), convert(cell.y))
+}
+
 /// Grid coordinates of a pixel position.
 fn cell_at(rect: Rect, cell: Vec2, pos: Pos2) -> Option<(u16, u16)> {
     if !rect.contains(pos) || cell.x <= 0.0 || cell.y <= 0.0 {
@@ -2090,6 +2143,16 @@ struct Link {
 /// sentence rather than to the address trimmed off.
 fn link_at(emu: &Arc<Mutex<Emulator>>, cells: Rect, cell: Vec2, pos: Pos2) -> Option<Link> {
     let (row, col) = cell_at(cells, cell, pos)?;
+    let explicit = {
+        let term = emu.lock().unwrap();
+        term.screen().hyperlink_at(row, col).map(str::to_owned)
+    };
+    if let Some(url) = explicit {
+        // An application-declared link wins over text scanning, including
+        // overlapping visible URLs. Unsupported schemes are not clickable:
+        // OSC 8 can name `file:` or a custom handler.
+        return allowed_link(&url).then_some(Link { url });
+    }
     // The row is collected one column at a time, so a wide character - which
     // occupies two grid columns but one string position - cannot shift the
     // mapping between what the pointer is over and what the scan found.
@@ -2105,6 +2168,17 @@ fn link_at(emu: &Arc<Mutex<Emulator>>, cells: Rect, cell: Vec2, pos: Pos2) -> Op
         }
     }
     url_at(&columns, col as usize).map(|url| Link { url })
+}
+
+/// Whether a link target is safe to hand to the desktop opener.
+fn allowed_link(url: &str) -> bool {
+    const MAX_LINK: usize = 4096;
+    !url.is_empty()
+        && url.len() <= MAX_LINK
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && ["https://", "http://", "ftp://"]
+            .iter()
+            .any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
 }
 
 /// The URL covering `column` in a row given one cell per grid column, if any.
@@ -2376,6 +2450,7 @@ fn keyboard_events(
             st.line.clear();
             st.line_origin = None;
             st.pasted = false;
+            st.tabbed = false;
             st.suggesting = false;
         } else {
             track_line(st, &event, held, emu);
@@ -4311,6 +4386,26 @@ mod tests {
         tx.send(Some("pasted".to_string())).unwrap();
         assert_eq!(state.poll_clipboard().as_deref(), Some("pasted"));
         assert!(state.clipboard_rx.is_none());
+    }
+
+    #[test]
+    fn only_browsable_osc8_schemes_are_clickable() {
+        assert!(allowed_link("https://example.com"));
+        assert!(allowed_link("HTTP://example.com"));
+        assert!(allowed_link("ftp://example.com/file"));
+        assert!(!allowed_link("file:///etc/passwd"));
+        assert!(!allowed_link("javascript:alert(1)"));
+        assert!(!allowed_link("https://example.com/a b"));
+        assert!(!allowed_link(""));
+    }
+
+    #[test]
+    fn csi_16_uses_physical_pixels_not_points() {
+        let cell = egui::vec2(8.0, 16.0);
+        assert_eq!(cell_pixels(cell, 1.0), (8, 16));
+        assert_eq!(cell_pixels(cell, 1.25), (10, 20));
+        assert_eq!(cell_pixels(cell, 2.0), (16, 32));
+        assert_eq!(cell_pixels(cell, 0.0), (8, 16));
     }
 
     /// A touchpad sends many small point deltas; they must not each become a

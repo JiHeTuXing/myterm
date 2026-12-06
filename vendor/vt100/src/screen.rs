@@ -62,6 +62,12 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    /// OSC 8 targets, indexed from one by the cells that carry them. A table
+    /// rather than an `Arc` per cell keeps the scrollback cell small.
+    links: Vec<std::sync::Arc<str>>,
+    current_link: u32,
+    link_bytes: usize,
+    alternate_generation: u64,
 }
 
 impl Screen {
@@ -81,6 +87,10 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            links: Vec::new(),
+            current_link: 0,
+            link_bytes: 0,
+            alternate_generation: 0,
         }
     }
 
@@ -538,6 +548,59 @@ impl Screen {
         // straightforward.
     }
 
+    /// Start or end an OSC 8 hyperlink. Every cell printed until the next
+    /// call carries the target, and scrolling moves the link with its text.
+    pub fn set_hyperlink(&mut self, link: Option<&str>) {
+        const MAX_LINK_LEN: usize = 4096;
+        const MAX_LINK_BYTES: usize = 256 * 1024;
+        let Some(link) = link else {
+            self.current_link = 0;
+            return;
+        };
+        // Bound both one target and the whole table. The table lives outside
+        // the scrollback byte budget, so an endless stream of unique links
+        // must not turn into unbounded memory.
+        if link.len() > MAX_LINK_LEN {
+            self.current_link = 0;
+            return;
+        }
+        // Reuse an existing entry: a shell that marks every prompt with the
+        // same link must not grow the table per prompt.
+        if let Some(index) = self.links.iter().position(|known| known.as_ref() == link) {
+            self.current_link = u32::try_from(index + 1).unwrap_or(0);
+            return;
+        }
+        // A cap keeps a hostile stream from making the table unbounded. An
+        // over-cap link is simply not clickable.
+        if self.links.len() >= 4096
+            || self.link_bytes.saturating_add(link.len()) > MAX_LINK_BYTES
+        {
+            self.current_link = 0;
+            return;
+        }
+        self.link_bytes = self.link_bytes.saturating_add(link.len());
+        self.links.push(std::sync::Arc::from(link));
+        self.current_link = u32::try_from(self.links.len()).unwrap_or(0);
+    }
+
+    /// Bumped on every entry and exit of the alternate screen. A program that
+    /// enters and leaves between two UI frames still changes this, so the shell
+    /// line can be discarded even when the final state is back to normal.
+    #[must_use]
+    pub fn alternate_generation(&self) -> u64 {
+        self.alternate_generation
+    }
+
+    /// The OSC 8 target attached to a visible cell, if any.
+    #[must_use]
+    pub fn hyperlink_at(&self, row: u16, col: u16) -> Option<&str> {
+        let id = self.cell(row, col)?.hyperlink();
+        if id == 0 {
+            return None;
+        }
+        self.links.get(usize::try_from(id).ok()? - 1).map(|s| s.as_ref())
+    }
+
     /// Returns the [`Cell`](crate::Cell) object at the given location in the
     /// terminal, if it exists.
     #[must_use]
@@ -659,12 +722,16 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
+        self.alternate_generation = self.alternate_generation.wrapping_add(1);
+        self.current_link = 0;
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
     }
 
     fn exit_alternate_grid(&mut self) {
+        self.alternate_generation = self.alternate_generation.wrapping_add(1);
+        self.current_link = 0;
         self.clear_mode(MODE_ALTERNATE_SCREEN);
     }
 
@@ -827,6 +894,7 @@ impl Screen {
                 }
             }
         } else {
+            let hyperlink = self.current_link;
             if self
                 .grid()
                 .drawing_cell(pos)
@@ -878,6 +946,9 @@ impl Screen {
                     // wide character, so it must have the second half of the
                     // wide character after it.
                     .unwrap();
+                // This cell was the second half of a wide character the new
+                // character is overwriting. Leave a blank, not a blank that
+                // still carries the old link.
                 next_cell.set(' ', attrs);
             }
 
@@ -890,6 +961,7 @@ impl Screen {
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
             cell.set(c, attrs);
+            cell.set_hyperlink(hyperlink);
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
@@ -945,6 +1017,7 @@ impl Screen {
                     // into account.
                     .unwrap();
                 next_cell.clear(crate::attrs::Attrs::default());
+                next_cell.set_hyperlink(hyperlink);
                 next_cell.set_wide_continuation(true);
                 self.grid_mut().col_inc(1);
             }

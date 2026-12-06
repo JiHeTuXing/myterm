@@ -89,22 +89,26 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>> {
 /// Browsing may show a truncated folder with a warning; a recursive copy or
 /// delete must not treat that partial list as complete.
 pub async fn list_with_status(sftp: &SftpSession, path: &str) -> Result<(Vec<Entry>, bool)> {
+    list_with_status_cancellable(sftp, path, None).await
+}
+
+/// List a directory while a transfer is running, checking the cancel flag
+/// between SFTP pages instead of only after the whole listing returns.
+pub async fn list_with_status_cancellable(
+    sftp: &SftpSession,
+    path: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<Entry>, bool)> {
     // A server can return an arbitrarily large directory. The UI cannot show
     // more than a screen at once, and an unbounded Vec here is a remote OOM
     // lever; the same cap the workspace HTTP API uses is enough for a person.
     const MAX_ENTRIES: usize = 10_000;
-    let read = sftp
-        .read_dir(path)
+    let (read, truncated) = sftp
+        .read_dir_limited_cancellable(path, MAX_ENTRIES, cancel)
         .await
         .with_context(|| format!("listing {path}"))?;
     let mut out = Vec::new();
-    let mut truncated = false;
     for entry in read {
-        if out.len() >= MAX_ENTRIES {
-            log::warn!("listing {path}: stopping at {MAX_ENTRIES} entries");
-            truncated = true;
-            break;
-        }
         let name = entry.file_name();
         if name == "." || name == ".." {
             continue;
@@ -179,7 +183,25 @@ pub async fn stat(sftp: &SftpSession, path: &str) -> Result<Stat> {
         // A dangling link is the usual reason for that to fail.
         Err(_) => sftp.metadata(path).await.context(format!("stat {path}"))?,
     };
-    Ok(Stat {
+    Ok(stat_from_meta(meta))
+}
+
+/// LSTAT with the distinction between "absent" and "could not ask".
+///
+/// An upload must not treat a permission error or an unsupported LSTAT as a
+/// new file: that could replace a directory entry the user meant to preserve.
+pub async fn lstat_opt(sftp: &SftpSession, path: &str) -> Result<Option<Stat>> {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    match sftp.symlink_metadata(path).await {
+        Ok(meta) => Ok(Some(stat_from_meta(meta))),
+        Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("lstat {path}")),
+    }
+}
+
+fn stat_from_meta(meta: russh_sftp::client::fs::Metadata) -> Stat {
+    Stat {
         kind: match meta.file_type() {
             FileType::Dir => Kind::Directory,
             FileType::Symlink => Kind::Symlink,
@@ -192,7 +214,7 @@ pub async fn stat(sftp: &SftpSession, path: &str) -> Result<Stat> {
         accessed: to_unix(meta.accessed()),
         owner: named(meta.user, meta.uid),
         group: named(meta.group, meta.gid),
-    })
+    }
 }
 
 /// `root (0)`, or whichever half the server was willing to name.

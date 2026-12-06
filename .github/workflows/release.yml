@@ -55,7 +55,7 @@ jobs:
             libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
             libgl1 libegl1 xdotool
       - name: Build (release, for the round-trip check)
-        run: cargo build --release -j 2
+        run: cargo build --release --locked -j 2
       - name: No synchronous X round trips on the frame path
         # `bash`, not the executable bit: a checkout on a filesystem or a merge
         # that loses the mode should not turn this check into exit 126.

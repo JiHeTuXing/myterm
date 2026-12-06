@@ -2,9 +2,9 @@
 
 Patched copies of dependencies, and nothing else. Every change is listed here
 with the reason, so an upgrade can be merged by hand instead of by diff-reading
-three crates.
+each crate.
 
-All four are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
+All five are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
 here touches `/home/lmz/vendor`, which is the offline registry for the whole
 machine.
 
@@ -120,6 +120,47 @@ version. eframe 0.38.0 (`run.rs:227/382`, `glow_integration.rs:796/895/1433/
 1603/1612`) has more call sites than 0.36.2, not fewer. egui PR #7760 ("receive
 window scale factor and size via events") is still an open draft.
 
+## `russh-sftp` 3.0.1
+
+**1. `read_dir_limited`.** The upstream `read_dir` collects every NAME page
+before returning, so a server can make the client allocate an unbounded
+directory. The new method stops after `max` visible entries and reports
+whether there was another one.
+
+- `.` and `..` do not count against the cap: a directory with exactly `max`
+  real entries is not reported as truncated just because the server also sent
+  its dot entries.
+- The handle is closed on every exit, including a read error, a truncated
+  listing and a server that returns empty NAME pages without progress. The
+  close is bounded by a five second timeout.
+- A server that answers `READDIR` with an endless run of empty NAME pages is
+  stopped after 1024 pages instead of spinning forever. Only pages with at
+  least one non-dot entry reset that progress counter.
+- A future dropped while waiting for READDIR still closes the handle: a
+  `Drop` guard calls the existing synchronous `close_nowait`. Normal completion
+  uses a bounded five second CLOSE wait and re-checks that the reply is an OK
+  STATUS; a failed or malformed acknowledgement is returned to the caller.
+- OPENDIR runs in a small task with a oneshot back to the caller. If the
+  caller is cancelled before receiving the HANDLE, the late HANDLE is closed
+  with `close_nowait` instead of being discarded. OPENDIR has a per-request
+  180 second timeout; if it expires, or the HANDLE can no longer be
+  attributed, the SFTP subsystem is closed and marked so the connection actor
+  opens a fresh one.
+- The listing keeps at most 10,000 visible entries and 16 MiB of names and
+  metadata. Exceeding either cap reports `truncated`, which recursive callers
+  already treat as an incomplete listing.
+- `read_dir_limited_cancellable` checks a transfer's cancel flag between
+  pages; `list_with_status_cancellable` uses it for recursive downloads.
+- `close_nowait` carries `#[allow(deprecated)]` for `Atomic::fetch_update`; the
+  alternative name is newer than this crate's MSRV, and this is the only
+  change in `rawsession.rs`.
+
+Callers that only need the cap use `read_dir_limited`; recursive copy/delete
+still refuse to treat a truncated list as complete. Removing this: delete
+`vendor/russh-sftp`, drop the patch entry, and restore the `sftp::list` cap in
+`src/ssh/sftp.rs` to the upstream whole-directory `read_dir` (which loses the
+memory bound).
+
 ## `vt100` 0.16.2
 
 **1. Scrollback can be trimmed after a resize.** `Screen::set_scrollback_len`
@@ -128,7 +169,21 @@ only resizes the visible rows on `set_size`; new rows use the new column count.
 A 64 MB budget therefore has to lower the row count when the window becomes
 wider, and the original public API had no setter.
 
-Only `src/screen.rs` and `src/grid.rs` changed. Removing this: delete
-`vendor/vt100`, drop the patch entry, rebuild, and expect wide-window
-scrollback memory to exceed the budget again. The upstream crate is MIT
-licensed; its `LICENSE` is kept alongside the source.
+**2. OSC 8 hyperlinks.** `Screen` keeps a bounded table of link targets and
+each `Cell` stores a small index, so a hyperlink scrolls with its text and
+`link_at` can prefer the application-declared URL over text scanning. The
+table is capped at 4096 targets; an over-cap link is simply not clickable.
+Only `http`, `https` and `ftp` targets are opened.
+
+**3. Alternate-screen generation.** `Screen::alternate_generation` counts
+entries and exits so the UI can discard a command line even when a full-screen
+program entered and left between two draws.
+
+**4. OSC 8 parameter overflow.** A target that reaches vte's 16-parameter
+limit is rejected rather than stored truncated.
+
+Only `src/screen.rs`, `src/grid.rs`, `src/cell.rs` and `src/perform.rs`
+changed. Removing this: delete `vendor/vt100`, drop the patch entry, rebuild,
+and expect wide-window scrollback memory to exceed the budget again and OSC 8
+links to be ignored. The upstream crate is MIT licensed; its `LICENSE` is kept
+alongside the source.

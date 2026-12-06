@@ -71,6 +71,7 @@ async fn connect() -> Connection {
         keepalive: None,
         keepalive_max: 0,
         prompter,
+        persist_host_keys: true,
     };
     Connection::connect(opts).await.expect("connect")
 }

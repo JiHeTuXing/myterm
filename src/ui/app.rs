@@ -304,8 +304,19 @@ pub struct Find {
     hits: Vec<crate::terminal::SearchHit>,
     /// Index into `hits`, or `None` before anything was searched for.
     current: Option<usize>,
+    /// The selected hit's stable line number and column, so new output does
+    /// not move the selection to a different match.
+    current_absolute: Option<(usize, u16)>,
     /// The text `hits` were computed for.
     for_needle: String,
+    /// The emulator's output counter and size when `hits` were computed.
+    /// New output moves every scrollback offset, so a cached hit list becomes
+    /// stale even when the needle did not change.
+    for_tick: u64,
+    for_size: (u16, u16),
+    /// When the last search ran, so a busy shell cannot force a full
+    /// scrollback scan on every frame.
+    scanned: std::time::Instant,
 }
 
 impl Find {
@@ -314,7 +325,11 @@ impl Find {
             needle: String::new(),
             hits: Vec::new(),
             current: None,
+            current_absolute: None,
             for_needle: String::new(),
+            for_tick: 0,
+            for_size: (0, 0),
+            scanned: std::time::Instant::now(),
         }
     }
 
@@ -324,11 +339,59 @@ impl Find {
     /// Returns how many matches there are and which one is current, for the
     /// bar to show.
     fn refresh(&mut self, emu: &mut Emulator) -> (usize, Option<usize>) {
-        if self.needle != self.for_needle {
+        let tick = emu.output_tick;
+        let size = emu.size();
+        let needle_changed = self.needle != self.for_needle;
+        let content_changed = tick != self.for_tick || size != self.for_size;
+        // A look at the whole scrollback is cheap enough when the needle
+        // changes, but a shell printing continuously would otherwise make it
+        // every frame. Four scans per second still notices new matches while
+        // the user is looking at them.
+        let due = needle_changed
+            || (content_changed
+                && self.scanned.elapsed() >= std::time::Duration::from_millis(250));
+        if due {
+            if self.needle.is_empty() {
+                self.hits.clear();
+                self.current = None;
+                self.current_absolute = None;
+            } else {
+                self.hits = emu.search(&self.needle);
+                let selected_absolute = if needle_changed {
+                    None
+                } else {
+                    self.current_absolute
+                };
+                self.current = if self.hits.is_empty() {
+                    None
+                } else if let Some((absolute, col)) = selected_absolute {
+                    // New output must not drag the user to a different match.
+                    let index = self
+                        .hits
+                        .iter()
+                        .position(|hit| hit.absolute == absolute && hit.col == col)
+                        .or_else(|| {
+                            self.hits
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, hit)| hit.absolute.abs_diff(absolute))
+                                .map(|(index, _)| index)
+                        })
+                        .unwrap_or(0);
+                    Some(index)
+                } else {
+                    // The newest match is where the eye already is: the prompt.
+                    Some(0)
+                };
+                self.current_absolute = self
+                    .current
+                    .and_then(|index| self.hits.get(index))
+                    .map(|hit| (hit.absolute, hit.col));
+            }
             self.for_needle = self.needle.clone();
-            self.hits = emu.search(&self.needle);
-            // The newest match is where the eye already is: the prompt.
-            self.current = (!self.hits.is_empty()).then_some(0);
+            self.for_tick = tick;
+            self.for_size = size;
+            self.scanned = std::time::Instant::now();
         }
         if let Some(index) = self.current {
             if let Some(hit) = self.hits.get(index) {
@@ -350,6 +413,7 @@ impl Find {
             None => 0,
         };
         self.current = Some(next);
+        self.current_absolute = self.hits.get(next).map(|hit| (hit.absolute, hit.col));
         if let Some(hit) = self.hits.get(next) {
             emu.scroll_to(hit.scrollback);
         }
@@ -759,6 +823,11 @@ pub struct App {
     history: Arc<Mutex<crate::history::History>>,
     /// This window may show the profile but must not persist it.
     read_only: bool,
+    /// Test fixtures share the process-wide persistence queue; another test's
+    /// deliberate write failure must not pop a modal into this app and steal
+    /// focus from the frame it is measuring.
+    #[cfg(test)]
+    suppress_storage_errors: bool,
     /// When the history was last written, so a busy shell does not rewrite the
     /// file on every command.
     history_saved: Option<std::time::Instant>,
@@ -815,6 +884,12 @@ pub struct App {
     /// rewriting the file every few seconds.
     layout_saved: Option<std::time::Instant>,
     layout_signature: u64,
+    /// The user closed the last restorable tab, so an empty layout must be
+    /// written even though the ordinary timer preserves empty windows.
+    layout_clear_pending: bool,
+    /// Earliest time a failed config.toml.bak write should be tried again;
+    /// without it a broken disk would retry the same backup every frame.
+    backup_retry_at: Option<std::time::Instant>,
 }
 
 /// Width of the side tab strip while it is collapsed to icons.
@@ -831,8 +906,10 @@ impl App {
     pub fn with_startup(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         #[cfg(target_os = "windows")]
         super::windows_caption::initialize(cc);
-        let read_only =
-            startup.read_only || startup.connection.as_ref().is_some_and(|s| s.jumpserver);
+        // main decides this from the lock/pipe ownership. A Windows pipe owner
+        // that started as JumpServer is still the sole writer; OR-ing the
+        // connection flag here made all later ordinary tabs read-only.
+        let read_only = startup.read_only;
         let mut store = if read_only {
             Store::load_read_only()
         } else {
@@ -925,6 +1002,8 @@ impl App {
                 ),
             )),
             read_only,
+            #[cfg(test)]
+            suppress_storage_errors: false,
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -958,6 +1037,8 @@ impl App {
             settings_saved: None,
             layout_saved: None,
             layout_signature: 0,
+            layout_clear_pending: false,
+            backup_retry_at: None,
         };
         app.apply_theme(&cc.egui_ctx);
         if app.deferred_startup.is_none() && !startup.recover {
@@ -1004,7 +1085,7 @@ impl App {
                 // than kept: the save path refuses to overwrite an empty
                 // layout, which means it would otherwise sit there forever
                 // being skipped.
-                if had > 0 && app.tabs.is_empty() {
+                if !read_only && had > 0 && app.tabs.is_empty() {
                     if let Err(err) = crate::session_state::WindowState::discard() {
                         log::warn!("removing an unusable window layout: {err}");
                     }
@@ -1224,6 +1305,7 @@ impl App {
         tab.panes
             .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
         let at = tab.focused.min(tab.panes.len().saturating_sub(2));
+        let old = tab.focused;
         let created = tab.panes.len() - 1;
         tab.insert_split(at, created, stacked, split_uid);
         tab.focused = created;
@@ -1231,6 +1313,7 @@ impl App {
         // is still handshaking, `pump_panes` starts it the moment the
         // connection is published.
         self.start_pane(index, created);
+        self.cancel_follow_for(index, old);
     }
 
     /// Start the shell for one view of a tab, when the tab has a connection
@@ -1984,8 +2067,10 @@ impl App {
         });
         let runtime = self.runtime.clone();
         let prompter = self.prompter.clone();
+        let persist_host_keys = !self.read_only;
         runtime.spawn(async move {
-            let opts = ConnectOptions::from_session(&session, prompter);
+            let mut opts = ConnectOptions::from_session(&session, prompter);
+            opts.persist_host_keys = persist_host_keys;
             let conn = match Connection::connect(opts).await {
                 Ok(conn) => conn,
                 Err(err) => {
@@ -2081,10 +2166,12 @@ impl App {
         let runtime = self.runtime.clone();
         let prompter = self.prompter.clone();
         let queue = self.queue.clone();
+        let persist_host_keys = !self.read_only;
         let Some(ctx) = self.ctx.clone() else { return };
 
         runtime.spawn(async move {
-            let opts = ConnectOptions::from_session(&session, prompter);
+            let mut opts = ConnectOptions::from_session(&session, prompter);
+            opts.persist_host_keys = persist_host_keys;
             let conn = match Connection::connect(opts).await {
                 Ok(conn) => conn,
                 Err(err) => {
@@ -2180,12 +2267,21 @@ impl App {
         }
         // Closing the last restorable tab explicitly clears the saved layout.
         // The timer and exit paths still preserve it during an empty startup.
-        if self.store.config.restore_tabs
+        if !self.read_only
+            && self.store.config.restore_tabs
             && Self::is_saved_tab(&closed)
             && !self.tabs.iter().any(Self::is_saved_tab)
         {
-            match self.window_state().save_to(self.store.directory()) {
+            // Queue the empty layout through the same writer as every other
+            // snapshot. A synchronous write here could finish before an older
+            // non-empty snapshot still in the queue, which then restored the
+            // tabs the user had just closed.
+            self.layout_clear_pending = true;
+            match self.window_state().save_to_async(self.store.directory()) {
                 Ok(()) => {
+                    // The empty layout is queued. If the writer fails, the
+                    // error handler turns the pending bit back on.
+                    self.layout_clear_pending = false;
                     self.layout_signature = self.layout_now();
                     self.layout_saved = Some(std::time::Instant::now());
                 }
@@ -3100,20 +3196,77 @@ impl eframe::App for App {
                 browser.poll_background(&queue);
             }
         }
-        if let Some((path, error)) = crate::persist::take_error() {
-            // A failed background write means the revision must stay dirty.
-            // History gets a fresh autosave attempt; settings are retried by
-            // the normal dirty timer.
-            if path.file_name().and_then(|name| name.to_str()) == Some("history.toml") {
-                self.history_written = None;
-            } else {
-                self.dirty = true;
+        #[cfg(test)]
+        let mut save_errors = if self.suppress_storage_errors {
+            Vec::new()
+        } else {
+            crate::persist::take_errors()
+        };
+        #[cfg(not(test))]
+        let mut save_errors = crate::persist::take_errors();
+        #[cfg(test)]
+        let conflicts = if self.suppress_storage_errors {
+            Vec::new()
+        } else {
+            crate::persist::take_conflicts()
+        };
+        #[cfg(not(test))]
+        let conflicts = crate::persist::take_conflicts();
+        for path in conflicts {
+            if path == self.store.sessions_file()
+                || path.file_name().and_then(|name| name.to_str()) == Some("history.toml")
+            {
+                self.store.note_write_conflict();
+            }
+        }
+        if !save_errors.is_empty() {
+            let mut shown = Vec::new();
+            for (path, error) in save_errors.drain(..) {
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("history.toml") => self.history_written = None,
+                    Some("config.toml.bak") => {
+                        // The backup has its own timer; marking settings dirty
+                        // would also rewrite sessions for an unrelated file.
+                        self.backup_retry_at = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(30),
+                        );
+                    }
+                    Some("window.toml") => {
+                        // The snapshot was submitted but not written. Let the
+                        // layout timer build and submit it again, including an
+                        // explicit empty layout after the last tab was closed
+                        // (the timer otherwise preserves it).
+                        self.layout_signature = 0;
+                        self.layout_saved = Some(std::time::Instant::now());
+                        if !self.tabs.iter().any(Self::is_saved_tab) {
+                            self.layout_clear_pending = true;
+                        }
+                    }
+                    _ => self.dirty = true,
+                }
+                shown.push(format!("{}: {error}", path.display()));
             }
             self.storage_error = Some(format!(
-                "{}: {error}",
-                t!("Could not save settings or sessions")
+                "{}: {}",
+                t!("Could not save settings or sessions"),
+                shown.join("; ")
             ));
             ctx.request_repaint();
+        }
+        if let Some(at) = self.backup_retry_at {
+            let now = std::time::Instant::now();
+            if now >= at {
+                if self.store.retry_config_backup() {
+                    let next = now + std::time::Duration::from_secs(30);
+                    self.backup_retry_at = Some(next);
+                    ctx.request_repaint_after(next - now);
+                } else {
+                    self.backup_retry_at = None;
+                }
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
         }
         if self.background_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -3129,7 +3282,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(1_000));
         }
         self.autosave_layout(ctx);
-        self.autosave_history();
+        let vault_busy = self
+            .security
+            .as_ref()
+            .is_some_and(|dialog| dialog.blocks_persistence());
+        if !vault_busy && !self.store.sessions_conflicted() {
+            self.autosave_history();
+        }
         // Keep the watchdog's restart snapshot in step with the window. Done
         // after the layout autosave so a restart and a clean quit agree on what
         // the window looked like.
@@ -3432,8 +3591,24 @@ impl eframe::App for App {
             log::debug!("read-only window: not writing the shared profile");
             return;
         }
-        if let Err(err) = self.store.save_async() {
-            log::warn!("saving settings: {err}");
+        let vault_busy = self
+            .security
+            .as_ref()
+            .is_some_and(|dialog| dialog.blocks_persistence());
+        if vault_busy {
+            // The worker may not have written anything yet; a snapshot from
+            // here is still in the old format. The process may exit with the
+            // vault unchanged, which is the safe outcome.
+            log::debug!("vault change in progress: not writing the old session format");
+        } else {
+            if self.store.encryption_pending() && !self.store.sessions_conflicted() {
+                if let Err(err) = self.store.finish_encryption_pending() {
+                    log::warn!("finishing the encryption change: {err}");
+                }
+            }
+            if let Err(err) = self.store.save_async() {
+                log::warn!("saving settings: {err}");
+            }
         }
         // Both are already written on timers while the window is open; this is
         // the last chance to catch the seconds since the last tick.
@@ -3447,7 +3622,7 @@ impl eframe::App for App {
         // than what was there when the setting was turned off.
         if self.store.config.restore_tabs {
             let state = self.window_state();
-            if !state.tabs.is_empty() {
+            if !state.tabs.is_empty() || self.layout_clear_pending {
                 if let Err(err) = state.save_to_async(self.store.directory()) {
                     log::warn!("saving the window layout: {err}");
                 }
@@ -3456,9 +3631,16 @@ impl eframe::App for App {
         // A partial encryption migration may have left the vault unlocked but
         // history still in its old cipher state. Adopt the key before the last
         // save, or closing the window would write one plaintext snapshot.
-        self.sync_history_cipher();
-        if let Err(err) = self.history.lock().unwrap().save_async() {
-            log::warn!("saving the command history: {err}");
+        if !vault_busy && !self.store.sessions_conflicted() {
+            self.sync_history_cipher();
+            if let Err(err) = self
+                .history
+                .lock()
+                .unwrap()
+                .save_async_to(self.store.directory())
+            {
+                log::warn!("saving the command history: {err}");
+            }
         }
         // The writer thread is detached; give it a bounded chance to finish
         // rather than either waiting forever on a dead disk or dropping the
@@ -6473,6 +6655,11 @@ impl App {
                     if find.current.is_none() && find.needle.is_empty() && !field.has_focus() {
                         field.request_focus();
                     }
+                    // Output arriving inside the 250 ms scan throttle must
+                    // schedule the frame that rescans it.
+                    ui.ctx().request_repaint_after(
+                        std::time::Duration::from_millis(250),
+                    );
                     let (total, current) = find.refresh(&mut emu.lock().unwrap());
                     let label = match current {
                         Some(index) if total > 0 => t!("{0} of {1}", index + 1, total),
@@ -7812,11 +7999,14 @@ impl App {
                     // unticking it changed nothing until the next tab - which
                     // is why it looked like the setting did not work.
                     let suggest_was = self.store.config.history_suggest;
+                    let encryption_manageable =
+                        !self.read_only || self.store.sessions_locked();
                     if dialogs::settings_dialog(
                         ui,
                         &mut self.store.config,
                         &mut settings_open,
                         encrypted,
+                        encryption_manageable,
                         &mut security,
                         &mut self.lock_prompt,
                     ) {
@@ -7980,7 +8170,10 @@ impl App {
             self.show_about = false;
         }
 
-        if self.security.is_none() && self.store.needs_encryption_prompt() {
+        if !self.read_only
+            && self.security.is_none()
+            && self.store.needs_encryption_prompt()
+        {
             self.security = super::security::SecurityDialog::initial(&self.store);
         }
         if let Some(dialog) = &mut self.security {
@@ -8015,6 +8208,15 @@ impl App {
             }
         }
 
+        // A vault change owns the session file until it finishes. Submitting
+        // a snapshot produced for the old protection level could land after
+        // the encrypted replacement and roll it back to plaintext, so both
+        // the settings writer and the history timer wait it out.
+        let vault_busy = self
+            .security
+            .as_ref()
+            .is_some_and(|dialog| dialog.blocks_persistence());
+
         // A short quiet period, not every frame: a dragged slider sets `dirty`
         // for as long as the drag lasts, and each write is two fsync'd files.
         const SETTINGS_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
@@ -8022,7 +8224,9 @@ impl App {
         let due = self
             .settings_saved
             .is_none_or(|at| now.duration_since(at) >= SETTINGS_QUIET);
-        if self.dirty && due {
+        if vault_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.dirty && due {
             match self.store.save_async() {
                 Ok(()) => self.dirty = false,
                 Err(err) => {
@@ -8109,7 +8313,7 @@ impl App {
             return;
         }
         let revision = history.revision();
-        let result = history.save_async();
+        let result = history.save_async_to(self.store.directory());
         drop(history);
         match result {
             Ok(()) => self.history_written = Some(revision),
@@ -8153,7 +8357,7 @@ impl App {
         // This is checked every call, not only on the first frame: the restore
         // can be delayed behind an unlock prompt, and five seconds later the
         // first-frame-only guard would have let the empty write through.
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() && !self.layout_clear_pending {
             self.layout_saved = Some(std::time::Instant::now());
             return;
         }
@@ -8172,7 +8376,10 @@ impl App {
         // doing that every five seconds on a window nobody has touched was the
         // largest recurring allocation in an idle app.
         let signature = self.layout_now();
-        if signature == self.layout_signature && self.layout_saved.is_some() {
+        if signature == self.layout_signature
+            && self.layout_saved.is_some()
+            && !self.layout_clear_pending
+        {
             self.layout_saved = Some(now);
             return;
         }
@@ -8183,7 +8390,7 @@ impl App {
         // one of those produces an empty list while `self.tabs` is not - and
         // the guard above, which tests `self.tabs`, let it through. Five
         // seconds later the user's whole saved layout was replaced by nothing.
-        if state.tabs.is_empty() {
+        if state.tabs.is_empty() && !self.layout_clear_pending {
             self.layout_saved = Some(now);
             return;
         }
@@ -8191,8 +8398,12 @@ impl App {
             Ok(()) => {
                 self.layout_signature = signature;
                 self.layout_saved = Some(now);
+                self.layout_clear_pending = false;
             }
-            Err(err) => log::warn!("saving the window layout: {err}"),
+            Err(err) => {
+                self.layout_saved = Some(now);
+                log::warn!("saving the window layout: {err}");
+            }
         }
     }
 
@@ -9572,6 +9783,8 @@ mod tests {
             show_about: false,
             history: Arc::new(Mutex::new(crate::history::History::default())),
             read_only: false,
+            #[cfg(test)]
+            suppress_storage_errors: true,
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -9604,6 +9817,8 @@ mod tests {
             settings_saved: None,
             layout_saved: None,
             layout_signature: 0,
+            layout_clear_pending: false,
+            backup_retry_at: None,
         };
         (app, dir)
     }
@@ -10640,6 +10855,23 @@ mod tests {
         let find = app.tabs[0].find.as_ref().unwrap();
         assert_eq!(find.hits.len(), 2, "the bar found the wrong number of hits");
 
+        // Output that arrives while the bar is open must not leave a stale
+        // hit list behind.
+        app.tabs[0]
+            .panes[0]
+            .emu
+            .lock()
+            .unwrap()
+            .feed(b"four marker here\r\n");
+        app.tabs[0].find.as_mut().unwrap().scanned =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+        run(&mut app, &mut frame, vec![]);
+        assert_eq!(
+            app.tabs[0].find.as_ref().unwrap().hits.len(),
+            3,
+            "new output was not searched"
+        );
+
         // Stepping moves to the other match and stays inside the list.
         run(&mut app, &mut frame, vec![]);
         let before = app.tabs[0].find.as_ref().unwrap().current;
@@ -10652,6 +10884,24 @@ mod tests {
             before,
             app.tabs[0].find.as_ref().unwrap().current,
             "stepping did not move"
+        );
+        let selected = app.tabs[0].find.as_ref().unwrap().current_absolute;
+        // A later output burst refreshes the hit list but must not drag the
+        // user back to the newest match.
+        app.tabs[0]
+            .panes[0]
+            .emu
+            .lock()
+            .unwrap()
+            .feed(b"five marker here\r\n");
+        app.tabs[0].find.as_mut().unwrap().scanned =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+        run(&mut app, &mut frame, vec![]);
+        let find = app.tabs[0].find.as_ref().unwrap();
+        assert_eq!(find.hits.len(), 4, "the fifth match was not found");
+        assert_eq!(
+            find.current_absolute, selected,
+            "the selected hit drifted to another line"
         );
 
         // Closing hands the keyboard back to the grid.
@@ -11748,6 +11998,10 @@ mod tests {
         reopened.restore(saved);
         assert_eq!(reopened.tabs.len(), 1);
         reopened.close_tab(0);
+        assert!(crate::persist::flush_path(
+            &dir.path().join("window.toml"),
+            std::time::Duration::from_secs(10)
+        ));
 
         let saved = crate::session_state::WindowState::load_from(dir.path()).unwrap();
         assert!(saved.tabs.is_empty(), "the closed tab would reopen again");
