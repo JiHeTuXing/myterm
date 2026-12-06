@@ -849,15 +849,12 @@ impl App {
         let security = super::security::SecurityDialog::initial(&store);
         let deferred_startup =
             (store.sessions_locked() && startup.session.is_some()).then(|| startup.clone());
-        let storage_error = store
-            .config_error
-            .clone()
-            .or_else(|| {
-                store
-                    .session_error
-                    .as_ref()
-                    .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string())
-            });
+        let storage_error = store.config_error_text().or_else(|| {
+            store
+                .session_error
+                .as_ref()
+                .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string())
+        });
         let mut app = Self {
             #[cfg(windows)]
             instance: None,
@@ -2792,14 +2789,10 @@ fn add_cjk_fallback(fonts: &mut FontDefinitions) -> Option<String> {
         }
     }
     // Last resort: ask fontconfig for the face it would use for Chinese. The
-    // command is local and fast; the candidate list above is tried first so a
-    // machine without fontconfig still works.
-    let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", "sans-serif:lang=zh-cn"])
-        .output()
-        .ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if path.is_empty() || !std::path::Path::new(&path).exists() {
+    // command is local and fast, but it is still a subprocess on the startup
+    // path: never let a wedged fontconfig delay the first frame for ever.
+    let path = fc_match_cjk_path()?;
+    if !std::path::Path::new(&path).exists() {
         log::warn!("no Chinese font was found; labels may show as boxes");
         return None;
     }
@@ -2843,6 +2836,31 @@ fn tune_cjk_scale(fonts: &mut FontDefinitions, name: &str, size: f32) {
 
 /// Load the first font that exists and queue it behind the UI fonts.
 /// Returns its name so callers can tweak it further.
+/// Ask fontconfig for the Chinese face, with a hard one-second deadline.
+fn fc_match_cjk_path() -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("myterm-fc-match".into())
+        .spawn(move || {
+            let output = std::process::Command::new("fc-match")
+                .args(["-f", "%{file}", "sans-serif:lang=zh-cn"])
+                .output();
+            let path = output
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            let _ = tx.send(path);
+        })
+        .ok()?;
+    match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+        Ok(path) => Some(path),
+        Err(_) => {
+            log::warn!("fc-match did not answer within 1s; continuing without a CJK fallback");
+            None
+        }
+    }
+}
+
 fn install_fallback(
     fonts: &mut FontDefinitions,
     candidates: &[(&'static str, &'static str)],
@@ -3008,6 +3026,13 @@ impl eframe::App for App {
             if let Some(browser) = tab.browser.as_mut() {
                 browser.poll_background(&queue);
             }
+        }
+        if let Some(error) = crate::persist::take_error() {
+            self.storage_error = Some(format!(
+                "{}: {error}",
+                t!("Could not save settings or sessions")
+            ));
+            ctx.request_repaint();
         }
         if self.background_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));

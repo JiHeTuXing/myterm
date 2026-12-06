@@ -1269,6 +1269,15 @@ impl Config {
 // On-disk store
 // ---------------------------------------------------------------------------
 
+/// Why the live config was not used as-is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigErrorKind {
+    /// A valid `.bak` was found and loaded; saving is allowed.
+    Recovered,
+    /// No valid backup was found; the live file must not be overwritten.
+    Unavailable,
+}
+
 /// Everything we persist, with load/save helpers.
 pub struct Store {
     pub config: Config,
@@ -1280,7 +1289,7 @@ pub struct Store {
     access: SessionsAccess,
     pub session_error: Option<String>,
     /// Why `config.toml` was not used as-is, if anything.
-    pub config_error: Option<String>,
+    pub config_error: Option<ConfigErrorKind>,
     /// Set when the original config could not be read and no good backup
     /// exists. Settings then live for this run only; writing defaults back
     /// would destroy the very file the user needs to repair.
@@ -1314,6 +1323,21 @@ impl Store {
     /// Whether settings may be written back to `config.toml` this run.
     pub fn config_writable(&self) -> bool {
         !self.config_write_blocked
+    }
+
+    /// Translate the config problem after the UI language is known.
+    ///
+    /// `Store::load` runs before `i18n::set`, so storing a translated string
+    /// there froze the message in English for the whole Chinese run.
+    pub fn config_error_text(&self) -> Option<String> {
+        self.config_error.map(|kind| match kind {
+            ConfigErrorKind::Recovered => t!(
+                "config.toml was damaged; the last good settings were loaded from config.toml.bak."
+            ).to_string(),
+            ConfigErrorKind::Unavailable => t!(
+                "config.toml could not be read and no good backup exists; settings are temporary and the file will not be overwritten."
+            ).to_string(),
+        })
     }
 
     /// Fill in the saved password for a session that has none.
@@ -1432,17 +1456,13 @@ impl Store {
                 match read_toml_result::<Config>(&backup_path) {
                     Ok(Some(config)) => {
                         log::warn!("{err}; recovered settings from {}", backup_path.display());
-                        config_error = Some(t!(
-                            "config.toml was damaged; the last good settings were loaded from config.toml.bak."
-                        ).to_string());
+                        config_error = Some(ConfigErrorKind::Recovered);
                         config
                     }
                     _ => {
                         log::warn!("{err}; settings are temporary and will not be written back");
                         config_write_blocked = true;
-                        config_error = Some(t!(
-                            "config.toml could not be read and no good backup exists; settings are temporary and the file will not be overwritten."
-                        ).to_string());
+                        config_error = Some(ConfigErrorKind::Unavailable);
                         Config::default()
                     }
                 }

@@ -129,14 +129,17 @@ pub fn flush(limit: Duration) -> bool {
     }
 }
 
-/// The last write error, for a status line or a test.
-pub fn last_error() -> Option<String> {
+/// Take the last write error, if any, and clear it.
+///
+/// The UI polls this on its normal frame path; a failure to persist settings
+/// must be visible instead of only appearing in the journal.
+pub fn take_error() -> Option<String> {
     writer()
         .state
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .error
-        .clone()
+        .take()
 }
 
 fn run(writer: &'static Writer) {
@@ -180,6 +183,17 @@ mod tests {
         submit(path.clone(), b"new".to_vec(), "test");
         assert!(flush(Duration::from_secs(2)));
         assert_eq!(std::fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        submit(path, b"value".to_vec(), "test");
+        assert!(flush(Duration::from_secs(2)));
+        assert!(take_error().is_some(), "the write failure was not reported");
+        assert!(take_error().is_none(), "the error was reported twice");
     }
 
     #[test]

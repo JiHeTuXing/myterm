@@ -779,6 +779,26 @@ fn zh(key: &'static str) -> &'static str {
         "Sepia" => "暖纸",
         "OLED" => "OLED 纯黑",
         "Move this panel to the other side" => "把面板移到另一侧",
+        "config.toml was damaged; the last good settings were loaded from config.toml.bak." => {
+            "config.toml 已损坏；已从 config.toml.bak 加载上次有效设置。"
+        }
+        "config.toml could not be read and no good backup exists; settings are temporary and the file will not be overwritten." => {
+            "config.toml 无法读取且没有可用备份；本次设置是临时的，原文件不会被覆盖。"
+        }
+        "Close the bookmark editor before deleting this session" => "请先关闭书签编辑器，再删除这个会话",
+        "This bookmark was deleted" => "这个书签已被删除",
+        "The session was removed from the list while its editor was open. Save the edit as a new bookmark, or discard it." => {
+            "书签在编辑器打开期间被删除。要把修改保存为新书签，还是放弃？"
+        }
+        "Save as new bookmark" => "另存为新书签",
+        "Discard" => "放弃",
+        "Recovered bookmark" => "恢复的书签",
+        "Transfers that were in progress were not restored." => "进行中的传输未恢复。",
+        "Approximately {0} MB per view at the default width" => "默认宽度下每个视图约 {0} MB",
+        "{0} was unbound because {1} now uses it" => "{0} 已解绑，因为 {1} 现在使用该组合键",
+        "Command history is stored separately and is not covered by this password." => {
+            "命令历史单独存储，不受此密码保护。"
+        }
         "Fullscreen" => "全屏",
         "Focus mode" => "专注模式",
         "Follow terminal (probe)" => "跟随终端（探测模式）",
@@ -925,6 +945,18 @@ mod tests {
             "Sepia",
             "OLED",
             "Move this panel to the other side",
+            "config.toml was damaged; the last good settings were loaded from config.toml.bak.",
+            "config.toml could not be read and no good backup exists; settings are temporary and the file will not be overwritten.",
+            "Close the bookmark editor before deleting this session",
+            "This bookmark was deleted",
+            "The session was removed from the list while its editor was open. Save the edit as a new bookmark, or discard it.",
+            "Save as new bookmark",
+            "Discard",
+            "Recovered bookmark",
+            "Transfers that were in progress were not restored.",
+            "Approximately {0} MB per view at the default width",
+            "{0} was unbound because {1} now uses it",
+            "Command history is stored separately and is not covered by this password.",
             "File browser side",
             "Collapse the side tab bar to icons until hovered",
             "Expanded width",
