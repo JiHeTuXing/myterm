@@ -15,6 +15,8 @@
 //! * [`ui`] - the egui/eframe front-end (tabs, sidebar, file browser, dialogs).
 
 pub mod config;
+#[cfg(unix)]
+pub mod handoff;
 pub mod history;
 pub mod i18n;
 pub mod icon;

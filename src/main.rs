@@ -174,55 +174,51 @@ fn main() -> eframe::Result {
     // old process has already exited by the time it runs.
     //
     // Every ordinary launch takes the lock, including `--host` / `--session`.
-    // Those used to bypass it so a second destination could open its own
-    // window, but two windows sharing one settings directory overwrote each
-    // other's sessions, layout and history. The handoff that will put the new
-    // destination in a tab of the running window is a separate change; until
-    // then a second launch is refused with an explanation.
+    // If another window owns the directory, a local socket asks it to open the
+    // requested session as a new tab. Two windows sharing one settings
+    // directory overwrite each other's sessions, layout and history.
     //
-    // `--jumpserver` stays exempt for now: the JumpServer connector templates
-    // pass the temporary token on the command line and cannot yet be changed
-    // without confirming that client's transport. This is a documented gap,
-    // not the old silent bypass.
+    // `--jumpserver` stays exempt until its stdin/token transport is confirmed:
+    // the connector templates still pass a temporary token on the command line
+    // and cannot be changed without breaking that client.
+    #[cfg(unix)]
+    let mut handoff_seen = None;
     #[cfg(unix)]
     let _instance = if cli.is_jumpserver() {
-        log::warn!("--jumpserver bypasses the single-instance lock until the launch handoff is wired");
+        log::warn!(
+            "--jumpserver bypasses the single-instance lock until its token transport is confirmed"
+        );
         None
     } else {
         match myterm::single_instance::SingleInstance::acquire() {
-        Ok(Some(guard)) => Some(guard),
-        // Another window owns the directory. Say so and stop.
-        Ok(None) => {
-            let pid = myterm::single_instance::SingleInstance::owner_pid();
-            eprintln!(
-                "[myterm] another window is already running for this settings directory{}; \
-                 close it first, or start an isolated one with --profile <name>",
-                pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
-            );
-            // A launcher shows nothing on stderr, so say it visibly too. The
-            // dialog needs a helper the desktop may not have - the portal
-            // backend failed on a machine without zenity - so a failure here
-            // must not turn a clean refusal into a crash: the message above is
-            // already on stderr and in the journal.
-            // This launch will never open a window; stand the guard down before
-            // the possibly-blocking refusal dialog.
-            myterm::watchdog::disarm_startup_guard();
-            if std::env::var_os("DISPLAY").is_some() {
-                let _ = std::panic::catch_unwind(|| {
-                    rfd::MessageDialog::new()
-                        .set_title(APP_NAME)
-                        .set_level(rfd::MessageLevel::Warning)
-                        .set_description(format!(
-                            "myterm is already running{}.\n\nClose that window first, or start an isolated instance with `myterm --profile <name>`. If the window is not visible, it may have stopped responding - close it from the task manager and start it again.",
-                            pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
-                        ))
-                        .show();
-                });
+            Ok(Some(guard)) => {
+                match myterm::handoff::start() {
+                    Ok(server) => handoff_seen = Some(server),
+                    Err(err) => log::warn!("could not start the launch handoff: {err:#}"),
+                }
+                Some(guard)
             }
-            return Ok(());
-        }
-        // The lock file could not be created: starting is more useful than
-        // refusing because a settings directory is read-only.
+            Ok(None) => {
+                // Recovery and safe mode are the watchdog talking, not a user
+                // asking for another tab. Never let the running window swallow
+                // them; the old refusal is the honest answer.
+                if cli.is_recover() || cli.is_safe_mode() {
+                    return refuse_second_launch("this is a watchdog recovery launch");
+                }
+                match myterm::handoff::forward(&cli) {
+                    Ok(()) => {
+                        myterm::watchdog::disarm_startup_guard();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        return refuse_second_launch(&format!(
+                            "the running window did not accept the launch: {err:#}"
+                        ));
+                    }
+                }
+            }
+            // The lock file could not be created: starting is more useful than
+            // refusing because a settings directory is read-only.
             Err(err) => {
                 log::warn!("could not take the single-instance lock: {err}");
                 None
@@ -279,11 +275,41 @@ fn main() -> eframe::Result {
         },
         Box::new(move |cc| {
             let app = App::with_startup(cc, startup);
+            #[cfg(unix)]
+            let app = app.with_handoff(handoff_seen);
             #[cfg(windows)]
             let app = app.with_instance(instance);
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Explain why a second launch could not join the running window.
+///
+/// This process has no window and holds no lock; stand the startup guard down
+/// before the dialog, which may block looking for a helper the desktop lacks.
+#[cfg(unix)]
+fn refuse_second_launch(reason: &str) -> eframe::Result {
+    let pid = myterm::single_instance::SingleInstance::owner_pid();
+    eprintln!(
+        "[myterm] another window is already running for this settings directory{} but cannot \
+         take this launch ({reason}); close it first, or use --profile <name>",
+        pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+    );
+    myterm::watchdog::disarm_startup_guard();
+    if std::env::var_os("DISPLAY").is_some() {
+        let _ = std::panic::catch_unwind(|| {
+            rfd::MessageDialog::new()
+                .set_title(APP_NAME)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!(
+                    "myterm is already running{}.\n\nThis launch could not be handed to it: {reason}.\n\nClose that window, or start an isolated instance with `myterm --profile <name>`.",
+                    pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+                ))
+                .show();
+        });
+    }
+    Ok(())
 }
 
 /// The window and taskbar icon: the accent tile from [`icon`], which is also

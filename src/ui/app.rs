@@ -642,6 +642,8 @@ struct WorkspaceRunner {
 pub struct App {
     #[cfg(windows)]
     instance: Option<crate::instance::Instance>,
+    #[cfg(unix)]
+    handoff: Option<crate::handoff::Server>,
     store: Store,
     palette: Palette,
     /// The look last applied, so a change to it can be noticed. The palette
@@ -858,6 +860,8 @@ impl App {
         let mut app = Self {
             #[cfg(windows)]
             instance: None,
+            #[cfg(unix)]
+            handoff: None,
             store,
             palette,
             theme: initial_theme,
@@ -1000,6 +1004,28 @@ impl App {
         crate::watchdog::record_startup_facts();
         cc.egui_ctx.request_repaint();
         app
+    }
+
+    #[cfg(unix)]
+    pub fn with_handoff(mut self, handoff: Option<crate::handoff::Server>) -> Self {
+        self.handoff = handoff;
+        self
+    }
+
+    #[cfg(unix)]
+    fn poll_handoff(&mut self, ctx: &Context) {
+        let mut launches = Vec::new();
+        if let Some(handoff) = &self.handoff {
+            handoff.attach(ctx);
+            while let Some(args) = handoff.try_recv() {
+                launches.push(args);
+            }
+        }
+        for args in launches {
+            self.startup(&args.into_startup(&self.store.config));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
     }
 
     #[cfg(windows)]
@@ -3005,6 +3031,8 @@ impl eframe::App for App {
         self.ctx = Some(ctx.clone());
         #[cfg(windows)]
         self.poll_launches(ctx);
+        #[cfg(unix)]
+        self.poll_handoff(ctx);
         self.poll_prompts();
         if self.poll_connections() {
             // A session that went away is worth announcing now rather than the
@@ -9328,6 +9356,8 @@ mod tests {
         let app = App {
             #[cfg(windows)]
             instance: None,
+            #[cfg(unix)]
+            handoff: None,
             theme: store.config.theme,
             store,
             palette,
