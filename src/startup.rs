@@ -27,6 +27,12 @@ pub struct Startup {
     /// setting, by safe mode, or because the startup probe could not get an
     /// answer from it.
     pub ime_disabled: bool,
+    /// This window may read the profile but must not write it.
+    ///
+    /// JumpServer launches are exempt from the single-instance lock, and a
+    /// launch that could not take the lock still opens. Either can overwrite a
+    /// profile owned by another window.
+    pub read_only: bool,
 }
 
 #[derive(Parser, Serialize, Deserialize)]
@@ -311,6 +317,7 @@ impl Args {
             recover: self.recover,
             safe_mode: self.safe_mode,
             ime_disabled: false,
+            read_only: false,
         }
     }
 }

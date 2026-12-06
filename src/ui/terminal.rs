@@ -128,6 +128,9 @@ pub struct State {
     /// filed as a command. A paste is how a certificate or a here-document body
     /// arrives, and those used to fill the history.
     pasted: bool,
+    /// The user pressed Tab/BackTab on this line, so a screen result longer
+    /// than the buffer may be a shell completion rather than unrelated output.
+    tabbed: bool,
     /// The last committed line looked like `cd`, `pushd` or `popd`. The app
     /// uses this as a one-shot trigger for the /proc fallback, not as a path.
     cwd_command: bool,
@@ -182,6 +185,7 @@ impl Default for State {
             line: String::new(),
             line_origin: None,
             pasted: false,
+            tabbed: false,
             cwd_command: false,
             history: None,
             // Suggesting is the default; the setting turns it off.
@@ -552,12 +556,14 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
         } => {
             let ctrl = modifiers.ctrl || modifiers.command;
             match key {
+                egui::Key::Tab => st.tabbed = true,
                 egui::Key::Enter => commit_line(st, emu),
                 egui::Key::Backspace => {
                     st.line.pop();
                     if st.line.is_empty() {
                         st.line_origin = None;
                         st.pasted = false;
+                        st.tabbed = false;
                     }
                 }
                 // Ctrl+C and Ctrl+U both throw the line away in every shell
@@ -566,6 +572,7 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
                     st.line.clear();
                     st.line_origin = None;
                     st.pasted = false;
+                    st.tabbed = false;
                     st.suggesting = false;
                     st.pick = 0;
                     st.pick_moved = false;
@@ -630,6 +637,7 @@ fn line_was_completed(typed: &str, seen: &str) -> bool {
 fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
     let typed = std::mem::take(&mut st.line);
     let pasted = std::mem::replace(&mut st.pasted, false);
+    let tabbed = std::mem::replace(&mut st.tabbed, false);
     let origin = st.line_origin.take();
     st.suggesting = false;
     st.pick = 0;
@@ -671,9 +679,15 @@ fn commit_line(st: &mut State, emu: &Arc<Mutex<Emulator>>) {
     // complete echo; record nothing, but keep the directory trigger. This is
     // deliberate: a password prompt that echoes one character is exactly a
     // prefix too, and history is plaintext once the vault is off.
-    let line = if !typed.is_empty() && seen.starts_with(typed.as_str()) {
+    let line = if !typed.is_empty() && seen == typed {
         Some(seen)
-    } else if !typed.is_empty() && line_was_completed(&typed, &seen) {
+    } else if tabbed
+        && !typed.is_empty()
+        && (seen.starts_with(typed.as_str()) || line_was_completed(&typed, &seen))
+    {
+        // A longer screen result is only a completion when the user asked for
+        // one. Without this, unrelated output that happened to follow the
+        // prompt could be filed as the command.
         Some(seen)
     } else {
         None
@@ -1635,6 +1649,10 @@ pub fn show(
                         }
                     }
                 } else {
+                    // The selection is stored in visible rows. Once the
+                    // viewport moves those rows no longer name the same text,
+                    // so a later Copy would take the wrong cells.
+                    st.selection = None;
                     emu.lock().unwrap().scroll(lines);
                     ui.ctx().request_repaint();
                 }
@@ -2717,6 +2735,7 @@ mod tests {
         st.history = Some(history.clone());
         st.line = "kvi --flag".into();
         st.line_origin = Some((0, 0, 40));
+        st.tabbed = true;
         commit_line(&mut st, &emu);
         assert_eq!(
             history.lock().unwrap().recent().next().map(String::as_str),
@@ -2756,6 +2775,21 @@ mod tests {
             None,
             "an unproven tail was written to history"
         );
+    }
+
+    /// Output that follows the prompt must not be filed as the command when
+    /// the user never asked for completion.
+    #[test]
+    fn extra_screen_output_is_not_filed_without_a_tab() {
+        let history = Arc::new(Mutex::new(crate::history::History::default()));
+        let emu = Arc::new(Mutex::new(Emulator::new(6, 40, 0)));
+        emu.lock().unwrap().feed(b"ls -l\nfile-a\nfile-b\n");
+        let mut st = State::default();
+        st.history = Some(history.clone());
+        st.line = "ls -l".into();
+        st.line_origin = Some((0, 0, 40));
+        commit_line(&mut st, &emu);
+        assert_eq!(history.lock().unwrap().recent().next(), None);
     }
 
     /// A password prompt that echoed only its first character is a prefix, not
@@ -2868,6 +2902,13 @@ mod tests {
             track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
         }
         assert_eq!(st.line, "kvi");
+        // The user's Tab asks the shell for completion.
+        track_line(
+            &mut st,
+            &key_event(egui::Key::Tab, Modifiers::default()),
+            Modifiers::default(),
+            &emu,
+        );
         // The shell completes and echoes the rest; the buffer knows nothing.
         emu.lock().unwrap().feed(b"rsh");
         assert_eq!(st.line, "kvi", "the model does not see the completion");

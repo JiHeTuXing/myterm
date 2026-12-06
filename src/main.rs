@@ -181,6 +181,10 @@ fn main() -> eframe::Result {
     // `--jumpserver` stays exempt until its stdin/token transport is confirmed:
     // the connector templates still pass a temporary token on the command line
     // and cannot be changed without breaking that client.
+    // JumpServer is exempt from the lock, and a lock failure still opens a
+    // window. Both may hold an old snapshot; they must never write the profile.
+    #[allow(unused_mut)]
+    let mut read_only = cli.is_jumpserver();
     #[cfg(unix)]
     let mut handoff_seen = None;
     #[cfg(unix)]
@@ -221,6 +225,7 @@ fn main() -> eframe::Result {
             // refusing because a settings directory is read-only.
             Err(err) => {
                 log::warn!("could not take the single-instance lock: {err}");
+                read_only = true;
                 None
             }
         }
@@ -235,6 +240,7 @@ fn main() -> eframe::Result {
     let mut startup = cli.into_startup(&config);
     startup.safe_mode = safe_mode;
     startup.ime_disabled = ime_notice;
+    startup.read_only = read_only;
 
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([config.window_width, config.window_height])

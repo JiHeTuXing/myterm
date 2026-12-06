@@ -323,6 +323,12 @@ impl History {
         self.revision
     }
 
+    /// Whether the file is protected by the session vault (or would be once
+    /// the vault is unlocked). Used only for the history window's wording.
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self.cipher, Cipher::Sealed(_) | Cipher::Locked)
+    }
+
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.revision = self.revision.wrapping_add(1);

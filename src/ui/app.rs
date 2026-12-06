@@ -757,6 +757,8 @@ pub struct App {
     /// command is usually wanted on more than one host, and a per-host list
     /// would have the user typing it out again on the second one.
     history: Arc<Mutex<crate::history::History>>,
+    /// This window may show the profile but must not persist it.
+    read_only: bool,
     /// When the history was last written, so a busy shell does not rewrite the
     /// file on every command.
     history_saved: Option<std::time::Instant>,
@@ -829,7 +831,12 @@ impl App {
     pub fn with_startup(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         #[cfg(target_os = "windows")]
         super::windows_caption::initialize(cc);
-        let store = Store::load();
+        let mut store = Store::load();
+        let read_only =
+            startup.read_only || startup.connection.as_ref().is_some_and(|s| s.jumpserver);
+        if read_only {
+            store.make_read_only();
+        }
         let initial_theme = store.config.theme;
         i18n::set(resolve_lang(&store.config.language));
         let palette = store.config.palette();
@@ -860,7 +867,8 @@ impl App {
         // An encrypted history stays locked until the vault is unlocked. The
         // app adopts the key below, after the security dialog reports success.
         let history_key = store.history_key();
-        let history_locked = store.sessions_locked();
+        // Locked and unreadable session stores both forbid history writes.
+        let history_locked = !store.sessions_writable();
         let history_dir = store.directory().to_path_buf();
         let mut app = Self {
             #[cfg(windows)]
@@ -906,6 +914,7 @@ impl App {
                     history_locked,
                 ),
             )),
+            read_only,
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -1642,6 +1651,9 @@ impl App {
     /// anything, and the snapshot from a second earlier is what a restart
     /// needs - not a fresh one per frame.
     fn publish_recovery(&mut self) {
+        if self.read_only {
+            return;
+        }
         let mut clock = self.recovery_clock.get();
         let due = clock.due();
         self.recovery_clock.set(clock);
@@ -3396,6 +3408,10 @@ impl eframe::App for App {
         if self.focus_saved.is_some() {
             self.toggle_focus_mode();
         }
+        if self.read_only {
+            log::debug!("read-only window: not writing the shared profile");
+            return;
+        }
         if let Err(err) = self.store.save_async() {
             log::warn!("saving settings: {err}");
         }
@@ -4237,6 +4253,16 @@ impl App {
                 if let Some(tab) = self.tab_by_uid_mut(uid) {
                     tab.show_browser = browser;
                     tab.show_sidebar = sidebar;
+                    if browser {
+                        for pane in &mut tab.panes {
+                            pane.follow_checked = false;
+                            pane.cwd_check = None;
+                            pane.probe_rx = None;
+                            pane.force_probe = false;
+                            pane.probed_cwd = None;
+                            pane.prefer_probe = false;
+                        }
+                    }
                 }
             }
         } else {
@@ -4406,7 +4432,8 @@ impl App {
     /// Step the keyboard between the views of the tab on screen. A tab with a
     /// single view has nothing to step through.
     fn cycle_view(&mut self, delta: isize) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let index = self.active;
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         let count = tab.panes.len() as isize;
@@ -4414,8 +4441,10 @@ impl App {
             return;
         }
         let next = (tab.focused as isize + delta).rem_euclid(count) as usize;
+        let old = tab.focused;
         tab.focused = next;
         tab.panes[next].view.want_focus = true;
+        self.cancel_follow_for(index, old);
     }
 
     /// Grow or shrink the terminal font by one point, within sane limits.
@@ -4725,6 +4754,10 @@ impl App {
     /// bare `Ctrl` chord always reaches the shell.
     fn goto_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if index != self.active {
+                let old = self.tabs[self.active].focused;
+                self.cancel_follow_for(self.active, old);
+            }
             self.active = index;
             self.tabs[index].pane_mut().view.want_focus = true;
             // Looking at a tab is what clears its "something new" mark.
@@ -6338,6 +6371,8 @@ impl App {
 
         // A click anywhere in a view makes it the one the keyboard talks to.
         if response.clicked() && !focused {
+            let old = self.tabs[index].focused;
+            self.cancel_follow_for(index, old);
             self.tabs[index].focused = pane;
         }
 
@@ -6647,6 +6682,8 @@ impl App {
                 pane.cwd_check = None;
                 pane.prefer_probe = false;
                 pane.probe_fallback_osc7 = false;
+                pane.probe_rx = None;
+                pane.probed_cwd = None;
             }
             if let Some(browser) = tab.browser.as_mut() {
                 browser.follow_cwd = following;
@@ -6680,6 +6717,21 @@ impl App {
         // note) on every tab, which is how the control disappeared entirely.
         browser.follow_available = terminal;
         Some(browser)
+    }
+
+    /// Drop one pane's pending follow work.
+    ///
+    /// A receiver left behind by a pane the user switched away from can move
+    /// the browser when they return, and its result is no longer authoritative.
+    fn cancel_follow_for(&mut self, index: usize, pane: usize) {
+        if let Some(pane) = self.tabs.get_mut(index).and_then(|tab| tab.panes.get_mut(pane)) {
+            pane.cwd_check = None;
+            pane.probe_rx = None;
+            pane.force_probe = false;
+            pane.probed_cwd = None;
+            pane.prefer_probe = false;
+            pane.probe_fallback_osc7 = false;
+        }
     }
 
     /// Feed the browser the focused view's latest reported directory, and walk
@@ -7818,11 +7870,13 @@ impl App {
                     // frame opens it again.
                     let mut open = self.show_history;
                     let mut guard = history.lock().unwrap();
+                    let protected = guard.is_encrypted();
                     let chosen = crate::ui::history_ui::history_window(
                         ui,
                         &mut guard,
                         &mut open,
                         &mut self.history_query,
+                        protected,
                     );
                     drop(guard);
                     if let Some(line) = chosen {
@@ -8004,6 +8058,9 @@ impl App {
     /// history - so this is written every ten seconds rather than on every
     /// command, and a failed write is a warning rather than a dialog.
     fn autosave_history(&mut self) {
+        if self.read_only {
+            return;
+        }
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
         let now = std::time::Instant::now();
         if let Some(last) = self.history_saved {
@@ -8025,11 +8082,23 @@ impl App {
             return;
         }
         let revision = history.revision();
-        if let Err(err) = history.save_async() {
-            log::warn!("saving the command history: {err}");
-        }
+        let result = history.save_async();
         drop(history);
-        self.history_written = Some(revision);
+        match result {
+            Ok(()) => self.history_written = Some(revision),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Locked or unavailable history: remember the attempt so the
+                // ten-second timer does not log the same refusal for ever.
+                // Unlocking bumps the revision and starts a new write.
+                self.history_written = Some(revision);
+                log::debug!("history is not writable yet: {err}");
+            }
+            Err(err) => {
+                // Leave the revision dirty so a transient write failure is
+                // retried on the next tick instead of being considered saved.
+                log::warn!("saving the command history: {err}");
+            }
+        }
         self.history_saved = Some(now);
     }
 
@@ -8041,6 +8110,9 @@ impl App {
     /// session. Five seconds bounds what a hard kill can lose to the last few
     /// seconds of arrangement, which is far less than "everything".
     fn autosave_layout(&mut self, ctx: &Context) {
+        if self.read_only {
+            return;
+        }
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
         if !self.store.config.restore_tabs {
             return;
@@ -9472,6 +9544,7 @@ mod tests {
             send_due: None,
             show_about: false,
             history: Arc::new(Mutex::new(crate::history::History::default())),
+            read_only: false,
             history_saved: None,
             history_written: None,
             show_history: false,
@@ -11279,6 +11352,23 @@ mod tests {
         assert!(!app.tabs[0].panes[0].force_probe);
         assert!(app.tabs[0].panes[0].probed_cwd.is_none());
         assert!(!app.background_work(), "a hidden dock kept the UI awake");
+    }
+
+    #[test]
+    fn leaving_focus_mode_rechecks_follow() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "127.0.0.1".into();
+        app.new_tab(session);
+        app.tabs[0].show_browser = true;
+        app.tabs[0].browser = Some(Browser::new());
+        app.tabs[0].panes[0].follow_checked = true;
+        app.toggle_focus_mode();
+        app.toggle_focus_mode();
+        assert!(
+            !app.tabs[0].panes[0].follow_checked,
+            "the restored dock did not re-run the initial follow check"
+        );
     }
 
     #[test]

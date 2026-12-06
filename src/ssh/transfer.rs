@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use russh_sftp::client::SftpSession;
@@ -530,13 +530,12 @@ where
     log::debug!("{direction:?} starting");
     match fut.await {
         Ok(()) => {
+            // The future only returns Ok after its commit point. A cancel that
+            // raced with the final rename did not undo the write, so reporting
+            // Cancelled here would be a lie.
             let mut p = state.lock().unwrap();
-            if cancel.load(Ordering::Relaxed) {
-                p.phase = Phase::Cancelled;
-            } else {
-                p.phase = Phase::Done;
-                p.finished = Some(Instant::now());
-            }
+            p.phase = Phase::Done;
+            p.finished = Some(Instant::now());
         }
         Err(err) => {
             let mut p = state.lock().unwrap();
@@ -642,25 +641,43 @@ async fn upload_file(
     }
     let meta = tokio::fs::metadata(local).await?;
     let mut file = tokio::fs::File::open(local).await?;
+    let target = sftp::stat(sftp, remote).await.ok();
+    if let Some(target) = &target {
+        if target.kind != sftp::Kind::File {
+            bail!("refusing to replace a non-regular file at {remote}");
+        }
+    }
+    let mode = target
+        .as_ref()
+        .map(|target| target.mode & 0o777)
+        .filter(|mode| *mode != 0)
+        .unwrap_or(0o600);
     let temp = remote_upload_temp(remote);
-    let mut dst = sftp::open_write(sftp, &temp).await?;
+    let mut dst = sftp::open_new(sftp, &temp).await?;
+    if let Err(err) = sftp::set_mode(sftp, &temp, mode).await {
+        drop(dst);
+        let _ = sftp.remove_file(&temp).await;
+        return Err(err.context(format!("setting permissions on {temp}")));
+    }
+    async fn cleanup(sftp: &SftpSession, temp: &str) {
+        let _ = sftp.remove_file(temp).await;
+    }
     {
         let mut p = state.lock().unwrap();
         p.total = p.total.saturating_add(meta.len());
         p.current = remote.to_string();
     }
-    async fn cleanup(sftp: &SftpSession, temp: &str) {
-        let _ = sftp.remove_file(temp).await;
-    }
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
+            drop(dst);
             cleanup(sftp, &temp).await;
             bail!("cancelled");
         }
         let n = match file.read(&mut buf).await {
             Ok(n) => n,
             Err(err) => {
+                drop(dst);
                 cleanup(sftp, &temp).await;
                 return Err(err.into());
             }
@@ -669,42 +686,98 @@ async fn upload_file(
             break;
         }
         if let Err(err) = dst.write_all(&buf[..n]).await {
+            drop(dst);
             cleanup(sftp, &temp).await;
             return Err(err.into());
         }
         state.lock().unwrap().done += n as u64;
     }
-    if let Err(err) = dst.flush().await {
-        cleanup(sftp, &temp).await;
-        return Err(err.into());
+    match tokio::time::timeout(Duration::from_secs(30), dst.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            drop(dst);
+            cleanup(sftp, &temp).await;
+            return Err(err.into());
+        }
+        Err(err) => {
+            drop(dst);
+            cleanup(sftp, &temp).await;
+            bail!("upload flush timed out: {err}");
+        }
     }
     // `shutdown` waits for outstanding writes and sends CLOSE; its error must
     // not be discarded, or a damaged upload is reported as success.
-    if let Err(err) = dst.shutdown().await {
-        cleanup(sftp, &temp).await;
-        return Err(err.into());
+    match tokio::time::timeout(Duration::from_secs(30), dst.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            drop(dst);
+            cleanup(sftp, &temp).await;
+            return Err(err.into());
+        }
+        Err(err) => {
+            drop(dst);
+            cleanup(sftp, &temp).await;
+            bail!("upload close timed out: {err}");
+        }
     }
     drop(dst);
     if cancel.load(Ordering::Relaxed) {
         cleanup(sftp, &temp).await;
         bail!("cancelled");
     }
-    if let Err(err) = sftp::rename(sftp, &temp, remote).await {
-        // Keep the complete temporary file for manual recovery.
+    // Ordinary SFTP v3 RENAME refuses to replace an existing target on
+    // OpenSSH, so move the old file aside first and restore it if the second
+    // rename fails. The temporary keeps the original mode.
+    if target.is_some() {
+        let backup = remote_upload_backup(remote);
+        if let Err(err) = sftp::rename(sftp, remote, &backup).await {
+            return Err(err.context(format!(
+                "could not move the old {remote} aside; the uploaded copy is at {temp}"
+            )));
+        }
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_secs(30),
+            sftp::rename(sftp, &temp, remote),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
+        .and_then(|result| result)
+        {
+            let restored = sftp::rename(sftp, &backup, remote).await;
+            return Err(err.context(format!(
+                "could not replace {remote}; the old copy is at {backup} and the uploaded copy at {temp} (restore: {restored:?})"
+            )));
+        }
+        if let Err(err) = sftp.remove_file(&backup).await {
+            log::warn!("uploaded {remote} but could not remove backup {backup}: {err}");
+        }
+    } else if let Err(err) = tokio::time::timeout(
+        Duration::from_secs(30),
+        sftp::rename(sftp, &temp, remote),
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
+    .and_then(|result| result)
+    {
         return Err(err.context(format!(
-            "could not replace {remote}; the uploaded copy is at {temp}"
+            "could not commit {remote}; the uploaded copy is at {temp}"
         )));
     }
     Ok(())
 }
 
-/// A sibling path for the staged upload.
+/// A short sibling path for the staged upload.
 fn remote_upload_temp(remote: &str) -> String {
-    let parent = crate::util::remote_parent(remote);
-    let name = crate::util::remote_file_name(remote);
     crate::util::remote_join(
-        &parent,
-        &format!(".{name}.myterm-upload-{}", uuid::Uuid::new_v4().simple()),
+        &crate::util::remote_parent(remote),
+        &format!(".myterm-upload-{}", uuid::Uuid::new_v4().simple()),
+    )
+}
+
+fn remote_upload_backup(remote: &str) -> String {
+    crate::util::remote_join(
+        &crate::util::remote_parent(remote),
+        &format!(".myterm-backup-{}", uuid::Uuid::new_v4().simple()),
     )
 }
 
@@ -856,8 +929,10 @@ mod tests {
     #[test]
     fn an_upload_is_staged_beside_its_target() {
         let temp = remote_upload_temp("/srv/data/report.txt");
-        assert!(temp.starts_with("/srv/data/."), "{temp}");
-        assert!(temp.contains("report.txt.myterm-upload-"), "{temp}");
+        assert!(temp.starts_with("/srv/data/.myterm-upload-"), "{temp}");
+        // A long original name must not push the staging leaf over NAME_MAX.
+        let long = format!("/srv/data/{}.txt", "x".repeat(230));
+        assert!(remote_upload_temp(&long).len() < 80);
         assert_ne!(temp, remote_upload_temp("/srv/data/report.txt"));
     }
 

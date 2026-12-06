@@ -215,21 +215,39 @@ pub fn trust(host: &str, port: u16, key: &PublicKey) -> Result<()> {
 }
 
 /// Remove every line that names `target`, including hashed entries.
-fn without_target(text: &str, target: &str) -> String {
+///
+/// A line may name several hosts (`a,b`), use a wildcard, or exclude one host
+/// with `!`. Dropping such a line to replace one key would silently remove the
+/// other hosts' trust, so refuse and leave the file for a deliberate edit.
+fn without_target(text: &str, target: &str) -> anyhow::Result<String> {
     let mut kept = String::new();
     for existing in text.lines() {
         let first = existing.split_whitespace().next().unwrap_or("");
-        let belongs = if first.starts_with('|') {
-            hashed_matches(first, target)
-        } else {
-            matches_pattern(first, target)
-        };
-        if !belongs {
+        if first.starts_with('|') {
+            if !hashed_matches(first, target) {
+                kept.push_str(existing);
+                kept.push('\n');
+            }
+            continue;
+        }
+        if !matches_pattern(first, target) {
             kept.push_str(existing);
             kept.push('\n');
+            continue;
         }
+        let shared = first.contains(',')
+            || first.contains('*')
+            || first.contains('?')
+            || first.starts_with('!');
+        if shared {
+            anyhow::bail!(
+                "known_hosts line for {target} also names other hosts; edit {} by hand",
+                known_hosts_path().display()
+            );
+        }
+        // A single exact host: this line belongs to the target and is removed.
     }
-    kept
+    Ok(kept)
 }
 
 /// Drop every line for `host:port` in our own file and append `line`.
@@ -237,7 +255,7 @@ fn replace_host_entry(host: &str, port: u16, line: &str) -> Result<()> {
     let path = known_hosts_path();
     let target = pattern(host, port);
     let text = read_own_database(&path)?;
-    let mut kept = without_target(&text, &target);
+    let mut kept = without_target(&text, &target)?;
     kept.push_str(line);
     crate::config::atomic_write(&path, kept.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
@@ -284,9 +302,15 @@ mod tests {
     fn replacing_a_key_removes_its_hashed_record_too() {
         let hashed = "|1|MDEyMzQ1Njc4OWFiY2RlZg==|SRLY8gP13Q2WpJBR1mnYWd8QETQ=";
         let text = format!("{hashed} ssh-ed25519 AAAA\nother.example.com ssh-ed25519 BBBB\n");
-        let kept = without_target(&text, "example.com");
+        let kept = without_target(&text, "example.com").unwrap();
         assert!(!kept.contains("|1|"), "the old hashed key survived");
         assert!(kept.contains("other.example.com"));
+
+        let shared = "example.com,other.example.com ssh-ed25519 CCCC\n";
+        assert!(
+            without_target(shared, "example.com").is_err(),
+            "a shared host line was silently removed"
+        );
     }
 
     #[test]

@@ -177,13 +177,18 @@ impl SecurityDialog {
                     t!("Passwords do not match")
                 );
             }
-            store.set_encryption(
+            let result = store.set_encryption(
                 &self.current,
                 self.encrypt.then_some(self.password.as_str()),
-            )?;
-            if self.encrypt {
+            );
+            // If the session file was already replaced, the new password is
+            // effective even when a later history/config step returned an
+            // error. Keep the dialog's current password in sync so a retry
+            // does not authenticate with the old one.
+            if self.encrypt && store.encryption_committed() {
                 self.current = Zeroizing::new(self.password.to_string());
             }
+            result?;
             self.password.zeroize();
             self.confirm.zeroize();
         } else if store.needs_encryption_prompt() {

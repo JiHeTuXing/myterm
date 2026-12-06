@@ -249,8 +249,13 @@ impl CharsetFilter {
                             out.push(byte);
                             continue;
                         }
+                        // The preceding character was truncated. Reclassify
+                        // this byte as a potential new lead instead of
+                        // swallowing it; otherwise the next 0x9C continuation
+                        // of that new character is taken for ST.
                         self.string_utf8 = 0;
-                    } else if (0xc2..=0xf4).contains(&byte) {
+                    }
+                    if (0xc2..=0xf4).contains(&byte) {
                         self.string_utf8 = match byte {
                             0xc2..=0xdf => 1,
                             0xe0..=0xef => 2,
@@ -378,6 +383,16 @@ mod tests {
     fn a_chinese_osc_is_not_cut_at_0x9c() {
         let bytes = "\x1b]7;file://host/亜\x07".as_bytes();
         assert_eq!(drawn_in_chunks(bytes), String::from_utf8_lossy(bytes));
+    }
+
+    #[test]
+    fn a_truncated_utf8_sequence_does_not_eat_the_next_chinese_character() {
+        let mut input = b"\x1b]7;file://host/".to_vec();
+        input.push(0xe4); // truncated character
+        input.extend_from_slice("亜".as_bytes()); // E4 BA 9C
+        input.push(0x07);
+        let filtered = CharsetFilter::default().translate(&input).into_owned();
+        assert_eq!(filtered, input, "the valid character after a truncation was cut");
     }
 
     #[test]

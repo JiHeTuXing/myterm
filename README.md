@@ -1,6 +1,6 @@
 # myterm
 
-[![Release](https://img.shields.io/github/v/release/JiHeTuXing/myterm?label=release)](https://github.com/JiHeTuXing/myterm/releases/latest)
+[![Release](https://img.shields.io/github/v/release/JiHeTuXing/myterm?label=release)](https://github.com/JiHeTuXing/myterm/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/JiHeTuXing/myterm/release.yml?label=build)](https://github.com/JiHeTuXing/myterm/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4b7dbe.svg)](LICENSE)
 
@@ -53,13 +53,13 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.10.14](https://github.com/JiHeTuXing/myterm/releases/latest)
+最新版本：[v0.10.15](https://github.com/JiHeTuXing/myterm/releases)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.14_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases/latest) | `sudo dpkg -i myterm_0.10.14_amd64.deb` |
-| Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases/latest) | 解压后运行 `myterm.exe` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.15_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.10.15_amd64.deb` |
+| Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases) | 解压后运行 `myterm.exe` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。
 
@@ -410,9 +410,9 @@ cargo test --test live_server -- --ignored --nocapture --test-threads=1
 
 - 未启用会话文件加密时，`sessions.toml` 可能明文保存连接密码。可在设置中启用加密；共享机器上建议使用私钥、ssh-agent 或 Pageant，并关闭密码保存。
 - 启用加密后，`history.toml` 会用同一 vault 保护的独立随机密钥加密；vault 锁定时新历史只留在内存，不会写成明文。`window.toml` 不保存密码、启动脚本或启动命令。
-- 启用了会话加密后不要再降级到 0.10.14 之前的版本：旧版本不认识会话文件里的 history key，重新保存可能丢失该密钥。升级/降级前请成对备份 `sessions.toml`、`history.toml` 和 `config.toml`。
+- 启用了会话加密后不要再降级到 0.10.15 之前的版本：旧版本不认识会话文件里的 history key，重新保存可能丢失该密钥。升级/降级前请成对备份 `sessions.toml`、`history.toml` 和 `config.toml`。
 - 首次连接会校验主机密钥；指纹变化时会阻断连接并要求确认。
-- 主机密钥会从应用数据目录和 `~/.ssh/known_hosts` 读取，新接受的密钥写入应用数据目录；目前不匹配 OpenSSH 的哈希主机名条目。
+- 主机密钥会从应用数据目录和 `~/.ssh/known_hosts` 读取，新接受的密钥写入应用数据目录；支持 OpenSSH `|1|` 哈希主机名条目。
 - 文件传输使用 SFTP 子系统，服务器需要启用 SFTP 服务。
 - 反向工作区默认关闭，文件写入与本机执行分别授权。执行使用客户端当前用户的权限，工作目录不构成沙箱；仅向可信服务器启用执行权限。连接断开后取消运行中的任务，并清理共享服务。
 - JumpServer 接入目前仅提供 Windows 配置适配。SSH/SFTP 已通过本地网关协议测试，真实资产权限、传输和审计仍需在实际部署中验证。

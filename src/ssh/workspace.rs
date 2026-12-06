@@ -269,8 +269,7 @@ impl LocalSftp {
     /// but wrong for lstat/unlink/rename: removing a symlink must remove the
     /// link, not the file it points at. The parent is still canonicalized and
     /// checked against the shared root, so a link chain cannot escape.
-    fn path_leaf(&self, value: &str) -> Result<PathBuf, StatusCode> {
-        let out = self.join_unresolved(value)?;
+    fn leaf_from_out(&self, out: PathBuf) -> Result<PathBuf, StatusCode> {
         if out == self.root {
             return Err(StatusCode::PermissionDenied);
         }
@@ -281,6 +280,31 @@ impl LocalSftp {
             return Err(StatusCode::PermissionDenied);
         }
         Ok(parent.join(name))
+    }
+
+    /// The same leaf path, but the shared root itself is a valid query target.
+    fn path_leaf_query(&self, value: &str) -> Result<PathBuf, StatusCode> {
+        let out = self.join_unresolved(value)?;
+        if out == self.root {
+            return Ok(self.root.clone());
+        }
+        self.leaf_from_out(out)
+    }
+
+    fn path_leaf(&self, value: &str) -> Result<PathBuf, StatusCode> {
+        // A trailing slash or a trailing `.` asks for a directory, not the
+        // same-named file. `components()` would erase that distinction and a
+        // rename/unlink could act on the wrong entry.
+        if value != "/"
+            && (value.ends_with('/')
+                || value.ends_with("/.")
+                || value == "."
+                || value.contains("/./"))
+        {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let out = self.join_unresolved(value)?;
+        self.leaf_from_out(out)
     }
 
     fn path(&self, value: &str) -> Result<PathBuf, StatusCode> {
@@ -525,7 +549,7 @@ impl russh_sftp::server::Handler for LocalSftp {
     ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
         Ok(russh_sftp::protocol::Attrs {
             id,
-            attrs: Self::attrs(&self.path_leaf(&path)?)?,
+            attrs: Self::attrs(&self.path_leaf_query(&path)?)?,
         })
     }
     async fn mkdir(
@@ -1384,6 +1408,20 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(!root.path().join("link").exists());
+    }
+
+    #[tokio::test]
+    async fn root_lstat_works_but_trailing_slash_mutations_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"keep").unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        assert!(sftp.lstat(0, "/".into()).await.is_ok(), "root lstat failed");
+        assert!(sftp.lstat(0, ".".into()).await.is_ok(), "dot lstat failed");
+        assert!(sftp.remove(0, "/file/".into()).await.is_err());
+        assert!(sftp.remove(0, "/file/.".into()).await.is_err());
+        assert!(root.path().join("file").exists());
+        assert!(sftp.rename(0, "/file/".into(), "/moved".into()).await.is_err());
+        assert!(root.path().join("file").exists());
     }
 
     #[tokio::test]

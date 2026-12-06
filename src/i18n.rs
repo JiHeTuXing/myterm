@@ -801,6 +801,9 @@ fn zh(key: &'static str) -> &'static str {
         "Command history is stored separately and is encrypted only while session encryption is enabled." => {
             "命令历史单独存储，仅在启用会话加密时加密。"
         }
+        "Encrypted with the session vault. A line starting with a space is not recorded." => {
+            "已使用会话 vault 加密。以空格开头的命令不会记录。"
+        }
         "Fullscreen" => "全屏",
         "Focus mode" => "专注模式",
         "Follow terminal (probe)" => "跟随终端（探测模式）",
@@ -959,6 +962,7 @@ mod tests {
             "Approximately {0} MB per view at the default width",
             "{0} was unbound because {1} now uses it",
             "Command history is stored separately and is encrypted only while session encryption is enabled.",
+            "Encrypted with the session vault. A line starting with a space is not recorded.",
             "File browser side",
             "Collapse the side tab bar to icons until hovered",
             "Expanded width",

@@ -22,6 +22,7 @@ pub fn history_window(
     history: &mut crate::history::History,
     open: &mut bool,
     query: &mut String,
+    protected: bool,
 ) -> Option<String> {
     let mut insert = None;
     let mut clear = false;
@@ -108,10 +109,14 @@ pub fn history_window(
             // non-wrapping row of 375-496 px that widened the whole window.
             ui.add(
                 egui::Label::new(
-                    RichText::new(tl!(
-                        "Stored in {0}, plain text. A line starting with a space is not recorded.",
-                        format!("{}/history.toml", APP_NAME)
-                    ))
+                    RichText::new(if protected {
+                        tl!("Encrypted with the session vault. A line starting with a space is not recorded.").to_string()
+                    } else {
+                        t!(
+                            "Stored in {0}, plain text. A line starting with a space is not recorded.",
+                            format!("{}/history.toml", APP_NAME)
+                        ).to_string()
+                    })
                     .size(10.0)
                     .color(theme::faint(ui)),
                 )

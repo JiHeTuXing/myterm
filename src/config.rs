@@ -1326,6 +1326,12 @@ pub struct Store {
     /// exists. Settings then live for this run only; writing defaults back
     /// would destroy the very file the user needs to repair.
     config_write_blocked: bool,
+    /// A window that does not own the settings lock (JumpServer or a failed
+    /// lock) must read the bookmarks but never write this profile.
+    session_write_blocked: bool,
+    /// The last encryption change replaced the session file before a later
+    /// step failed. The new password is already effective.
+    encryption_committed: bool,
     legacy_sessions: bool,
     /// Random key for the command-history file, wrapped by the session vault.
     ///
@@ -1361,6 +1367,26 @@ impl Store {
     /// Whether settings may be written back to `config.toml` this run.
     pub fn config_writable(&self) -> bool {
         !self.config_write_blocked
+    }
+
+    /// Make this window observe the profile without ever writing it.
+    ///
+    /// A JumpServer launch is exempt from the single-instance lock, and a
+    /// launch that could not take the lock still opens a window. Both may hold
+    /// an old snapshot; letting either save can undo a vault migration made by
+    /// the real owner.
+    pub fn make_read_only(&mut self) {
+        self.config_write_blocked = true;
+        self.session_write_blocked = true;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.session_write_blocked
+    }
+
+    /// Whether a failed `set_encryption` still committed the new session file.
+    pub(crate) fn encryption_committed(&self) -> bool {
+        self.encryption_committed
     }
 
     /// Translate the config problem after the UI language is known.
@@ -1517,6 +1543,8 @@ impl Store {
             session_error: None,
             config_error,
             config_write_blocked,
+            session_write_blocked: false,
+            encryption_committed: false,
             legacy_sessions: false,
             history_key: None,
         };
@@ -1586,6 +1614,9 @@ impl Store {
     /// state must not be written (locked vault, corrupt file, or an empty
     /// database that has never existed).
     fn sessions_bytes(&self) -> Result<Option<Vec<u8>>> {
+        if self.session_write_blocked {
+            return Ok(None);
+        }
         let text = match &self.access {
             SessionsAccess::Locked | SessionsAccess::Unavailable => return Ok(None),
             // A history key in a plaintext session file would make the
@@ -1746,7 +1777,9 @@ impl Store {
     /// history rotation is reported, but must never leave the store able to
     /// write the key back in clear text.
     pub fn set_encryption(&mut self, current: &str, password: Option<&str>) -> Result<()> {
+        anyhow::ensure!(!self.session_write_blocked, "This window is read-only");
         anyhow::ensure!(self.sessions_writable(), "Unlock sessions first");
+        self.encryption_committed = false;
         // Old snapshots may still be in the background writer. Let them land
         // before the protection level changes, or a late plaintext snapshot
         // can overwrite the file just written.
@@ -1819,6 +1852,7 @@ impl Store {
         // The session file is encrypted now, so these two fields have to move
         // together immediately. A history rotation failure is reported to the
         // caller, but the store is already in the safe (encrypted) state.
+        self.encryption_committed = true;
         self.history_key = new_history_key.clone();
         self.access = key
             .map(SessionsAccess::Encrypted)
@@ -1836,6 +1870,13 @@ impl Store {
             }
         }
         self.config.session_encryption_prompted = true;
+        if self.config_write_blocked {
+            // The original config was unreadable and must not be replaced with
+            // defaults. The session file is already migrated; the prompt flag
+            // is best-effort for this run.
+            log::warn!("settings are read-only; the encryption change was not recorded in config.toml");
+            return Ok(());
+        }
         write_toml(&self.config_path, &self.config)
     }
 
@@ -2903,6 +2944,7 @@ scp_direction = "download"
         std::fs::create_dir(dir.path().join("history.toml")).unwrap();
 
         assert!(store.set_encryption("", Some("master-one")).is_err());
+        assert!(store.encryption_committed(), "the new password did not commit");
         assert!(
             store.sessions_encrypted(),
             "the store fell back to plaintext after a failed history rotation"
@@ -2919,6 +2961,40 @@ scp_direction = "download"
         assert!(reopened.sessions_locked());
         reopened.unlock("master-one").unwrap();
         assert_eq!(reopened.sessions[0].name, "production-secret");
+    }
+
+    #[test]
+    fn encryption_does_not_replace_an_unreadable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        // This is the state Store::load leaves when config.toml is damaged
+        // and no good backup exists: settings are temporary, the file is
+        // preserved for repair.
+        store.config_write_blocked = true;
+        store
+            .set_encryption("", Some("master-one"))
+            .expect("the session migration should still be allowed");
+        assert!(
+            !store.config_path.exists(),
+            "the unreadable config was replaced with defaults"
+        );
+        assert!(vault::is_encrypted(&std::fs::read(&store.sessions_path).unwrap()));
+    }
+
+    #[test]
+    fn a_read_only_window_never_writes_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        seed(&mut store);
+        store.make_read_only();
+        store.save().unwrap();
+        store.save_async().unwrap();
+        assert!(!store.sessions_path.exists(), "a read-only window wrote sessions");
+        assert!(
+            !store.config_path.exists(),
+            "a read-only window wrote settings"
+        );
     }
 
     #[test]

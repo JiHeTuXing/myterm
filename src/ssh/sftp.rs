@@ -310,6 +310,19 @@ pub async fn open_write(sftp: &SftpSession, path: &str) -> Result<russh_sftp::cl
         .with_context(|| format!("creating {path}"))
 }
 
+/// Create a new file exclusively (CREATE | EXCLUDE).
+///
+/// Upload staging must never truncate a file that happens to have the same
+/// random name, and must not inherit a predictable default mode.
+pub async fn open_new(sftp: &SftpSession, path: &str) -> Result<russh_sftp::client::fs::File> {
+    sftp.open_with_flags(
+        path,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+    )
+    .await
+    .with_context(|| format!("creating exclusive {path}"))
+}
+
 /// Read a whole remote file, e.g. to preview it.
 pub async fn read_to_end(sftp: &SftpSession, path: &str, limit: u64) -> Result<Vec<u8>> {
     let mut file = open_read(sftp, path).await?;
