@@ -71,6 +71,8 @@ jobs:
           bash ci/x11-roundtrips.sh target/release/myterm
       - name: XIM runtime failure and recovery
         run: bash ci/x11-ime.sh target/release/myterm
+      - name: XIM stopped before startup
+        run: bash ci/x11-ime-start-stopped.sh target/release/myterm
       - name: X11 focus and monitor refresh with delayed replies
         run: timeout 60s xvfb-run -a env MYTERM_PRIVATE_X11_TEST=1 cargo test --locked --test x11_responsiveness -- --ignored
 

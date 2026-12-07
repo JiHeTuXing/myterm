@@ -116,13 +116,22 @@ fn main() -> eframe::Result {
     let mut ime_notice = safe_mode;
     #[cfg(target_os = "linux")]
     {
-        let configured = std::env::var_os("XMODIFIERS").is_some_and(|value| {
-            !value.is_empty() && value != "@im=none" && value != "@im=local" && value != "@im="
-        });
-        let requested = configured && config.use_input_method && !safe_mode;
-        let available = requested && Args::input_method_answers(std::time::Duration::from_secs(2));
+        let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+        let external = modifiers
+            .split('@')
+            .find_map(|part| part.strip_prefix("im="))
+            .is_some_and(|name| !name.is_empty() && name != "local" && name != "none");
+        let disabled = modifiers == "@im=none";
+        let local = !external && !disabled;
+        let requested = (external || local) && config.use_input_method && !safe_mode;
+        // An external XIM server has to answer its probe. The local Xlib
+        // input method does not need fcitx/ibus to be running, so it can start
+        // immediately in the helper rather than being disabled as before.
+        let available = requested
+            && (!external || Args::input_method_answers(std::time::Duration::from_secs(2)));
         winit::platform::x11::configure_xim_helper(requested, available);
         if requested && !available {
+            eprintln!("[myterm] desktop input method unavailable at startup");
             ime_notice = true;
         }
     }

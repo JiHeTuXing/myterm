@@ -316,6 +316,18 @@ impl Drop for Bridge {
     }
 }
 
+/// Whether XMODIFIERS names an external XIM server.
+///
+/// `@im=local` and an unset/empty value are Xlib's built-in input method, which
+/// does not need a server selection to answer.
+fn uses_external_xim() -> bool {
+    let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+    modifiers
+        .split('@')
+        .find_map(|part| part.strip_prefix("im="))
+        .is_some_and(|name| !name.is_empty() && name != "local" && name != "none")
+}
+
 struct ServerSelection {
     window: Window,
     selection: xlib::Atom,
@@ -407,7 +419,11 @@ pub fn run_helper() -> io::Result<()> {
         libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
     }
     let xconn = Arc::new(XConnection::new(None).map_err(io::Error::other)?);
-    let server = ServerSelection::new(&xconn)?;
+    let server = if uses_external_xim() {
+        Some(ServerSelection::new(&xconn)?)
+    } else {
+        None
+    };
     let (sender, events) = mpsc::channel();
     let mut ime = Ime::new(xconn.clone(), sender.clone()).map_err(|err| match err {
         ImeCreationError::OpenFailure(methods) => {
@@ -470,7 +486,9 @@ pub fn run_helper() -> io::Result<()> {
                 Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
                 Request::Key(key) => {
                     if key.pressed {
-                        server.check(&xconn)?;
+                        if let Some(server) = &server {
+                            server.check(&xconn)?;
+                        }
                     }
                     let mut event = XEvent {
                         key: key.event(xconn.display),

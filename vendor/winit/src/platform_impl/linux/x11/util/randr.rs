@@ -139,26 +139,36 @@ impl XConnection {
         crtc_id: randr::Crtc,
         mode_id: randr::Mode,
     ) -> Result<(), X11Error> {
-        let crtc =
-            self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?;
+        let conn = self.xcb_connection();
+        let until = reply::deadline();
+        let crtc = reply::receive(
+            conn,
+            conn.randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?,
+            until,
+        )?;
 
-        self.xcb_connection()
-            .randr_set_crtc_config(
-                crtc_id,
-                crtc.timestamp,
-                x11rb::CURRENT_TIME,
-                crtc.x,
-                crtc.y,
-                mode_id,
-                crtc.rotation,
-                &crtc.outputs,
-            )?
-            .reply()
+        let cookie = conn.randr_set_crtc_config(
+            crtc_id,
+            crtc.timestamp,
+            x11rb::CURRENT_TIME,
+            crtc.x,
+            crtc.y,
+            mode_id,
+            crtc.rotation,
+            &crtc.outputs,
+        )?;
+        reply::receive(conn, cookie, until)
             .map(|_| ())
             .map_err(Into::into)
     }
 
     pub fn get_crtc_mode(&self, crtc_id: randr::Crtc) -> Result<randr::Mode, X11Error> {
-        Ok(self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?.mode)
+        let conn = self.xcb_connection();
+        Ok(reply::receive(
+            conn,
+            conn.randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?,
+            reply::deadline(),
+        )?
+        .mode)
     }
 }

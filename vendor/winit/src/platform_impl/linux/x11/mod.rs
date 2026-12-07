@@ -224,12 +224,14 @@ impl<T: 'static> EventLoop<T> {
             .expect("Failed to query XKB extension")
             .expect("X server missing XKB extension");
 
-        // Check for XInput2 support.
-        xconn
-            .xcb_connection()
+        // Check for XInput2 support. Startup must not park on a server that
+        // has stopped serving this client; the bounded reply turns that into
+        // a clear failure the startup guard can handle.
+        let conn = xconn.xcb_connection();
+        let cookie = conn
             .xinput_xi_query_version(2, 3)
-            .expect("Failed to send XInput2 query version request")
-            .reply()
+            .expect("Failed to send XInput2 query version request");
+        util::reply::receive(conn, cookie, util::reply::deadline())
             .expect("Error while checking for XInput2 query version reply");
 
         xconn.update_cached_wm_info(root);

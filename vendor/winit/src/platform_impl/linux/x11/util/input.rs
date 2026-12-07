@@ -50,10 +50,12 @@ impl XConnection {
         window: xproto::Window,
         device_id: u16,
     ) -> Result<xinput::XIQueryPointerReply, X11Error> {
-        self.xcb_connection()
-            .xinput_xi_query_pointer(window, device_id)?
-            .reply()
-            .map_err(Into::into)
+        let conn = self.xcb_connection();
+        Ok(reply::receive(
+            conn,
+            conn.xinput_xi_query_pointer(window, device_id)?,
+            reply::deadline(),
+        )?)
     }
 
     fn lookup_utf8_inner(

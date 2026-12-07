@@ -363,11 +363,9 @@ impl UnownedWindow {
         // the visual from the parent window, thus we have to query the visual
         // we've got when we built the window above.
         if visual == x11rb::COPY_FROM_PARENT {
-            visual = leap!(leap!(xconn
-                .xcb_connection()
-                .get_window_attributes(xwindow as xproto::Window))
-            .reply())
-            .visual;
+            let conn = xconn.xcb_connection();
+            let cookie = leap!(conn.get_window_attributes(xwindow as xproto::Window));
+            visual = leap!(util::reply::receive(conn, cookie, util::reply::deadline())).visual;
         }
 
         #[allow(clippy::mutex_atomic)]
@@ -1596,9 +1594,8 @@ impl UnownedWindow {
                 ExternalError::Os(os_error!(OsError::XError(X11Error::Xlib(err).into())))
             }),
             CursorGrabMode::Confined => {
-                let result = self
-                    .xconn
-                    .xcb_connection()
+                let conn = self.xconn.xcb_connection();
+                let cookie = conn
                     .grab_pointer(
                         true as _,
                         self.xwindow,
@@ -1620,9 +1617,13 @@ impl UnownedWindow {
                         0u32,
                         x11rb::CURRENT_TIME,
                     )
-                    .expect("Failed to call `grab_pointer`")
-                    .reply()
-                    .expect("Failed to receive reply from `grab_pointer`");
+                    .expect("Failed to call `grab_pointer`");
+                let result = util::reply::receive(conn, cookie, util::reply::deadline())
+                    .map_err(|err| {
+                        ExternalError::Os(os_error!(OsError::XError(
+                            X11Error::from(err).into()
+                        )))
+                    })?;
 
                 match result.status {
                     xproto::GrabStatus::SUCCESS => Ok(()),
