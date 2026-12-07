@@ -59,7 +59,14 @@ impl XConnection {
         property: xproto::Atom,
         property_type: xproto::Atom,
     ) -> Result<Vec<T>, GetPropertyError> {
-        let mut iter = PropIterator::new(self.xcb_connection(), window, property, property_type);
+        self.get_property_until(window, property, property_type, reply::deadline())
+    }
+
+    pub fn get_property_until<T: Pod>(
+        &self, window: xproto::Window, property: xproto::Atom, property_type: xproto::Atom,
+        until: std::time::Instant,
+    ) -> Result<Vec<T>, GetPropertyError> {
+        let mut iter = PropIterator::new(self.xcb_connection(), window, property, property_type, until);
         let mut data = vec![];
 
         loop {
@@ -126,6 +133,7 @@ impl<'a, T: Pod> PropIterator<'a, T> {
         window: xproto::Window,
         property: xproto::Atom,
         property_type: xproto::Atom,
+        until: std::time::Instant,
     ) -> Self {
         let format = match mem::size_of::<T>() {
             1 => 8,
@@ -136,7 +144,7 @@ impl<'a, T: Pod> PropIterator<'a, T> {
 
         Self {
             conn,
-            until: reply::deadline(),
+            until,
             window,
             property,
             property_type,

@@ -14,10 +14,6 @@ ime/input_method.rs	if !(xconn.xlib.XGetIMValues)(
 ime_bridge.rs	if unsafe { (xconn.xlib.XFilterEvent)(&mut event, 0) } != 0 {
 ime_bridge.rs	unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
 mod.rs	.reply()
-monitor.rs	let primary = self.xcb_connection().randr_get_output_primary(root.root)?.reply()?.output;
-monitor.rs	let reply = conn.randr_get_screen_resources(root.root)?.reply()?;
-monitor.rs	let reply = conn.randr_get_screen_resources_current(root.root)?.reply()?;
-monitor.rs	let reply = cookie.reply()?;
 util/geometry.rs	.get_property(root, client_list_atom, xproto::Atom::from(xproto::AtomEnum::WINDOW))
 util/geometry.rs	.get_property(window, extents_atom, xproto::Atom::from(xproto::AtomEnum::CARDINAL))
 util/geometry.rs	Ok(reply::receive(conn, conn.get_geometry(window)?, reply::deadline())?)
@@ -28,7 +24,6 @@ util/geometry.rs	pub fn get_geometry(
 util/geometry.rs	pub fn translate_coords(
 util/input.rs	.reply()
 util/modifiers.rs	let keymap = xconn.xcb_connection().get_modifier_mapping().expect("get_modifier_mapping failed").reply().expect("get_modifier_mapping failed");
-util/randr.rs	.and_then(|r| r.reply().map_err(X11Error::from))
 util/randr.rs	.reply()
 util/randr.rs	Ok(self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?.mode)
 util/randr.rs	self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?;
@@ -37,11 +32,10 @@ util/wm.rs	self.get_property(
 util/wm.rs	self.get_property(root, supported_atom, xproto::Atom::from(xproto::AtomEnum::ATOM))
 util/wm.rs	self.get_property(root_window_wm_check.into(), wm_name_atom, utf8_string_atom);
 window.rs	.and_then(|cookie| cookie.reply().ok())
-window.rs	.and_then(|cookie| cookie.reply().ok())
 window.rs	.get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])
 window.rs	.reply()
 window.rs	.reply())
-window.rs	.reply()?
+window.rs	let cookie = conn.get_property(
 window.rs	match self.xconn.get_geometry(self.xwindow) {
 window.rs	match self.xconn.get_property(
 window.rs	match self.xconn.translate_coords(self.xwindow, self.root) {
@@ -49,5 +43,3 @@ xdisplay.rs	.reply()
 xdisplay.rs	.reply()
 xdisplay.rs	.reply()
 xdisplay.rs	let selector_window = xcb.get_selection_owner(xsettings_screen).ok()?.reply().ok()?.owner;
-xsettings.rs	let owner = self.xcb_connection().get_selection_owner(xsettings_screen)?.reply()?;
-xsettings.rs	self.get_property(owner.owner, atoms[_XSETTINGS_SETTINGS], atoms[_XSETTINGS_SETTINGS])?;

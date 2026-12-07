@@ -16,7 +16,7 @@ pub mod keys;
 pub(crate) mod memory;
 mod mouse;
 mod randr;
-mod reply;
+pub(super) mod reply;
 mod window_property;
 mod wm;
 mod xmodmap;

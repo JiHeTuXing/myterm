@@ -1,4 +1,7 @@
 use super::{util, X11Error, XConnection};
+use super::util::reply;
+use std::time::Instant;
+use x11rb::xcb_ffi::XCBConnection;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::platform_impl::VideoModeHandle as PlatformVideoModeHandle;
 use x11rb::connection::RequestConnection;
@@ -9,9 +12,13 @@ use x11rb::protocol::xproto;
 const DISABLE_MONITOR_LIST_CACHING: bool = false;
 
 impl XConnection {
-    pub fn invalidate_cached_monitor_list(&self) -> Option<Vec<MonitorHandle>> {
-        // We update this lazily.
-        self.monitor_handles.lock().unwrap().take()
+    pub fn refresh_monitor_list(
+        &self,
+        until: Instant,
+    ) -> Result<(Vec<MonitorHandle>, Vec<MonitorHandle>), X11Error> {
+        let monitors = self.query_monitor_list(until)?;
+        let previous = self.monitor_handles.lock().unwrap().replace(monitors.clone());
+        Ok((previous.unwrap_or_default(), monitors))
     }
 }
 
@@ -57,7 +64,7 @@ pub struct MonitorHandle {
     /// The position of the monitor in the X screen
     position: (i32, i32),
     /// If the monitor is the primary one
-    primary: bool,
+    pub(super) primary: bool,
     /// The refresh rate used by monitor.
     refresh_rate_millihertz: Option<u32>,
     /// The DPI scale factor
@@ -111,8 +118,9 @@ impl MonitorHandle {
         id: randr::Crtc,
         crtc: &randr::GetCrtcInfoReply,
         primary: bool,
-    ) -> Option<Self> {
-        let (name, scale_factor, video_modes) = xconn.get_output_info(resources, crtc)?;
+        until: Instant,
+    ) -> Result<Option<Self>, X11Error> {
+        let Some((name, scale_factor, video_modes)) = xconn.get_output_info(resources, crtc, until)? else { return Ok(None) };
         let dimensions = (crtc.width as u32, crtc.height as u32);
         let position = (crtc.x as i32, crtc.y as i32);
 
@@ -126,7 +134,7 @@ impl MonitorHandle {
 
         let rect = util::AaRect::new(position, dimensions);
 
-        Some(MonitorHandle {
+        Ok(Some(MonitorHandle {
             id,
             name,
             refresh_rate_millihertz,
@@ -136,7 +144,7 @@ impl MonitorHandle {
             primary,
             rect,
             video_modes,
-        })
+        }))
     }
 
     pub fn dummy() -> Self {
@@ -226,10 +234,11 @@ impl XConnection {
         Ok(matched_monitor.to_owned())
     }
 
-    fn query_monitor_list(&self) -> Result<Vec<MonitorHandle>, X11Error> {
+    fn query_monitor_list(&self, until: Instant) -> Result<Vec<MonitorHandle>, X11Error> {
         let root = self.default_root();
+        let conn = self.xcb_connection();
         let resources =
-            ScreenResources::from_connection(self.xcb_connection(), root, self.randr_version())?;
+            ScreenResources::from_connection(conn, root, self.randr_version(), until)?;
 
         // Pipeline all of the get-crtc requests.
         let mut crtc_cookies = Vec::with_capacity(resources.crtcs().len());
@@ -239,11 +248,14 @@ impl XConnection {
         }
 
         // Do this here so we do all of our requests in one shot.
-        let primary = self.xcb_connection().randr_get_output_primary(root.root)?.reply()?.output;
+        let primary = reply::receive(conn, conn.randr_get_output_primary(root.root)?, until)?.output;
 
         let mut crtc_infos = Vec::with_capacity(crtc_cookies.len());
         for cookie in crtc_cookies {
-            let reply = cookie.reply()?;
+            let reply = reply::receive(conn, cookie, until)?;
+            if reply.status != randr::SetConfig::SUCCESS {
+                return Err(x11rb::errors::ReplyError::from(std::io::Error::other("stale RandR CRTC data")).into());
+            }
             crtc_infos.push(reply);
         }
 
@@ -256,7 +268,7 @@ impl XConnection {
 
             let is_primary = crtc.outputs[0] == primary;
             has_primary |= is_primary;
-            let monitor = MonitorHandle::new(self, &resources, *crtc_id, crtc, is_primary);
+            let monitor = MonitorHandle::new(self, &resources, *crtc_id, crtc, is_primary, until)?;
             available_monitors.extend(monitor);
         }
 
@@ -276,7 +288,7 @@ impl XConnection {
         match *monitors_lock {
             Some(ref monitors) => Ok(monitors.clone()),
             None => {
-                let monitors = self.query_monitor_list()?;
+                let monitors = self.query_monitor_list(reply::deadline())?;
                 if !DISABLE_MONITOR_LIST_CACHING {
                     *monitors_lock = Some(monitors.clone());
                 }
@@ -330,15 +342,16 @@ impl ScreenResources {
     }
 
     pub(crate) fn from_connection(
-        conn: &impl x11rb::connection::Connection,
+        conn: &XCBConnection,
         root: &x11rb::protocol::xproto::Screen,
         (major_version, minor_version): (u32, u32),
+        until: Instant,
     ) -> Result<Self, X11Error> {
         if (major_version == 1 && minor_version >= 3) || major_version > 1 {
-            let reply = conn.randr_get_screen_resources_current(root.root)?.reply()?;
+            let reply = reply::receive(conn, conn.randr_get_screen_resources_current(root.root)?, until)?;
             Ok(Self::from_get_screen_resources_current_reply(reply))
         } else {
-            let reply = conn.randr_get_screen_resources(root.root)?.reply()?;
+            let reply = reply::receive(conn, conn.randr_get_screen_resources(root.root)?, until)?;
             Ok(Self::from_get_screen_resources_reply(reply))
         }
     }

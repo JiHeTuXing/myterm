@@ -131,7 +131,7 @@ impl Context {
     #[cfg(wayland_platform)]
     pub fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
         let keymap = XkbKeymap::from_fd(&self.context, fd, size);
-        let state = keymap.as_ref().and_then(XkbState::new_wayland);
+        let state = keymap.as_ref().and_then(XkbState::from_keymap);
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }

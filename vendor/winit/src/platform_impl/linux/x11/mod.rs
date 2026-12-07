@@ -672,9 +672,9 @@ impl ActiveEventLoop {
                 | xinput::XIEventMask::RAW_KEY_RELEASE;
         }
 
-        self.xconn
-            .select_xinput_events(self.root, ALL_MASTER_DEVICES, mask)
-            .expect_then_ignore_error("Failed to update device event filter");
+        if let Ok(cookie) = self.xconn.select_xinput_events(self.root, ALL_MASTER_DEVICES, mask) {
+            cookie.ignore_error();
+        }
     }
 
     #[cfg(feature = "rwh_05")]

@@ -33,11 +33,11 @@ impl Drop for Allocation {
     }
 }
 
-pub(super) fn deadline() -> Instant {
+pub(crate) fn deadline() -> Instant {
     Instant::now() + Duration::from_millis(250)
 }
 
-pub(super) fn receive<Reply: TryParse>(
+pub(crate) fn receive<Reply: TryParse>(
     connection: &XCBConnection,
     cookie: Cookie<'_, XCBConnection, Reply>,
     until: Instant,
@@ -45,6 +45,9 @@ pub(super) fn receive<Reply: TryParse>(
     let sequence = cookie.sequence_number();
     let result = (|| {
         let poll = poll_reply()?;
+        if Instant::now() >= until {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
         connection.flush()?;
         loop {
             let mut data = ptr::null_mut();

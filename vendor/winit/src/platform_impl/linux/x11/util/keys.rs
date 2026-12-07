@@ -59,14 +59,10 @@ impl Iterator for KeymapIter<'_> {
 }
 
 impl XConnection {
-    pub fn query_keymap(&self) -> Keymap {
-        let mut keys = [0; 32];
-
-        unsafe {
-            (self.xlib.XQueryKeymap)(self.display, keys.as_mut_ptr() as *mut c_char);
-        }
-
-        Keymap { keys }
+    pub fn query_keymap(&self) -> Result<Keymap, X11Error> {
+        let conn = self.xcb_connection();
+        let keys = reply::receive(conn, conn.query_keymap()?, reply::deadline())?.keys;
+        Ok(Keymap { keys })
     }
 }
 

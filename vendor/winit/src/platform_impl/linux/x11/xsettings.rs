@@ -24,15 +24,22 @@ impl XConnection {
     pub(crate) fn xsettings_dpi(
         &self,
         xsettings_screen: xproto::Atom,
+        until: std::time::Instant,
     ) -> core::result::Result<Option<f64>, super::X11Error> {
         let atoms = self.atoms();
 
         // Get the current owner of the screen's settings.
-        let owner = self.xcb_connection().get_selection_owner(xsettings_screen)?.reply()?;
+        let conn = self.xcb_connection();
+        let owner = super::util::reply::receive(conn, conn.get_selection_owner(xsettings_screen)?, until)?;
+        if owner.owner == x11rb::NONE { return Ok(None); }
 
         // Read the _XSETTINGS_SETTINGS property.
-        let data: Vec<u8> =
-            self.get_property(owner.owner, atoms[_XSETTINGS_SETTINGS], atoms[_XSETTINGS_SETTINGS])?;
+        let property = atoms[_XSETTINGS_SETTINGS];
+        let data: Vec<u8> = match self.get_property_until(owner.owner, property, property, until) {
+            Ok(data) => data,
+            Err(super::util::GetPropertyError::TypeMismatch(_) | super::util::GetPropertyError::FormatMismatch(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
 
         // Parse the property.
         let dpi_setting = read_settings(&data)?

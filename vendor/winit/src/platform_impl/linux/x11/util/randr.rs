@@ -38,38 +38,30 @@ pub fn calc_dpi_factor(
 
 impl XConnection {
     // Retrieve DPI from Xft.dpi property
-    pub fn get_xft_dpi(&self) -> Option<f64> {
+    pub fn get_xft_dpi(&self, until: std::time::Instant) -> Result<Option<f64>, X11Error> {
         // Try to get it from XSETTINGS first.
         if let Some(xsettings_screen) = self.xsettings_screen() {
-            match self.xsettings_dpi(xsettings_screen) {
-                Ok(Some(dpi)) => return Some(dpi),
-                Ok(None) => {},
-                Err(err) => {
-                    tracing::warn!("failed to fetch XSettings: {err}");
-                },
+            match self.xsettings_dpi(xsettings_screen, until) {
+                Ok(Some(dpi)) => return Ok(Some(dpi)),
+                Ok(None) | Err(X11Error::XsettingsParse(_)) => {},
+                Err(err) => return Err(err),
             }
         }
 
-        self.database().get_string("Xft.dpi", "").and_then(|s| f64::from_str(s).ok())
+        Ok(self.database().get_string("Xft.dpi", "").and_then(|s| f64::from_str(s).ok()))
     }
 
     pub fn get_output_info(
         &self,
         resources: &monitor::ScreenResources,
         crtc: &randr::GetCrtcInfoReply,
-    ) -> Option<(String, f64, Vec<VideoModeHandle>)> {
-        let output_info = match self
-            .xcb_connection()
-            .randr_get_output_info(crtc.outputs[0], x11rb::CURRENT_TIME)
-            .map_err(X11Error::from)
-            .and_then(|r| r.reply().map_err(X11Error::from))
-        {
-            Ok(output_info) => output_info,
-            Err(err) => {
-                warn!("Failed to get output info: {:?}", err);
-                return None;
-            },
-        };
+        until: std::time::Instant,
+    ) -> Result<Option<(String, f64, Vec<VideoModeHandle>)>, X11Error> {
+        let conn = self.xcb_connection();
+        let output_info = reply::receive(conn, conn.randr_get_output_info(crtc.outputs[0], x11rb::CURRENT_TIME)?, until)?;
+        if output_info.status != randr::SetConfig::SUCCESS {
+            return Err(x11rb::errors::ReplyError::from(std::io::Error::other("stale RandR output data")).into());
+        }
 
         let bit_depth = self.default_root().root_depth;
         let output_modes = &output_info.modes;
@@ -98,7 +90,7 @@ impl XConnection {
             Ok(name) => name.to_owned(),
             Err(err) => {
                 warn!("Failed to get output name: {:?}", err);
-                return None;
+                return Ok(None);
             },
         };
         // Override DPI if `WINIT_X11_SCALE_FACTOR` variable is set
@@ -114,15 +106,9 @@ impl XConnection {
             |var| {
                 if var.to_lowercase() == "randr" {
                     EnvVarDPI::Randr
-                } else if let Ok(dpi) = f64::from_str(&var) {
-                    EnvVarDPI::Scale(dpi)
-                } else if var.is_empty() {
-                    EnvVarDPI::NotSet
                 } else {
-                    panic!(
-                        "`WINIT_X11_SCALE_FACTOR` invalid; DPI factors must be either normal \
-                         floats greater than 0, or `randr`. Got `{var}`"
-                    );
+                    f64::from_str(&var).ok().filter(|dpi| validate_scale_factor(*dpi))
+                        .map_or(EnvVarDPI::NotSet, EnvVarDPI::Scale)
                 }
             },
         );
@@ -132,17 +118,9 @@ impl XConnection {
                 (crtc.width.into(), crtc.height.into()),
                 (output_info.mm_width as _, output_info.mm_height as _),
             ),
-            EnvVarDPI::Scale(dpi_override) => {
-                if !validate_scale_factor(dpi_override) {
-                    panic!(
-                        "`WINIT_X11_SCALE_FACTOR` invalid; DPI factors must be either normal \
-                         floats greater than 0, or `randr`. Got `{dpi_override}`",
-                    );
-                }
-                dpi_override
-            },
+            EnvVarDPI::Scale(dpi_override) => dpi_override,
             EnvVarDPI::NotSet => {
-                if let Some(dpi) = self.get_xft_dpi() {
+                if let Some(dpi) = self.get_xft_dpi(until)?.filter(|dpi| validate_scale_factor(*dpi / 96.0)) {
                     dpi / 96.
                 } else {
                     calc_dpi_factor(
@@ -153,7 +131,7 @@ impl XConnection {
             },
         };
 
-        Some((name, scale_factor, modes))
+        Ok(Some((name, scale_factor, modes)))
     }
 
     pub fn set_crtc_config(

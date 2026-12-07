@@ -11,10 +11,9 @@ use x11_dl::xinput2::{
 use x11_dl::xlib::{
     self, Display as XDisplay, Window as XWindow, XClientMessageEvent, XConfigureEvent,
     XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent,
-    XReparentEvent, XSelectionEvent, XVisibilityEvent, XkbAnyEvent, XkbStateRec,
+    XReparentEvent, XSelectionEvent, XVisibilityEvent, XkbAnyEvent,
 };
 use x11rb::protocol::xinput;
-use x11rb::protocol::xkb::ID as XkbId;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ModMask};
 use x11rb::x11_utils::{ExtensionInformation, Serialize};
 use xkbcommon_dl::xkb_mod_mask_t;
@@ -329,7 +328,7 @@ impl EventProcessor {
                     self.xkb_event(xev, &mut callback);
                 }
                 if event_type == self.randr_event_offset as c_int {
-                    self.process_dpi_change(&mut callback);
+                    self.process_dpi_change(false, &mut callback);
                 }
             },
         }
@@ -719,10 +718,8 @@ impl EventProcessor {
             let last_scale_factor = shared_state_lock.last_monitor.scale_factor;
             let new_scale_factor = {
                 let window_rect = util::AaRect::new(new_outer_position, new_inner_size);
-                let monitor = wt
-                    .xconn
-                    .get_monitor_for_window(Some(window_rect))
-                    .expect("Failed to find monitor for window");
+                let monitor = wt.xconn.get_monitor_for_window(Some(window_rect))
+                    .unwrap_or_else(|_| shared_state_lock.last_monitor.clone());
 
                 if monitor.is_dummy() {
                     // Avoid updating monitor using a dummy monitor handle
@@ -900,7 +897,7 @@ impl EventProcessor {
         if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
             || atom == atoms[_XSETTINGS_SETTINGS]
         {
-            self.process_dpi_change(&mut callback);
+            self.process_dpi_change(atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER), &mut callback);
         }
     }
 
@@ -1048,12 +1045,9 @@ impl EventProcessor {
             None => return,
         };
 
-        let wt = Self::window_target(&self.target);
-        let xcb = wt.xconn.xcb_connection().get_raw_xcb_connection();
-
         // Use synthetic state since we're replaying the modifier. The user modifier state
         // will be restored later.
-        let mut xkb_state = match XkbState::new_x11(xcb, keymap) {
+        let mut xkb_state = match XkbState::from_keymap(keymap) {
             Some(xkb_state) => xkb_state,
             None => return,
         };
@@ -1308,11 +1302,12 @@ impl EventProcessor {
             &self.target,
             window_id,
             ElementState::Pressed,
+            xev,
             &mut self.xkb_context,
             &mut callback,
         );
 
-        self.update_mods_from_query(window_id, &mut callback);
+        self.update_mods_from_xinput2_event(&xev.mods, &xev.group, true, &mut callback);
 
         // The deviceid for this event is for a keyboard instead of a pointer,
         // so we have to do a little extra work.
@@ -1365,6 +1360,7 @@ impl EventProcessor {
                 &self.target,
                 window_id,
                 ElementState::Released,
+                xev,
                 &mut self.xkb_context,
                 &mut callback,
             );
@@ -1673,40 +1669,6 @@ impl EventProcessor {
         }
     }
 
-    fn update_mods_from_query<T: 'static, F>(
-        &mut self,
-        window_id: crate::window::WindowId,
-        mut callback: F,
-    ) where
-        F: FnMut(&RootAEL, Event<T>),
-    {
-        let wt = Self::window_target(&self.target);
-
-        let xkb_state = match self.xkb_context.state_mut() {
-            Some(xkb_state) => xkb_state,
-            None => return,
-        };
-
-        unsafe {
-            let mut state: XkbStateRec = std::mem::zeroed();
-            if (wt.xconn.xlib.XkbGetState)(wt.xconn.display, XkbId::USE_CORE_KBD.into(), &mut state)
-                == xlib::True
-            {
-                xkb_state.update_modifiers(
-                    state.base_mods as u32,
-                    state.latched_mods as u32,
-                    state.locked_mods as u32,
-                    state.base_group as u32,
-                    state.latched_group as u32,
-                    state.locked_group as u32,
-                );
-            }
-        }
-
-        let mods = xkb_state.modifiers();
-        self.send_modifiers(window_id, mods.into(), true, &mut callback)
-    }
-
     pub fn update_mods_from_core_event<T: 'static, F>(
         &mut self,
         window_id: crate::window::WindowId,
@@ -1808,6 +1770,7 @@ impl EventProcessor {
         target: &RootAEL,
         window_id: crate::window::WindowId,
         state: ElementState,
+        focus: &XIEnterEvent,
         xkb_context: &mut Context,
         callback: &mut F,
     ) where
@@ -1817,7 +1780,7 @@ impl EventProcessor {
 
         // Update modifiers state and emit key events based on which keys are currently pressed.
         let window_target = Self::window_target(target);
-        let xcb = window_target.xconn.xcb_connection().get_raw_xcb_connection();
+        let Ok(pressed) = window_target.xconn.query_keymap() else { return };
 
         let keymap = match xkb_context.keymap_mut() {
             Some(keymap) => keymap,
@@ -1825,18 +1788,20 @@ impl EventProcessor {
         };
 
         // Send the keys using the synthetic state to not alter the main state.
-        let mut xkb_state = match XkbState::new_x11(xcb, keymap) {
+        let mut xkb_state = match XkbState::from_keymap(keymap) {
             Some(xkb_state) => xkb_state,
             None => return,
         };
+        xkb_state.update_modifiers(
+            focus.mods.base as u32, focus.mods.latched as u32, focus.mods.locked as u32,
+            focus.group.base as u32, focus.group.latched as u32, focus.group.locked as u32,
+        );
         let mut key_processor = match xkb_context.key_context_with_state(&mut xkb_state) {
             Some(key_processor) => key_processor,
             None => return,
         };
 
-        for keycode in
-            window_target.xconn.query_keymap().into_iter().filter(|k| *k >= KEYCODE_OFFSET)
-        {
+        for keycode in pressed.iter().filter(|key| *key >= KEYCODE_OFFSET) {
             let event = key_processor.process_key_event(keycode as u32, state, false);
             let event = Event::WindowEvent {
                 window_id,
@@ -1846,23 +1811,17 @@ impl EventProcessor {
         }
     }
 
-    fn process_dpi_change<T: 'static, F>(&self, callback: &mut F)
+    fn process_dpi_change<T: 'static, F>(&self, reload_resources: bool, callback: &mut F)
     where
         F: FnMut(&RootAEL, Event<T>),
     {
         let wt = Self::window_target(&self.target);
-        wt.xconn.reload_database().expect("failed to reload Xft database");
-
-        // In the future, it would be quite easy to emit monitor hotplug events.
-        let prev_list = {
-            let prev_list = wt.xconn.invalidate_cached_monitor_list();
-            match prev_list {
-                Some(prev_list) => prev_list,
-                None => return,
-            }
-        };
-
-        let new_list = wt.xconn.available_monitors().expect("Failed to get monitor list");
+        let until = util::reply::deadline();
+        if reload_resources && wt.xconn.reload_database(until).is_err() {
+            return;
+        }
+        let Ok((prev_list, new_list)) = wt.xconn.refresh_monitor_list(until) else { return };
+        let windows: Vec<_> = wt.windows.borrow().values().filter_map(|window| window.upgrade()).collect();
         for new_monitor in new_list {
             // Previous list may be empty, in case of disconnecting and
             // reconnecting the only one monitor. We still need to emit events in
@@ -1872,7 +1831,7 @@ impl EventProcessor {
                 .find(|prev_monitor| prev_monitor.name == new_monitor.name)
                 .map(|prev_monitor| prev_monitor.scale_factor);
             if Some(new_monitor.scale_factor) != maybe_prev_scale_factor {
-                for window in wt.windows.borrow().iter().filter_map(|(_, w)| w.upgrade()) {
+                for window in &windows {
                     window.refresh_dpi_for_monitor(&new_monitor, maybe_prev_scale_factor, |event| {
                         callback(&self.target, event);
                     })

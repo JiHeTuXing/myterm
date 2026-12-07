@@ -216,8 +216,20 @@ impl XConnection {
 
     /// Reload the resource database.
     #[inline]
-    pub fn reload_database(&self) -> Result<(), super::X11Error> {
-        let database = resource_manager::new_from_default(self.xcb_connection())?;
+    pub fn reload_database(&self, until: std::time::Instant) -> Result<(), super::X11Error> {
+        use std::os::unix::ffi::OsStrExt;
+        use x11rb::connection::RequestConnection;
+        let conn = self.xcb_connection();
+        let mut request = resource_manager::Database::GET_RESOURCE_DATABASE;
+        request.window = conn.setup().roots[0].root;
+        request.long_length = 1024 * 1024;
+        let property = super::util::reply::receive(conn, conn.send_trait_request_with_reply(request)?, until)?;
+        if property.bytes_after != 0 {
+            return Err(x11rb::errors::ReplyError::from(std::io::Error::other("oversize RESOURCE_MANAGER")).into());
+        }
+        let uname = rustix::system::uname();
+        let hostname = std::ffi::OsStr::from_bytes(uname.nodename().to_bytes());
+        let database = resource_manager::Database::new_from_default(&property, hostname.to_owned());
         *self.database.write().unwrap_or_else(|e| e.into_inner()) = database;
         Ok(())
     }

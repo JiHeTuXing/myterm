@@ -97,7 +97,15 @@ kill "$app_pid"
 wait "$app_pid" || true
 app_pid=
 kill -CONT "$ime_pid"
-until_ready fcitx-remote
+until_ready "$bin" --probe-ime
+printf 'safe_mode = true\n' >"$MYTERM_HOME/recover.toml"
+start_window --recover
+type_marker safe_snapshot
+helper_stopped
+test ! -e "$MYTERM_HOME/recover.toml"
+kill "$app_pid"
+wait "$app_pid" || true
+app_pid=
 LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
 pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
 xdotool key --repeat 24 --delay 2 Shift_L

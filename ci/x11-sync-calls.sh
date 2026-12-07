@@ -20,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASELINE="$ROOT/ci/x11-sync-calls.baseline"
 DIR="$ROOT/vendor/winit/src/platform_impl/linux/x11"
-PATTERN='XOpenIM|XCloseIM|XGetIMValues|XSetICValues|XCreateIC|XDestroyIC|XFilterEvent|XGetICValues|XSetICFocus|XUnsetICFocus|\.reply\(\)|get_property\(|get_geometry\(|translate_coords?\(|get_input_focus\('
+PATTERN='XOpenIM|XCloseIM|XGetIMValues|XSetICValues|XCreateIC|XDestroyIC|XFilterEvent|XGetICValues|XSetICFocus|XUnsetICFocus|XQueryKeymap|XkbGetState|\.reply\(\)|get_property\(|get_geometry\(|translate_coords?\(|get_input_focus\('
 
 if [ ! -d "$DIR" ]; then
   echo "no vendored X11 backend at $DIR" >&2

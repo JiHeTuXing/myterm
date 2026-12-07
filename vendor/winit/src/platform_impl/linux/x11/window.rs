@@ -200,7 +200,7 @@ impl UnownedWindow {
         #[cfg(not(feature = "rwh_06"))]
         let root = event_loop.root;
 
-        let mut monitors = leap!(xconn.available_monitors());
+        let mut monitors = xconn.available_monitors().unwrap_or_default();
         let guessed_monitor = if monitors.is_empty() {
             X11MonitorHandle::dummy()
         } else {
@@ -885,11 +885,11 @@ impl UnownedWindow {
     }
 
     pub fn available_monitors(&self) -> Vec<X11MonitorHandle> {
-        self.xconn.available_monitors().expect("Failed to get available monitors")
+        self.xconn.available_monitors().unwrap_or_default()
     }
 
     pub fn primary_monitor(&self) -> Option<X11MonitorHandle> {
-        Some(self.xconn.primary_monitor().expect("Failed to get primary monitor"))
+        self.xconn.primary_monitor().ok()
     }
 
     #[inline]
@@ -957,7 +957,8 @@ impl UnownedWindow {
     ) {
         // Check if the self is on this monitor
         let monitor = self.shared_state_lock().last_monitor.clone();
-        if monitor.name == new_monitor.name {
+        if monitor.name == new_monitor.name || (monitor.is_dummy() && new_monitor.primary) {
+            self.shared_state_lock().last_monitor = new_monitor.clone();
             let (width, height) = self.inner_size_physical();
             let (new_width, new_height) = self.adjust_for_dpi(
                 // If we couldn't determine the previous scale
@@ -1359,14 +1360,15 @@ impl UnownedWindow {
     }
 
     pub(crate) fn request_inner_size_physical(&self, width: u32, height: u32) {
-        self.xconn
-            .xcb_connection()
-            .configure_window(
-                self.xwindow,
-                &xproto::ConfigureWindowAux::new().width(width).height(height),
-            )
-            .expect_then_ignore_error("Failed to call `xcb_configure_window`");
-        self.xconn.flush_requests().expect("Failed to call XResizeWindow");
+        let conn = self.xconn.xcb_connection();
+        let Ok(cookie) = conn.configure_window(
+            self.xwindow,
+            &xproto::ConfigureWindowAux::new().width(width).height(height),
+        ) else { return };
+        cookie.ignore_error();
+        if self.xconn.flush_requests().is_err() {
+            return;
+        }
         // cursor_hittest needs to be reapplied after each window resize.
         if self.shared_state_lock().cursor_hittest.unwrap_or(false) {
             let _ = self.set_cursor_hittest(true);
@@ -1381,42 +1383,40 @@ impl UnownedWindow {
             self.update_normal_hints(|normal_hints| {
                 normal_hints.min_size = Some(size);
                 normal_hints.max_size = Some(size);
-            })
-            .expect("Failed to call `XSetWMNormalHints`");
+            });
         }
         self.request_inner_size_physical(size.0 as u32, size.1 as u32);
 
         None
     }
 
-    fn update_normal_hints<F>(&self, callback: F) -> Result<(), X11Error>
+    fn normal_hints(&self) -> Result<WmSizeHints, X11Error> {
+        let conn = self.xconn.xcb_connection();
+        let cookie = conn.get_property(
+            false, self.xwindow, xproto::AtomEnum::WM_NORMAL_HINTS,
+            xproto::AtomEnum::WM_SIZE_HINTS, 0, 18,
+        )?;
+        let property = util::reply::receive(conn, cookie, util::reply::deadline())?;
+        Ok(WmSizeHints::from_reply(&property)
+            .map_err(x11rb::errors::ReplyError::from)?.unwrap_or_default())
+    }
+
+    fn update_normal_hints<F>(&self, callback: F)
     where
         F: FnOnce(&mut WmSizeHints),
     {
-        let mut normal_hints = WmSizeHints::get(
-            self.xconn.xcb_connection(),
-            self.xwindow as xproto::Window,
-            xproto::AtomEnum::WM_NORMAL_HINTS,
-        )?
-        .reply()?
-        .unwrap_or_default();
+        let Ok(mut normal_hints) = self.normal_hints() else { return };
         callback(&mut normal_hints);
-        normal_hints
-            .set(
-                self.xconn.xcb_connection(),
-                self.xwindow as xproto::Window,
-                xproto::AtomEnum::WM_NORMAL_HINTS,
-            )?
-            .ignore_error();
-        Ok(())
+        if let Ok(cookie) = normal_hints.set_normal_hints(self.xconn.xcb_connection(), self.xwindow) {
+            cookie.ignore_error();
+        }
     }
 
     pub(crate) fn set_min_inner_size_physical(&self, dimensions: Option<(u32, u32)>) {
         self.update_normal_hints(|normal_hints| {
             normal_hints.min_size =
                 dimensions.map(|(w, h)| (cast_dimension_to_hint(w), cast_dimension_to_hint(h)))
-        })
-        .expect("Failed to call `XSetWMNormalHints`");
+        });
     }
 
     #[inline]
@@ -1431,8 +1431,7 @@ impl UnownedWindow {
         self.update_normal_hints(|normal_hints| {
             normal_hints.max_size =
                 dimensions.map(|(w, h)| (cast_dimension_to_hint(w), cast_dimension_to_hint(h)))
-        })
-        .expect("Failed to call `XSetWMNormalHints`");
+        });
     }
 
     #[inline]
@@ -1445,14 +1444,7 @@ impl UnownedWindow {
 
     #[inline]
     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
-        WmSizeHints::get(
-            self.xconn.xcb_connection(),
-            self.xwindow as xproto::Window,
-            xproto::AtomEnum::WM_NORMAL_HINTS,
-        )
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .flatten()
+        self.normal_hints().ok()
         .and_then(|hints| hints.size_increment)
         .map(|(width, height)| (width as u32, height as u32).into())
     }
@@ -1462,8 +1454,7 @@ impl UnownedWindow {
         self.shared_state_lock().resize_increments = increments;
         let physical_increments =
             increments.map(|increments| cast_size_to_hint(increments, self.scale_factor()));
-        self.update_normal_hints(|hints| hints.size_increment = physical_increments)
-            .expect("Failed to call `XSetWMNormalHints`");
+        self.update_normal_hints(|hints| hints.size_increment = physical_increments);
     }
 
     pub(crate) fn adjust_for_dpi(
@@ -1486,8 +1477,7 @@ impl UnownedWindow {
             normal_hints.min_size = min_size;
             normal_hints.size_increment = resize_increments;
             normal_hints.base_size = base_size;
-        })
-        .expect("Failed to update normal hints");
+        });
 
         let new_width = (width as f64 * scale_factor).round() as u32;
         let new_height = (height as f64 * scale_factor).round() as u32;
@@ -1523,8 +1513,7 @@ impl UnownedWindow {
         self.update_normal_hints(|normal_hints| {
             normal_hints.min_size = min_inner_size;
             normal_hints.max_size = max_inner_size;
-        })
-        .expect("Failed to call `XSetWMNormalHints`");
+        });
     }
 
     #[inline]
