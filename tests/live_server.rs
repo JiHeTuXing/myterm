@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use myterm::terminal::Emulator;
 use std::time::Duration;
 
+use myterm::config::KEEPALIVE_INTERVAL;
 use myterm::ssh::client::{Challenge, ConnectOptions, Connection, Prompter, Reply, Trust};
 use myterm::ssh::sftp::{self, Kind};
 use myterm::ssh::transfer::{Phase, Queue};
@@ -68,7 +69,7 @@ async fn connect() -> Connection {
         password: Some(zeroize::Zeroizing::new(password)),
         private_key: None,
         use_agent: false,
-        keepalive: None,
+        keepalive: Some(KEEPALIVE_INTERVAL),
         keepalive_max: 0,
         prompter,
         persist_host_keys: true,

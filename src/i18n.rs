@@ -462,7 +462,6 @@ fn zh(key: &'static str) -> &'static str {
         "connect" => "连接",
         "reconnect" => "重新连接",
         "live" => "在线",
-        "Drop after" => "超时断开",
         "Screen lock" => "锁屏",
         "Lock after" => "锁屏超时",
         "Off" => "禁用",
@@ -486,10 +485,6 @@ fn zh(key: &'static str) -> &'static str {
         "Remove lock" => "移除锁屏",
         "Quit" => "退出",
         "Closes myterm; the sessions end" => "关闭程序，会话结束",
-        "never" => "永不",
-        "0 disables" => "0 表示关闭",
-        "Seconds between probes. 0 turns keepalive off entirely." => "两次保活探测的间隔秒数。0 表示完全关闭保活。",
-        "How many probes may go unanswered before the session is closed." => "多少次探测无响应后关闭连接。",
         "Follow the terminal's directory" => "跟随终端的目录",
         "Follow is on, but this shell has not reported its directory yet." =>
             "跟随已开启，但这个 shell 还没有上报它所在的目录。",
@@ -582,7 +577,9 @@ fn zh(key: &'static str) -> &'static str {
         "Authentication" => "认证",
         "Terminal type (TERM)" => "终端类型 (TERM)",
         "Window size" => "窗口大小",
-        "Keepalive (seconds, 0 = off)" => "保活间隔（秒，0 表示关闭）",
+        "Keepalive probes (every 60 s, 0 = forever)" => "保活探测次数（每 60 秒，0 = 永久）",
+        "One probe every 60 seconds while idle. 0 = keep probing forever; N = drop after N unanswered probes." =>
+            "会话空闲时每 60 秒探测一次。0 表示永久探测；N 表示连续 N 次无响应后断开。",
         "Run command instead of shell" => "运行命令而非 shell",
         "Execute script on start" => "启动时执行脚本",
         "SFTP browser" => "SFTP 浏览器",
@@ -713,7 +710,6 @@ fn zh(key: &'static str) -> &'static str {
         "Extra air between terminal rows. Larger values suit Chinese." =>
             "\u{7ec8}\u{7aef}\u{6bcf}\u{884c}\u{6587}\u{5b57}\u{4e0a}\u{4e0b}\u{7684}\u{989d}\u{5916}\u{7559}\u{767d}\u{ff0c}\u{4e2d}\u{6587}\u{8f83}\u{591a}\u{65f6}\u{53ef}\u{9002}\u{5f53}\u{52a0}\u{5927}",
         "Scrollback lines" => "回滚行数",
-        "Keepalive" => "保活",
 
         // --- about / welcome ---------------------------------------------
         "SSH / SFTP client" => "SSH / SFTP 客户端",

@@ -323,6 +323,13 @@ pub(crate) fn new_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// The fixed interval between SSH keepalive probes.
+///
+/// This is deliberately not a setting: the only choice is how many unanswered
+/// probes are tolerated before the session is dropped. A limit of zero means
+/// the interval repeats forever.
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A saved session. All fields have defaults so older files keep loading.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -392,13 +399,18 @@ pub struct Session {
     pub rows: u16,
     /// Open the SFTP browser next to a newly started terminal.
     pub sftp_panel: bool,
-    /// Seconds between SSH keepalive packets; 0 disables them.
-    pub keepalive: u64,
-    /// How many keepalives may go unanswered before the session is dropped.
+    /// How many unanswered keepalive probes the session tolerates before it is
+    /// dropped. Probes are sent every [`KEEPALIVE_INTERVAL`].
     ///
-    /// Zero means never: the connection is kept however long the far end stays
-    /// quiet, which is what a laptop that sleeps or a link that hiccups needs.
+    /// Zero means never: the connection is probed forever and kept however
+    /// long the far end stays quiet, which is what a laptop that sleeps or a
+    /// link that hiccups needs.
     pub keepalive_max: u32,
+    /// The old per-session interval setting, read only so `keepalive = 0`
+    /// (which used to turn probing off entirely) can be migrated to the new
+    /// "probe forever" rule. It is never written again.
+    #[serde(default, rename = "keepalive", skip_serializing)]
+    pub legacy_keepalive: Option<u64>,
     /// Automatically start the configured tunnels on connect.
     pub auto_tunnels: bool,
     pub tunnels: Vec<Tunnel>,
@@ -486,8 +498,8 @@ impl Default for Session {
             cols: 100,
             rows: 30,
             sftp_panel: true,
-            keepalive: 60,
             keepalive_max: 0,
+            legacy_keepalive: None,
             auto_tunnels: false,
             tunnels: Vec::new(),
             workspace: WorkspaceConfig::default(),
@@ -515,7 +527,6 @@ impl Session {
             cols: 100,
             rows: 30,
             sftp_panel: true,
-            keepalive: 60,
             keepalive_max: 0,
             username: std::env::var("USERNAME")
                 .or_else(|_| std::env::var("USER"))
@@ -562,23 +573,27 @@ impl Session {
         self.folder = parts.join("/");
     }
 
-    /// Effective keepalive interval.
-    pub fn keepalive_interval(&self) -> Option<std::time::Duration> {
-        if self.keepalive == 0 {
-            None
-        } else {
-            Some(std::time::Duration::from_secs(self.keepalive))
-        }
-    }
-
-    /// How many unanswered keepalives the session tolerates.
+    /// How many unanswered keepalive probes the session tolerates.
     ///
-    /// Zero means "keep waiting forever", which is how the SSH layer reads it
+    /// Zero means "keep probing forever", which is how the SSH layer reads it
     /// too: it only counts towards a timeout when the limit is non-zero. The
     /// value is passed through rather than reshaped, so the file, the setting
     /// and the transport all mean the same thing.
     pub fn keepalive_max(&self) -> usize {
-        self.keepalive_max as usize
+        if self.legacy_keepalive == Some(0) {
+            0
+        } else {
+            self.keepalive_max as usize
+        }
+    }
+
+    /// Turn the old "keepalive off" (`keepalive = 0`) into the new permanent
+    /// probing. A positive old interval is ignored because the transport now
+    /// uses a fixed one.
+    pub(crate) fn adopt_legacy_keepalive(&mut self) {
+        if self.legacy_keepalive.take() == Some(0) {
+            self.keepalive_max = 0;
+        }
     }
 }
 
@@ -1031,9 +1046,13 @@ pub struct Config {
     pub default_cols: u16,
     pub default_rows: u16,
     pub default_term: String,
-    pub default_keepalive: u64,
-    /// Unanswered keepalives a new session tolerates; 0 means never give up.
+    /// Unanswered keepalive probes a new session tolerates; 0 means probe
+    /// forever and never give up.
     pub default_keepalive_max: u32,
+    /// The old default interval setting, read only so `default_keepalive = 0`
+    /// (probing off) migrates to "probe forever". Never written again.
+    #[serde(default, rename = "default_keepalive", skip_serializing)]
+    pub legacy_default_keepalive: Option<u64>,
     /// Minutes of no input before the window locks; 0 disables locking.
     ///
     /// Locking hides the sessions behind a password prompt without touching a
@@ -1173,8 +1192,8 @@ impl Default for Config {
             default_cols: 100,
             default_rows: 30,
             default_term: "xterm-256color".into(),
-            default_keepalive: 60,
             default_keepalive_max: 0,
+            legacy_default_keepalive: None,
             lock_after_minutes: 0,
             lock_password_hash: String::new(),
             lock_password_salt: String::new(),
@@ -1252,11 +1271,13 @@ impl Config {
     /// window open at the default size and palette when a good copy exists.
     pub fn load() -> Self {
         let dir = store_dir();
-        read_toml_result(&dir.join("config.toml"))
+        let mut config: Config = read_toml_result(&dir.join("config.toml"))
             .ok()
             .flatten()
             .or_else(|| read_toml_result(&dir.join("config.toml.bak")).ok().flatten())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        config.adopt_legacy_keepalive();
+        config
     }
 
     /// The terminal palette to draw with, corrected to suit the theme.
@@ -1282,6 +1303,13 @@ impl Config {
     }
 
 
+    /// Turn the old global "keepalive off" default into permanent probing.
+    pub(crate) fn adopt_legacy_keepalive(&mut self) {
+        if self.legacy_default_keepalive.take() == Some(0) {
+            self.default_keepalive_max = 0;
+        }
+    }
+
     /// Prefill a brand new session from the defaults.
     pub fn new_session(&self, protocol: Protocol) -> Session {
         let mut s = Session::new(protocol);
@@ -1290,8 +1318,11 @@ impl Config {
         s.cols = self.default_cols;
         s.rows = self.default_rows;
         s.term = self.default_term.clone();
-        s.keepalive = self.default_keepalive;
-        s.keepalive_max = self.default_keepalive_max;
+        s.keepalive_max = if self.legacy_default_keepalive == Some(0) {
+            0
+        } else {
+            self.default_keepalive_max
+        };
         s.sftp_panel = self.open_sftp_panel;
         s
     }
@@ -1632,7 +1663,7 @@ impl Store {
 
         let mut config_error = None;
         let mut config_write_blocked = !writable;
-        let config = match read_toml_result::<Config>(&config_path) {
+        let mut config = match read_toml_result::<Config>(&config_path) {
             Ok(Some(config)) => {
                 // Keep a last-known-good copy for the next corrupt edit. The
                 // comparison makes this a one-time startup cost, not a write
@@ -1665,6 +1696,7 @@ impl Store {
                 }
             }
         };
+        config.adopt_legacy_keepalive();
 
         let mut store = Self {
             config,
@@ -1877,6 +1909,7 @@ impl Store {
                 // save writes them out.
                 let mut seen: std::collections::HashSet<String> = Default::default();
                 for session in &mut sessions {
+                    session.adopt_legacy_keepalive();
                     if session.id.is_empty() || !seen.insert(session.id.clone()) {
                         session.id = new_session_id();
                         seen.insert(session.id.clone());
@@ -2873,23 +2906,68 @@ mod vault_tests {
 
     /// Zero in the file means "keep the session however quiet it gets", which
     /// is a number the SSH layer will never reach rather than an `Option` it
-    /// does not accept.
-    /// Zero hands the SSH layer its own "no limit", so the session is kept
-    /// however quiet the far end goes.
+    /// does not accept. The probe interval is fixed, so zero does not turn
+    /// keepalive off.
     #[test]
-    fn a_zero_keepalive_limit_means_never_give_up() {
+    fn a_zero_keepalive_limit_means_probe_forever() {
         let mut session = Session::new(Protocol::Ssh);
-        session.keepalive = 60;
         session.keepalive_max = 0;
-        assert_eq!(session.keepalive_interval().map(|d| d.as_secs()), Some(60));
+        assert_eq!(
+            KEEPALIVE_INTERVAL.as_secs(),
+            60,
+            "probes always run on a one-minute interval"
+        );
         assert_eq!(session.keepalive_max(), 0, "zero is the library's 'never'");
 
         session.keepalive_max = 7;
         assert_eq!(session.keepalive_max(), 7);
+    }
 
-        // No keepalive at all is a separate choice.
-        session.keepalive = 0;
-        assert!(session.keepalive_interval().is_none());
+    /// The old interval setting used zero to mean "keepalive off". That mode
+    /// is gone: an old file's `keepalive = 0` migrates to permanent probing,
+    /// even if the same record also carried a positive probe limit.
+    #[test]
+    fn an_old_zero_keepalive_interval_clears_the_probe_limit() {
+        let mut session: Session =
+            toml::from_str("keepalive = 0\nkeepalive_max = 20\n").unwrap();
+        assert_eq!(
+            session.keepalive_max(),
+            0,
+            "the getter is safe even before adoption"
+        );
+        session.adopt_legacy_keepalive();
+        assert_eq!(session.keepalive_max(), 0);
+        assert_eq!(KEEPALIVE_INTERVAL.as_secs(), 60);
+
+        let mut still_limited: Session =
+            toml::from_str("keepalive = 60\nkeepalive_max = 20\n").unwrap();
+        still_limited.adopt_legacy_keepalive();
+        assert_eq!(still_limited.keepalive_max(), 20);
+
+        let mut config: Config =
+            toml::from_str("default_keepalive = 0\ndefault_keepalive_max = 20\n").unwrap();
+        config.adopt_legacy_keepalive();
+        assert_eq!(config.default_keepalive_max, 0);
+    }
+
+    #[test]
+    fn an_old_store_config_migrates_a_zero_default_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "default_keepalive = 0\ndefault_keepalive_max = 20\n",
+        )
+        .unwrap();
+        let store = Store::load_from(dir.path(), false);
+        assert_eq!(store.config.default_keepalive_max, 0);
+    }
+
+    #[test]
+    fn an_old_session_file_migrates_a_zero_keepalive_interval() {
+        let text = b"[[session]]\nname = \"old\"\nhost = \"192.0.2.1\"\nkeepalive = 0\nkeepalive_max = 20\n";
+        let (sessions, _, _) = Store::parse_sessions(text).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].keepalive_max(), 0);
     }
 
     /// The lock password is stored as a salted hash, and the check accepts the

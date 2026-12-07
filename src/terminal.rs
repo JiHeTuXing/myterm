@@ -494,11 +494,18 @@ pub struct Emulator {
     pub version: u64,
     /// Bumped only when server output is fed, never by a resize or a scroll.
     ///
-    /// The tab strip compares this with the value it last showed to tell a
-    /// background tab that has produced new output from one that is merely
-    /// redrawn. `version` cannot answer that: it also moves when the view
-    /// scrolls, resizes or resets, so every idle frame would look like news.
+    /// Used by follow-the-directory and export cursors. It counts bytes, not
+    /// visible changes, so it is not what decides an unread tab.
     pub output_tick: u64,
+    /// Bumped only when server output changes the visible text.
+    ///
+    /// The tab strip compares this with the value it last showed to tell a
+    /// background tab with something new to read from one that merely received
+    /// a title, cursor or other control sequence. The old check used
+    /// `output_tick`, so a shell that updated its title or a prompt that
+    /// redrew identical text marked the tab unread even though nothing on
+    /// screen had changed.
+    pub visible_tick: u64,
     /// Incremented on `^G`; the UI flashes the tab when it changes.
     pub bell: u64,
     pub title: String,
@@ -568,6 +575,7 @@ impl Emulator {
             charsets: CharsetFilter::default(),
             version: 0,
             output_tick: 0,
+            visible_tick: 0,
             bell: 0,
             title: String::new(),
             scroll_offset: 0,
@@ -602,12 +610,38 @@ impl Emulator {
 
     /// Feed server output. `responses` must be written back to the channel.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.feed_tracked(bytes, true)
+    }
+
+    /// Feed output without the per-chunk visible comparison.
+    ///
+    /// Callers that feed several chunks in one frame can take one
+    /// [`Self::visible_text`] snapshot before the batch and pass it to
+    /// [`Self::note_visible_if_changed`] afterwards. That is both cheaper and
+    /// correct across control sequences split between network chunks.
+    pub fn feed_untracked(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.feed_tracked(bytes, false)
+    }
+
+    /// Bump [`Self::visible_tick`] if the visible text differs from `before`.
+    pub fn note_visible_if_changed(&mut self, before: &str) {
+        if self.visible_text() != before {
+            self.visible_tick = self.visible_tick.wrapping_add(1);
+        }
+    }
+
+    fn feed_tracked(&mut self, bytes: &[u8], track_visible: bool) -> Vec<u8> {
         if bytes.is_empty() {
             return Vec::new();
         }
         // A server without a UTF-8 locale draws its boxes with ASCII letters;
         // turn them into box-drawing characters before the parser stores them.
         let bytes = self.charsets.translate(bytes);
+        // Compare the screen even for a plain-looking chunk: a control
+        // sequence can be split across network chunks, and the second chunk
+        // may contain no control byte at all.
+        let before = track_visible.then(|| self.parser.screen().contents());
+
         let queries = self.scanner.feed(&bytes);
         self.parser.process(&bytes);
         self.stamp_rows(&bytes);
@@ -616,6 +650,11 @@ impl Emulator {
         // something new to look at. Only this path bumps the count: a resize,
         // a scroll or a reset is not news from the shell.
         self.output_tick = self.output_tick.wrapping_add(1);
+        if let Some(before) = before {
+            if self.parser.screen().contents() != before {
+                self.visible_tick = self.visible_tick.wrapping_add(1);
+            }
+        }
         if queries.is_empty() {
             self.version += 1;
             return Vec::new();
@@ -2015,6 +2054,40 @@ mod tests {
             None,
             "the empty OSC 8 URI did not end the link"
         );
+    }
+
+    /// An unread tab is about text the user can read, not every escape
+    /// sequence. Active tabs also skip the comparison because their mark is
+    /// cleared every frame.
+    #[test]
+    fn visible_ticks_ignore_control_only_output_and_active_tabs() {
+        let mut emu = Emulator::new(10, 40, 100);
+        let start = emu.visible_tick;
+        emu.feed(b"\x1b]0;title\x07\x1b[2;3H");
+        assert_eq!(emu.visible_tick, start, "control-only output is not news");
+
+        emu.feed_untracked(b"active output");
+        assert_eq!(
+            emu.visible_tick, start,
+            "untracked output does not bump the visible mark"
+        );
+
+        emu.feed(b"background output");
+        assert_eq!(emu.visible_tick, start + 1);
+    }
+
+    /// A control sequence can be split between network chunks. The second
+    /// chunk can contain no control byte at all, so only a batch-level screen
+    /// comparison knows that it did not change the text.
+    #[test]
+    fn a_split_control_sequence_is_not_visible_news() {
+        let mut emu = Emulator::new(10, 40, 0);
+        let start = emu.visible_tick;
+        let before = emu.visible_text();
+        emu.feed_untracked(b"\x1b[");
+        emu.feed_untracked(b"38;5;1m");
+        emu.note_visible_if_changed(&before);
+        assert_eq!(emu.visible_tick, start);
     }
 
     #[test]

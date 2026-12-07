@@ -497,20 +497,40 @@ pub struct ConnectOptions {
     pub password: Option<Zeroizing<String>>,
     pub private_key: Option<PathBuf>,
     pub use_agent: bool,
+    /// Probe interval. The application fixes this at
+    /// [`crate::config::KEEPALIVE_INTERVAL`]; there is no user setting for it.
     pub keepalive: Option<Duration>,
-    /// How many keepalives may go unanswered before the session is abandoned.
+    /// How many keepalive probes may go unanswered before the session is
+    /// abandoned.
     ///
-    /// Zero means keep waiting: a session that is only idle, or whose network
-    /// drops for a while, stays open until the user or the far end closes it.
-    /// A machine on a flaky link or a laptop that sleeps wants that; a server
-    /// that has really gone will be noticed the moment a command is typed.
-    /// The SSH layer reads zero the same way, so it is handed straight through.
+    /// Zero means keep probing forever: a session that is only idle, or whose
+    /// network drops for a while, stays open until the user or the far end
+    /// closes it. A machine on a flaky link or a laptop that sleeps wants
+    /// that; a server that has really gone will be noticed the moment a
+    /// command is typed. The SSH layer reads zero the same way, so it is
+    /// handed straight through.
     pub keepalive_max: usize,
     pub prompter: Prompter,
     /// Whether a "trust always" answer may change the known-hosts file. A
     /// read-only window still connects, but must leave the shared profile
     /// untouched.
     pub persist_host_keys: bool,
+}
+
+/// The transport config for one connection.
+///
+/// Kept separate from [`Connection::connect`] so a test can see the values
+/// actually handed to russh: an unanswered probe limit is only useful if the
+/// fixed interval reaches the transport too.
+fn client_config(keepalive: Option<Duration>, keepalive_max: usize) -> client::Config {
+    client::Config {
+        keepalive_interval: keepalive,
+        // Unanswered probes before the connection is declared dead. The
+        // session decides: zero keeps probing indefinitely while a peer that
+        // has really gone is still noticed the moment anything is typed.
+        keepalive_max,
+        ..Default::default()
+    }
 }
 
 impl ConnectOptions {
@@ -525,7 +545,7 @@ impl ConnectOptions {
                 .filter(|p| !p.trim().is_empty())
                 .map(PathBuf::from),
             use_agent: session.use_agent,
-            keepalive: session.keepalive_interval(),
+            keepalive: Some(crate::config::KEEPALIVE_INTERVAL),
             keepalive_max: session.keepalive_max(),
             prompter,
             persist_host_keys: true,
@@ -568,15 +588,7 @@ impl Connection {
             persist_host_keys,
         } = opts;
 
-        let config = Arc::new(client::Config {
-            keepalive_interval: keepalive,
-            // Unanswered keepalives before the connection is declared dead.
-            // The session decides: a machine on a flaky link can ask to be kept
-            // waiting indefinitely (zero), while a peer that has really gone is
-            // still noticed the moment anything is typed.
-            keepalive_max,
-            ..Default::default()
-        });
+        let config = Arc::new(client_config(keepalive, keepalive_max));
         let banner = Arc::new(Mutex::new(None));
         let remote_targets = Arc::new(Mutex::new(HashMap::new()));
         let handler = Handler {
@@ -2087,6 +2099,30 @@ true"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_transport_config_keeps_the_probe_interval_and_limit() {
+        let config = client_config(Some(crate::config::KEEPALIVE_INTERVAL), 3);
+        assert_eq!(
+            config.keepalive_interval,
+            Some(crate::config::KEEPALIVE_INTERVAL)
+        );
+        assert_eq!(config.keepalive_max, 3);
+    }
+
+    #[test]
+    fn a_session_always_gets_the_fixed_keepalive_interval() {
+        let mut session = crate::config::Session::new(crate::config::Protocol::Ssh);
+        session.keepalive_max = 3;
+        let (prompter, _requests) = Prompter::channel();
+        let opts = ConnectOptions::from_session(&session, prompter);
+        assert_eq!(
+            opts.keepalive,
+            Some(crate::config::KEEPALIVE_INTERVAL),
+            "the probe interval is fixed, not a session setting"
+        );
+        assert_eq!(opts.keepalive_max, 3);
+    }
 
     #[test]
     fn exec_output_is_limited_across_stdout_and_stderr_together() {

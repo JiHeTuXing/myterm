@@ -287,13 +287,14 @@ pub struct Tab {
     /// session, say - still wants the list. Remembered with the tab, so
     /// switching back restores what that tab looked like.
     pub show_sidebar: bool,
-    /// The highest server-output counter this tab has already shown.
+    /// The highest visible-output counter this tab has already shown.
     ///
     /// A tab in the background keeps reading its shell, and the user has no way
     /// to know that the long build they started has printed something. The tab
     /// strip compares the view's counter with this one and marks the tab until
     /// it is looked at, which is what makes "switch away, come back when it is
-    /// done" workable.
+    /// done" workable. Only changed visible text counts; title updates and
+    /// cursor motions do not.
     seen_output: u64,
 }
 
@@ -468,19 +469,22 @@ impl Tab {
             .is_some_and(|browser| browser.follow_cwd)
     }
 
-    /// The highest server-output counter across this tab's views.
+    /// The sum of the visible-output counters across this tab's views.
     ///
     /// A split tab has one shell per view, and a background view printing a
-    /// build log is as much news as the focused one.
+    /// build log is as much news as the focused one. A maximum would let a
+    /// quiet pane sit below the busiest pane's mark and never become news;
+    /// adding the independent counters makes every pane's next event move the
+    /// mark. Control-only output - a title change, cursor move or redraw that
+    /// leaves the same text - is not counted.
     fn output_mark(&self) -> u64 {
-        self.panes
-            .iter()
-            .map(|pane| pane.emu.lock().unwrap().output_tick)
-            .max()
-            .unwrap_or(0)
+        self.panes.iter().fold(0u64, |mark, pane| {
+            mark.wrapping_add(pane.emu.lock().unwrap().visible_tick)
+        })
     }
 
-    /// Whether this tab has printed something since the user last looked at it.
+    /// Whether this tab has shown something new since the user last looked at
+    /// it.
     fn has_news(&self) -> bool {
         self.output_mark() > self.seen_output
     }
@@ -1472,9 +1476,16 @@ impl App {
     /// per-pane chunk cap keeps one `yes` from starving the rest.
     fn pump_term_output(&mut self) {
         const MAX_CHUNKS_PER_PANE: usize = 16;
+        let active = self.active;
         let mut wake = false;
-        for tab in &mut self.tabs {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
+                // The tab on screen is marked seen every frame and does not
+                // need this. A background pane takes one snapshot for the
+                // whole batch: a control sequence can be split across network
+                // chunks, and a chunk of only parameters (`38;5;1m`) contains
+                // no control byte at all.
+                let mut visible_before: Option<String> = None;
                 let mut finished = false;
                 {
                     let Some(rx) = pane.term_rx.as_mut() else {
@@ -1483,7 +1494,12 @@ impl App {
                     for _ in 0..MAX_CHUNKS_PER_PANE {
                         match rx.try_recv() {
                             Ok(TermEvent::Data(bytes)) => {
-                                let responses = pane.emu.lock().unwrap().feed(&bytes);
+                                let mut emu = pane.emu.lock().unwrap();
+                                if index != active && visible_before.is_none() {
+                                    visible_before = Some(emu.visible_text());
+                                }
+                                let responses = emu.feed_untracked(&bytes);
+                                drop(emu);
                                 if !responses.is_empty() {
                                     if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
                                         backend.send(responses);
@@ -1507,6 +1523,9 @@ impl App {
                 }
                 if finished {
                     pane.term_rx = None;
+                }
+                if let Some(before) = visible_before {
+                    pane.emu.lock().unwrap().note_visible_if_changed(&before);
                 }
             }
         }
@@ -1828,6 +1847,11 @@ impl App {
                 // happened to work because the loop then ran zero times.
                 live = vec![false; state.tabs.len()];
             }
+        }
+        // A recovery file written by a version before this migration still
+        // carries the old interval setting in its tab sessions.
+        for tab in &mut state.tabs {
+            tab.session.adopt_legacy_keepalive();
         }
         let wanted_active = state.active;
         let landed = self.restore(state);
@@ -3458,6 +3482,7 @@ impl eframe::App for App {
         // The vertical strip docks on the same side as the session list, on
         // the inside of it: the two panels then read as one column of chrome
         // instead of the list sliding between the tabs and the terminal.
+        let mut tab_side_overlay: Option<Rect> = None;
         if self.side_strip_visible() {
             // Clamped here as well as at the drag: `config.toml` is a text
             // file a hand edit can put anything into, and a width of 4000
@@ -3468,22 +3493,36 @@ impl eframe::App for App {
                 168.0
             };
             let auto_collapse = self.store.config.tab_side_auto_collapse;
-            let collapsed = auto_collapse && !self.tab_side_hovered;
-            let width = if collapsed {
-                TAB_SIDE_COLLAPSED_WIDTH
-            } else {
-                expanded_width
-            };
+            // A dock on the same side sits between the strip and the content.
+            // Expanding the overlay there would cover the browser and make its
+            // right-hand controls unclickable, so the compact strip stays
+            // compact until the dock is closed or moved to the other side.
+            let dock_on_same_side = self.tabs.get(self.active).is_some_and(|tab| {
+                tab.show_browser
+                    && tab.kind == TabKind::Terminal
+                    && tab.session.protocol.is_remote()
+                    && self.store.config.tab_side_on_right == !self.store.config.sftp_on_left
+            });
             // Docked inside the session list when both are shown, so the two
             // read as one column. With the list hidden the strip still has to
             // appear - otherwise there would be no way left to change tabs.
             // Its own edge, not the session list's: the list can be hidden,
             // and following it meant the strip could not be moved once the
             // list was gone.
-            let panel = if self.store.config.tab_side_on_right {
-                egui::Panel::right("tab-side")
+            //
+            // The two modes get separate panel ids. egui remembers a panel's
+            // last width by id; sharing one would leave the 48px collapsed
+            // width behind and clamp the expanded panel to its 120px minimum
+            // when auto-collapse is turned off.
+            let panel_id = if auto_collapse {
+                "tab-side-collapsed"
             } else {
-                egui::Panel::left("tab-side")
+                "tab-side-expanded"
+            };
+            let panel = if self.store.config.tab_side_on_right {
+                egui::Panel::right(panel_id)
+            } else {
+                egui::Panel::left(panel_id)
             };
             let frame = egui::Frame::new().fill(surface).inner_margin(Margin {
                 top: 6,
@@ -3492,30 +3531,69 @@ impl eframe::App for App {
                 right: 4,
             });
             let shown = if auto_collapse {
-                // Exact width, no egui resize state: the collapsed/expanded
-                // width is decided here, not remembered by the panel under a
-                // stale 48px value. The expanded width is in Settings.
+                // The panel keeps its collapsed width even while hovered. The
+                // expanded strip is an overlay: letting a hover change the
+                // layout width resized the terminal PTY, reflowed its lines and
+                // made a shell redraw its prompt just because the pointer
+                // crossed the tab strip.
                 panel
                     .frame(frame)
-                    .exact_size(width)
-                    .show(ui, |ui| self.tab_side_bar(ui, collapsed))
+                    .exact_size(TAB_SIDE_COLLAPSED_WIDTH)
+                    .show(ui, |ui| self.tab_side_bar(ui, true))
             } else {
                 panel
                     .frame(frame)
                     .resizable(true)
                     .min_size(120.0)
-                    .default_size(width)
+                    .default_size(expanded_width)
                     .show(ui, |ui| self.tab_side_bar(ui, false))
             };
             if auto_collapse {
-                let hovered = shown.response.hovered()
-                    || ui
-                        .ctx()
-                        .pointer_hover_pos()
-                        .is_some_and(|pos| shown.response.rect.contains(pos));
-                if hovered != self.tab_side_hovered {
-                    self.tab_side_hovered = hovered;
-                    ui.ctx().request_repaint();
+                if dock_on_same_side {
+                    self.tab_side_hovered = false;
+                } else {
+                    let panel_rect = shown.response.rect;
+                    let expanded_rect = if self.store.config.tab_side_on_right {
+                        Rect::from_min_size(
+                            Pos2::new(panel_rect.right() - expanded_width, panel_rect.top()),
+                            Vec2::new(expanded_width, panel_rect.height()),
+                        )
+                    } else {
+                        Rect::from_min_size(
+                            panel_rect.min,
+                            Vec2::new(expanded_width, panel_rect.height()),
+                        )
+                    };
+                    // Use the layer under the pointer, not raw geometry: a
+                    // dialog can cover the strip, and expanding over it would
+                    // let the overlay paint and eat clicks above the dialog. A
+                    // context menu opened from a tab row is a popup and has to
+                    // keep the overlay alive while the pointer is on the menu.
+                    let pointer = ui.ctx().pointer_hover_pos();
+                    let layer = pointer.and_then(|pos| ui.ctx().layer_id_at(pos));
+                    let overlay_layer = egui::LayerId::new(
+                        egui::Order::Middle,
+                        egui::Id::new("tab-side-overlay"),
+                    );
+                    let over_panel = shown.response.hovered()
+                        && layer.is_some_and(|under| under == shown.response.layer_id);
+                    let over_overlay = layer == Some(overlay_layer);
+                    let hovered = if self.tab_side_hovered {
+                        over_panel
+                            || over_overlay
+                            || ui.ctx().any_popup_open()
+                            || (pointer.is_some_and(|pos| expanded_rect.contains(pos))
+                                && layer == Some(shown.response.layer_id))
+                    } else {
+                        over_panel
+                    };
+                    if hovered != self.tab_side_hovered {
+                        self.tab_side_hovered = hovered;
+                        ui.ctx().request_repaint();
+                    }
+                    if hovered {
+                        tab_side_overlay = Some(expanded_rect);
+                    }
                 }
             } else {
                 self.tab_side_hovered = false;
@@ -3548,6 +3626,10 @@ impl eframe::App for App {
                 // empty band only cost the terminal a row.
                 self.tab_content(ui);
             });
+
+        if let Some(rect) = tab_side_overlay {
+            self.tab_side_overlay(&ctx, rect, surface);
+        }
 
         self.dialogs(&ctx);
         // Last, so it covers everything the panels and the dialogs drew. A
@@ -5871,6 +5953,31 @@ impl App {
         }
     }
 
+    /// The expanded side strip, drawn over the content pane so hovering does
+    /// not change the terminal's width.
+    fn tab_side_overlay(&mut self, ctx: &Context, rect: Rect, surface: Color32) {
+        egui::Area::new(egui::Id::new("tab-side-overlay"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_width(rect.width());
+                ui.set_height(rect.height());
+                egui::Frame::new()
+                    .fill(surface)
+                    .stroke((1.0, theme::border(ui)))
+                    .inner_margin(Margin {
+                        top: 6,
+                        bottom: 6,
+                        left: 4,
+                        right: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_height((rect.height() - 12.0).max(0.0));
+                        self.tab_side_bar(ui, false);
+                    });
+            });
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui) {
         if self.tabs.is_empty() {
             return;
@@ -6087,50 +6194,22 @@ impl App {
         let dock_kind = self.tabs[index].kind;
         let dock_shown = self.tabs[index].show_browser;
         let mut toggle_dock = false;
-        // One row, above every panel, holding the switches for the panels.
-        //
+        // The fallback switches for the two side panels live in one row.
         // Both used to live inside the panel they hid, so hiding either one
         // removed the only way back and the panel stayed gone until the next
-        // launch. This row is drawn before the panels and is never hidden.
+        // launch.
+        //
+        // That row is allocated only when a switch is actually visible, and it
+        // is drawn after the dock. egui reserves `interact_size.y` for a
+        // horizontal layout even when it has no widgets; before either change,
+        // an empty row (or a row holding only the session-list switch) pushed
+        // the SFTP dock down while the side tab strip stayed at the top.
         let sessions = self.sidebar_visible();
         let session_switch_right = self.store.config.sidebar_on_right;
         let dock_switch_right = !self.store.config.sftp_on_left;
         let show_dock = dock_kind == TabKind::Terminal
             && self.tabs[index].session.protocol.is_remote();
         let mut toggle_sidebar = false;
-        ui.horizontal(|ui| {
-            // Each panel's fallback switch sits on that panel's own edge. The
-            // sidebar's hide control lives in its header while it is visible;
-            // the SFTP dock keeps its switch here whether it is open or not.
-            if !sessions && !session_switch_right && session_list_switch(ui) {
-                toggle_sidebar = true;
-            }
-            // Only the fallback belongs in this row. While the dock is open,
-            // its hide button sits in the browser toolbar beside swap-side.
-            if show_dock && !dock_shown && !dock_switch_right {
-                toggle_dock |= browser_switch(ui, false);
-            }
-            if (!sessions && session_switch_right) || (show_dock && dock_switch_right) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Outermost first in a right-to-left layout: the session
-                    // list's switch sits at the window edge, the file browser's
-                    // just inside it.
-                    if !sessions && session_switch_right && session_list_switch(ui) {
-                        toggle_sidebar = true;
-                    }
-                    if show_dock && !dock_shown && dock_switch_right {
-                        toggle_dock |= browser_switch(ui, false);
-                    }
-                });
-            }
-        });
-        if toggle_sidebar {
-            self.toggle_sidebar();
-            ui.ctx().request_repaint();
-        }
-        if toggle_dock {
-            self.toggle_browser_for(index);
-        }
         let show_browser = self.tabs[index].show_browser;
         let kind = self.tabs[index].kind;
         let workspace_conn = self.tabs[index].conn.lock().unwrap().as_ref().cloned();
@@ -6238,6 +6317,51 @@ impl App {
                 self.store.config.sftp_width = docked;
                 self.dirty = true;
             }
+        }
+
+        // The fallback switches are drawn after the dock, over the content
+        // pane only. Drawing them before the dock meant the dock had to start
+        // below that row even when the row's only switch belonged to the
+        // session list; the file browser then sat one line lower than the side
+        // tab strip. Drawing them after keeps the dock at the top while a
+        // hidden-list switch still has somewhere to live.
+        if panel_switch_row_needed(sessions, show_dock, dock_shown) {
+            ui.horizontal(|ui| {
+                // Each panel's fallback switch sits on that panel's own edge.
+                // The sidebar's hide control lives in its header while it is
+                // visible; the SFTP dock keeps its switch here whether it is
+                // open or not.
+                if !sessions && !session_switch_right && session_list_switch(ui) {
+                    toggle_sidebar = true;
+                }
+                // Only the fallback belongs in this row. While the dock is
+                // open, its hide button sits in the browser toolbar beside
+                // swap-side.
+                if show_dock && !dock_shown && !dock_switch_right {
+                    toggle_dock |= browser_switch(ui, false);
+                }
+                if (!sessions && session_switch_right) || (show_dock && dock_switch_right) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Outermost first in a right-to-left layout: the
+                        // session list's switch sits at the window edge, the
+                        // file browser's just inside it. When a dock is open on
+                        // this side, the edge is the content pane's edge.
+                        if !sessions && session_switch_right && session_list_switch(ui) {
+                            toggle_sidebar = true;
+                        }
+                        if show_dock && !dock_shown && dock_switch_right {
+                            toggle_dock |= browser_switch(ui, false);
+                        }
+                    });
+                }
+            });
+        }
+        if toggle_sidebar {
+            self.toggle_sidebar();
+            ui.ctx().request_repaint();
+        }
+        if toggle_dock {
+            self.toggle_browser_for(index);
         }
 
         match kind {
@@ -7632,6 +7756,15 @@ fn side_tab_row(
         if hovered { text } else { muted },
     );
     (response.on_hover_text(full_title), close_button)
+}
+
+/// Whether the row above the side panels has to be allocated.
+///
+/// An empty `horizontal` still reserves one text row in egui. Skipping it when
+/// both fallback switches are hidden keeps the SFTP dock and the terminal
+/// aligned with the side tab strip instead of leaving a blank line above them.
+fn panel_switch_row_needed(sessions: bool, show_dock: bool, dock_shown: bool) -> bool {
+    !sessions || (show_dock && !dock_shown)
 }
 
 fn session_list_switch(ui: &mut Ui) -> bool {
@@ -9359,6 +9492,18 @@ mod tests {
         assert!(!app.tabs[0].has_news(), "a quiet tab is not news");
         assert!(!app.tabs[1].has_news(), "the tab on screen is not news");
 
+        // A title update or cursor move is output too, but it leaves the text
+        // unchanged and must not demand attention.
+        app.tabs[0]
+            .emu
+            .lock()
+            .unwrap()
+            .feed(b"\x1b]0;same title\x07\x1b[2;3H");
+        assert!(
+            !app.tabs[0].has_news(),
+            "control-only output is not visible news"
+        );
+
         // The background tab's shell prints something.
         app.tabs[0].emu.lock().unwrap().feed(b"build finished\r\n");
         assert!(app.tabs[0].has_news(), "output in the background is news");
@@ -9372,6 +9517,26 @@ mod tests {
         // shell, so an idle tab does not stay marked forever.
         app.tabs[0].emu.lock().unwrap().resize(30, 100);
         assert!(!app.tabs[0].has_news(), "a resize is not news");
+    }
+
+    /// Every split view has its own counter, and a quiet view must still be
+    /// able to become news after a busier sibling.
+    #[test]
+    fn output_from_a_quiet_split_view_still_marks_the_tab() {
+        let (mut app, _dir) = test_app();
+        let mut seeded = app.store.config.new_session(Protocol::Ssh);
+        seeded.host = "10.0.0.1".into();
+        app.new_tab(seeded);
+        app.split_tab(0, false);
+        app.tabs[0].panes[0].emu.lock().unwrap().visible_tick = 100;
+        app.tabs[0].panes[1].emu.lock().unwrap().visible_tick = 1;
+        app.tabs[0].mark_seen();
+
+        app.tabs[0].panes[1].emu.lock().unwrap().feed(b"new line\r\n");
+        assert!(
+            app.tabs[0].has_news(),
+            "the quiet view's output was hidden by its busier sibling"
+        );
     }
 
     /// Follow-the-terminal recovers after a reconnect.
@@ -11104,6 +11269,34 @@ mod tests {
         assert_eq!(notice.report.as_deref(), Some(path));
     }
 
+    /// A recovery file written before the keepalive migration can still carry
+    /// the old interval. Its restored sessions must obey the new "zero means
+    /// probe forever" rule too.
+    #[test]
+    fn recovery_migrates_an_old_zero_keepalive() {
+        use super::*;
+        use crate::recovery::{RecoveryFile, RecoveryTab};
+        use crate::session_state::{PaneState, TabState};
+        let (mut app, _dir) = test_app();
+        app.ctx = None;
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        session.legacy_keepalive = Some(0);
+        session.keepalive_max = 20;
+        app.restore_recovery(RecoveryFile {
+            tabs: vec![RecoveryTab {
+                live: false,
+                state: TabState {
+                    session,
+                    panes: vec![PaneState::default()],
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        });
+        assert_eq!(app.tabs[0].session.keepalive_max(), 0);
+    }
+
     #[test]
     fn recovery_banner_can_be_dismissed_with_the_keyboard() {
         use super::*;
@@ -11881,6 +12074,87 @@ mod tests {
         assert!(
             rows >= 20 && cols >= 60,
             "the chrome left the terminal {cols}x{rows}"
+        );
+    }
+
+    /// Hovering the collapsed tab strip must not resize the terminal.
+    ///
+    /// The old auto-collapse expanded the panel itself, which changed the
+    /// terminal's column count and reflowed its lines. The expanded strip is
+    /// an overlay now, so the terminal keeps the same grid.
+    #[test]
+    fn hovering_the_collapsed_tab_strip_does_not_reflow_the_terminal() {
+        use eframe::App as _;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        app.store.config.tab_bar_position = crate::config::TabBarPosition::Side;
+        app.store.config.tab_side_on_right = true;
+        app.store.config.tab_side_auto_collapse = true;
+        app.store.config.show_sidebar = false;
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.tabs[0].mark_seen();
+
+        let draw = |app: &mut super::App, pointer: Option<Pos2>| {
+            let events = pointer
+                .map(|pos| vec![egui::Event::PointerMoved(pos)])
+                .unwrap_or_default();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1200.0, 760.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        draw(&mut app, None);
+        let quiet = app.tabs[0].panes[0].emu.lock().unwrap().size();
+        assert!(!app.tab_side_hovered, "the strip started expanded");
+
+        // The collapsed strip is the rightmost 48 points.
+        draw(&mut app, Some(egui::pos2(1180.0, 300.0)));
+        draw(&mut app, Some(egui::pos2(1180.0, 300.0)));
+        assert!(app.tab_side_hovered, "the pointer did not expand the strip");
+        let hovered = app.tabs[0].panes[0].emu.lock().unwrap().size();
+        assert_eq!(
+            hovered, quiet,
+            "expanding the side strip resized the terminal grid"
+        );
+    }
+
+    /// An empty switch row must not push the file dock below the side strip.
+    ///
+    /// `tab_content` draws the fallback switches above the panels. When both
+    /// panels are open there is nothing to draw, and an empty `ui.horizontal`
+    /// still costs one text row - the blank line the dock showed at the top.
+    #[test]
+    fn the_panel_switch_row_is_skipped_when_empty() {
+        assert!(
+            !panel_switch_row_needed(true, true, true),
+            "both panels open: the row has no switches and must not be allocated"
+        );
+        assert!(
+            panel_switch_row_needed(false, true, true),
+            "a hidden session list still needs its fallback switch"
+        );
+        assert!(
+            panel_switch_row_needed(true, true, false),
+            "a closed dock still needs its fallback switch"
+        );
+        assert!(
+            !panel_switch_row_needed(true, false, false),
+            "a local tab with the list open has no side-panel switch"
         );
     }
 

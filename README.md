@@ -341,7 +341,8 @@ username = "root"
 private_key = "C:/Users/me/.ssh/id_ed25519"
 use_agent = true
 sftp_panel = true
-keepalive = 60
+# 每 60 秒探测一次；0 = 永久保持，N = 连续 N 次无响应后断开
+keepalive_max = 0
 startup_script = "tmux attach || tmux"
 
 [[session.tunnels]]

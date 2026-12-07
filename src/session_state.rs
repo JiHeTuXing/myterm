@@ -94,7 +94,12 @@ impl WindowState {
     pub(crate) fn load_from(dir: &Path) -> Option<Self> {
         let data = std::fs::read(dir.join(FILE)).ok()?;
         match toml::from_slice::<WindowState>(&data) {
-            Ok(state) => Some(state),
+            Ok(mut state) => {
+                for tab in &mut state.tabs {
+                    tab.session.adopt_legacy_keepalive();
+                }
+                Some(state)
+            }
             Err(err) => {
                 log::warn!("could not read the window layout: {err}");
                 None
@@ -197,6 +202,30 @@ mod tests {
             !back.tabs[0].show_sidebar,
             "a tab's own sidebar preference survives"
         );
+    }
+
+    /// A restored tab carries the old interval setting with it. `keepalive =
+    /// 0` used to mean "off"; it must clear a positive probe limit rather than
+    /// let the new fixed 60-second timer turn it into a disconnect policy.
+    #[test]
+    fn an_old_layout_zero_keepalive_clears_the_probe_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"
+active = 0
+
+[[tabs]]
+show_browser = false
+show_sidebar = true
+
+[tabs.session]
+name = "old"
+host = "192.0.2.1"
+keepalive = 0
+keepalive_max = 20
+"#;
+        std::fs::write(dir.path().join(FILE), text).unwrap();
+        let state = WindowState::load_from(dir.path()).expect("the old layout loads");
+        assert_eq!(state.tabs[0].session.keepalive_max(), 0);
     }
 
     #[test]

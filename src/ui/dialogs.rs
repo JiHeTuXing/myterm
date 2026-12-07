@@ -505,12 +505,15 @@ impl SessionEditor {
                 });
                 ui.end_row();
 
-                ui.label(t!("Keepalive (seconds, 0 = off)"));
+                ui.label(t!("Keepalive probes (every 60 s, 0 = forever)"));
                 ui.add(
-                    egui::DragValue::new(&mut s.keepalive)
+                    egui::DragValue::new(&mut s.keepalive_max)
                         .speed(1)
-                        .range(0..=600),
-                );
+                        .range(0..=1000),
+                )
+                .on_hover_text(t!(
+                    "One probe every 60 seconds while idle. 0 = keep probing forever; N = drop after N unanswered probes."
+                ));
                 ui.end_row();
 
                 ui.label(t!("Run command instead of shell"));
@@ -1302,44 +1305,17 @@ fn config_page(
                 )
                 .changed();
             ui.end_row();
-            ui.label(t!("Keepalive"));
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut config.default_keepalive)
-                            .speed(5.0)
-                            .range(0..=3600)
-                            .suffix(" s"),
-                    )
-                    .on_hover_text(t!(
-                        "Seconds between probes. 0 turns keepalive off entirely."
-                    ))
-                    .changed();
-                ui.label(RichText::new(tl!("0 disables")).size(10.5).color(muted));
-            });
-            ui.end_row();
-            ui.label(t!("Drop after"));
-            ui.horizontal(|ui| {
-                // The switch that answers "why does it still disconnect": with
-                // this on, unanswered probes never end the session, however
-                // long the far end stays quiet.
-                let mut forever = config.default_keepalive_max == 0;
-                if ui.checkbox(&mut forever, t!("never")).changed() {
-                    config.default_keepalive_max = if forever { 0 } else { 20 };
-                    changed = true;
-                }
-                if !forever {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut config.default_keepalive_max)
-                                .range(1..=1000),
-                        )
-                        .on_hover_text(t!(
-                            "How many probes may go unanswered before the session is closed."
-                        ))
-                        .changed();
-                }
-            });
+            ui.label(t!("Keepalive probes (every 60 s, 0 = forever)"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut config.default_keepalive_max)
+                        .speed(1)
+                        .range(0..=1000),
+                )
+                .on_hover_text(t!(
+                    "One probe every 60 seconds while idle. 0 = keep probing forever; N = drop after N unanswered probes."
+                ))
+                .changed();
             ui.end_row();
         });
 
