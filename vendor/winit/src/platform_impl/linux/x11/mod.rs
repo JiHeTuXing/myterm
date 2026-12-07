@@ -310,7 +310,7 @@ impl<T: 'static> EventLoop<T> {
             devices: Default::default(),
             randr_event_offset,
             ime_receiver,
-            ime_event_receiver: PeekableReceiver::from_recv(ime_event_receiver),
+            ime_event_receiver: Some(PeekableReceiver::from_recv(ime_event_receiver)),
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
             xmodmap,
@@ -430,7 +430,9 @@ impl<T: 'static> EventLoop<T> {
     fn has_pending(&mut self) -> bool {
         self.event_processor.poll()
             || (EventProcessor::window_target(&self.event_processor.target).ime.is_some()
-                && !ime_bridge::unavailable() && self.event_processor.ime_event_receiver.has_incoming())
+                && self.event_processor.ime_event_receiver.as_mut().is_some_and(|receiver| {
+                    ime_bridge::unavailable() || receiver.has_incoming()
+                }))
             || self.user_receiver.has_incoming()
             || self.redraw_receiver.has_incoming()
     }
@@ -576,7 +578,11 @@ impl<T: 'static> EventLoop<T> {
     {
         let mut xev = MaybeUninit::uninit();
 
-        while unsafe { self.event_processor.poll_one_event(xev.as_mut_ptr()) } {
+        let start = Instant::now();
+        for _ in 0..128 {
+            if !unsafe { self.event_processor.poll_one_event(xev.as_mut_ptr()) } {
+                break;
+            }
             let mut xev = unsafe { xev.assume_init() };
             self.event_processor.process_event(&mut xev, |window_target, event| {
                 if let Event::WindowEvent {
@@ -590,6 +596,9 @@ impl<T: 'static> EventLoop<T> {
                     callback(event, window_target);
                 }
             });
+            if start.elapsed() >= Duration::from_millis(8) {
+                break;
+            }
         }
     }
 

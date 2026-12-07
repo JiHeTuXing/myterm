@@ -47,7 +47,7 @@ const KEYCODE_OFFSET: u8 = 8;
 pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
-    pub(super) ime_event_receiver: super::PeekableReceiver<(XWindow, ImeEvent)>,
+    pub(super) ime_event_receiver: Option<super::PeekableReceiver<(XWindow, ImeEvent)>>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -108,6 +108,8 @@ impl EventProcessor {
 
         let disabled = window_target.ime.as_ref().map(|ime| ime.borrow_mut().flush()).unwrap_or_default();
         if super::ime_bridge::unavailable() {
+            self.ime_event_receiver.take();
+            self.xfiltered_modifiers.clear();
             self.is_composing = false;
             for window in disabled {
                 callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Disabled) });
@@ -117,7 +119,8 @@ impl EventProcessor {
 
         // Drain IME events.
         for _ in 0..128 {
-            let Ok((window, event)) = self.ime_event_receiver.try_recv() else { break };
+            let Some(receiver) = self.ime_event_receiver.as_mut() else { break };
+            let Ok((window, event)) = receiver.try_recv() else { break };
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Forward(key) => {

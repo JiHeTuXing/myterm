@@ -121,9 +121,8 @@ fn main() -> eframe::Result {
         });
         let requested = configured && config.use_input_method && !safe_mode;
         let available = requested && Args::input_method_answers(std::time::Duration::from_secs(2));
-        winit::platform::x11::configure_xim_helper(available);
+        winit::platform::x11::configure_xim_helper(requested, available);
         if requested && !available {
-            eprintln!("[myterm] desktop input method unavailable at startup");
             ime_notice = true;
         }
     }

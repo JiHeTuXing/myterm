@@ -5,6 +5,7 @@ if [[ ${1:-} != --inside ]]; then
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     mkdir -m 700 "$work/runtime" "$work/profile"
+    cc -Wall -Werror -shared -fPIC "$(dirname "$0")/slow-xim.c" -o "$work/slow-xim.so" -ldl
     timeout 100s xvfb-run -a dbus-run-session -- env XDG_CONFIG_HOME="$work/config" \
         XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/runtime" \
         MYTERM_HOME="$work/profile" XMODIFIERS=@im=fcitx SHELL=/bin/sh \
@@ -69,6 +70,8 @@ xdotool key ctrl+shift+v
 sleep .5
 xdotool key Return
 until_ready test -f "$work/first_paste"
+helper_stopped() { ! pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; }
+until_ready helper_stopped
 until_ready grep -q 'disabled for this launch' "$work/app.log"
 type_marker fallback
 python3 -c 'print("a" * 10240, end="")' >"$work/payload"
@@ -90,3 +93,14 @@ start_window --recover
 type_marker recovered
 if pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; then exit 1; fi
 echo 'PASS: keyboard input before/after XIM failure, repeated paste, recovery startup'
+kill "$app_pid"
+wait "$app_pid" || true
+app_pid=
+kill -CONT "$ime_pid"
+until_ready fcitx-remote
+LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
+pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+xdotool key --repeat 24 --delay 2 Shift_L
+until_ready helper_stopped
+type_marker slow_fallback
+echo 'PASS: sustained slow helper replies fall back to working terminal input'

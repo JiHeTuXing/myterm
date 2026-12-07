@@ -99,7 +99,9 @@ and its result was stored in a field that nothing ever read. On Linux the
 startup probe has a two-second budget. A separate `--xim-helper` owns the
 live XIM display, contexts, filters, focus and lookup calls. Cursor updates
 are coalesced per window at 50 ms intervals. A key-filter reply has a 200 ms
-budget. A stalled helper operation ends the helper after two seconds. The
+budget. A burst that accumulates 200 ms of excess key wait also selects the
+keyboard fallback. The X event loop yields to redraws after 8 ms or 128
+events, checking the time between events. A stalled helper operation ends the helper after two seconds. The
 window then displays the input-method notice and handles keys through XKB.
 
 **5. Property and geometry reply budgets.** The backend loads

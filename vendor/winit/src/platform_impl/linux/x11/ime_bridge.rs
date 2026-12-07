@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +21,13 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static NOTICE: AtomicBool = AtomicBool::new(false);
 const SPOT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT: usize = 128 * 1024;
+const KEY_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
-pub fn configure(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Release);
+pub fn configure(requested: bool, available: bool) {
+    ENABLED.store(requested && available, Ordering::Release);
+    if requested && !available {
+        failed();
+    }
 }
 pub fn take_notice() -> bool {
     NOTICE.swap(false, Ordering::AcqRel)
@@ -33,8 +38,16 @@ pub(crate) fn unavailable() -> bool {
 
 fn failed() {
     if !FAILED.swap(true, Ordering::AcqRel) {
-        eprintln!("[myterm] desktop input method unavailable; disabled for this launch");
         NOTICE.store(true, Ordering::Release);
+        let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(|| {
+            if let Ok(mut output) = std::fs::OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open("/proc/self/fd/2")
+            {
+                let _ = writeln!(output, "[myterm] desktop input method unavailable; disabled for this launch");
+            }
+        });
     }
 }
 
@@ -110,6 +123,8 @@ pub(super) struct Bridge {
     child: Option<Child>,
     socket: UnixDatagram,
     windows: HashMap<Window, Context>,
+    last_reply: Instant,
+    key_wait: Duration,
 }
 
 fn socket_pair() -> io::Result<(UnixDatagram, OwnedFd)> {
@@ -143,7 +158,7 @@ impl Bridge {
 
     fn spawn(sender: mpsc::SyncSender<(Window, ImeEvent)>, waker: Ping) -> io::Result<Self> {
         let (socket, child_fd) = socket_pair()?;
-        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        socket.set_read_timeout(Some(KEY_WAIT_LIMIT))?;
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--xim-helper")
             .stdin(Stdio::from(child_fd))
@@ -154,6 +169,8 @@ impl Bridge {
             child: Some(child),
             socket,
             windows: HashMap::new(),
+            last_reply: Instant::now(),
+            key_wait: Duration::ZERO,
         };
         std::thread::Builder::new()
             .name("xim-events".into())
@@ -208,6 +225,12 @@ impl Bridge {
     }
 
     pub fn filter_key(&mut self, key: &XKeyEvent) -> bool {
+        let start = Instant::now();
+        self.key_wait = self.key_wait.saturating_sub(start.duration_since(self.last_reply));
+        if self.key_wait >= KEY_WAIT_LIMIT {
+            failed();
+            return false;
+        }
         if !self.send(Request::Key(Key::from(key))) {
             return false;
         }
@@ -216,6 +239,9 @@ impl Bridge {
             failed();
             return false;
         }
+        self.last_reply = Instant::now();
+        let waited = self.last_reply.duration_since(start);
+        self.key_wait += waited.saturating_sub(Duration::from_millis(4));
         answer[0] != 0
     }
 
@@ -369,7 +395,14 @@ pub fn run_helper() -> io::Result<()> {
     let socket = UnixDatagram::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     socket.peer_addr()?;
     unsafe {
-        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        let mut signals = std::mem::zeroed();
+        if libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR
+            || libc::sigemptyset(&mut signals) != 0
+            || libc::sigaddset(&mut signals, libc::SIGALRM) != 0
+            || libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         libc::alarm(3);
         libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
     }
