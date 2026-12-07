@@ -1,6 +1,6 @@
 [package]
 name = "myterm"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
 
@@ -95,6 +95,7 @@ libc = "0.2"
 x11-dl = "2.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 x11rb = { version = "0.13", default-features = false }
 
 [profile.release]

@@ -42,6 +42,7 @@ mod dnd;
 mod event_processor;
 pub mod ffi;
 mod ime;
+pub(crate) mod ime_bridge;
 mod monitor;
 mod util;
 mod window;
@@ -53,7 +54,8 @@ pub use util::CustomCursor;
 use atoms::*;
 use dnd::{Dnd, DndState};
 use event_processor::{EventProcessor, MAX_MOD_REPLAY_LEN};
-use ime::{Ime, ImeCreationError, ImeReceiver, ImeRequest, ImeSender};
+use ime::{ImeReceiver, ImeRequest, ImeSender};
+use ime_bridge::Bridge;
 pub(crate) use monitor::{MonitorHandle, VideoModeHandle};
 use window::UnownedWindow;
 pub(crate) use xdisplay::{XConnection, XError, XNotSupported};
@@ -133,7 +135,7 @@ pub struct ActiveEventLoop {
     control_flow: Cell<ControlFlow>,
     exit: Cell<Option<i32>>,
     root: xproto::Window,
-    ime: Option<RefCell<Ime>>,
+    ime: Option<RefCell<Bridge>>,
     windows: RefCell<HashMap<WindowId, Weak<UnownedWindow>>>,
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<ActivationToken>,
@@ -183,7 +185,7 @@ impl<T: 'static> EventLoop<T> {
             .expect("Failed to call XInternAtoms when initializing drag and drop");
 
         let (ime_sender, ime_receiver) = mpsc::channel();
-        let (ime_event_sender, ime_event_receiver) = mpsc::channel();
+        let (ime_event_sender, ime_event_receiver) = mpsc::sync_channel(256);
         // Input methods will open successfully without setting the locale, but it won't be
         // possible to actually commit pre-edit sequences.
         unsafe {
@@ -207,15 +209,6 @@ impl<T: 'static> EventLoop<T> {
                 setlocale(LC_CTYPE, default_locale);
             }
         }
-
-        let ime = Ime::new(Arc::clone(&xconn), ime_event_sender);
-        if let Err(ImeCreationError::OpenFailure(state)) = ime.as_ref() {
-            warn!("Failed to open input method: {state:#?}");
-        } else if let Err(err) = ime.as_ref() {
-            warn!("Failed to set input method destruction callback: {err:?}");
-        }
-
-        let ime = ime.ok().map(RefCell::new);
 
         let randr_event_offset =
             xconn.select_xrandr_input(root).expect("Failed to query XRandR extension");
@@ -285,7 +278,7 @@ impl<T: 'static> EventLoop<T> {
         xmodmap.reload_from_x_connection(&xconn);
 
         let window_target = ActiveEventLoop {
-            ime,
+            ime: Bridge::start(ime_event_sender, waker.clone()).map(RefCell::new),
             root,
             control_flow: Cell::new(ControlFlow::default()),
             exit: Cell::new(None),
@@ -317,7 +310,7 @@ impl<T: 'static> EventLoop<T> {
             devices: Default::default(),
             randr_event_offset,
             ime_receiver,
-            ime_event_receiver,
+            ime_event_receiver: PeekableReceiver::from_recv(ime_event_receiver),
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
             xmodmap,
@@ -436,6 +429,8 @@ impl<T: 'static> EventLoop<T> {
 
     fn has_pending(&mut self) -> bool {
         self.event_processor.poll()
+            || (EventProcessor::window_target(&self.event_processor.target).ime.is_some()
+                && !ime_bridge::unavailable() && self.event_processor.ime_event_receiver.has_incoming())
             || self.user_receiver.has_incoming()
             || self.redraw_receiver.has_incoming()
     }
@@ -519,6 +514,7 @@ impl<T: 'static> EventLoop<T> {
 
         // Process all pending events
         self.drain_events(callback);
+        self.event_processor.process_ime(|target, event| callback(event, target));
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {

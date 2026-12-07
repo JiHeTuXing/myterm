@@ -95,9 +95,8 @@ impl XConnection {
         window: xproto::Window,
         root: xproto::Window,
     ) -> Result<xproto::TranslateCoordinatesReply, X11Error> {
-        // Bounded: see `util::reply_deadline`. A server that stops serving this
-        // client must turn into an error here, not into a parked UI thread.
-        self.xcb_connection().translate_coordinates(window, root, 0, 0)?.reply().map_err(Into::into)
+        let conn = self.xcb_connection();
+        Ok(reply::receive(conn, conn.translate_coordinates(window, root, 0, 0)?, reply::deadline())?)
     }
 
     // This is adequate for inner_size
@@ -105,8 +104,8 @@ impl XConnection {
         &self,
         window: xproto::Window,
     ) -> Result<xproto::GetGeometryReply, X11Error> {
-        // Bounded: this is the per-frame `GetGeometry` eframe used to pay.
-        self.xcb_connection().get_geometry(window)?.reply().map_err(Into::into)
+        let conn = self.xcb_connection();
+        Ok(reply::receive(conn, conn.get_geometry(window)?, reply::deadline())?)
     }
 
     fn get_frame_extents(&self, window: xproto::Window) -> Option<FrameExtents> {
@@ -153,25 +152,23 @@ impl XConnection {
         client_list.map(|client_list| client_list.contains(&(window as xproto::Window)))
     }
 
-    fn get_parent_window(&self, window: xproto::Window) -> Result<xproto::Window, X11Error> {
-        let parent = self.xcb_connection().query_tree(window)?.reply()?.parent;
-        Ok(parent)
-    }
-
     fn climb_hierarchy(
         &self,
         window: xproto::Window,
         root: xproto::Window,
-    ) -> Result<xproto::Window, X11Error> {
+    ) -> Option<xproto::Window> {
         let mut outer_window = window;
-        loop {
-            let candidate = self.get_parent_window(outer_window)?;
+        let until = reply::deadline();
+        let conn = self.xcb_connection();
+        for _ in 0..64 {
+            if std::time::Instant::now() >= until { return None; }
+            let candidate = reply::receive(conn, conn.query_tree(outer_window).ok()?, until).ok()?.parent;
             if candidate == root {
-                break;
+                return Some(outer_window);
             }
             outer_window = candidate;
         }
-        Ok(outer_window)
+        None
     }
 
     pub fn get_frame_extents_heuristic(
@@ -181,20 +178,19 @@ impl XConnection {
     ) -> FrameExtentsHeuristic {
         use self::FrameExtentsHeuristicPath::*;
 
+        let fallback = |border| FrameExtentsHeuristic { frame_extents: FrameExtents::from_border(border), heuristic_path: UnsupportedBordered };
+
         // Position relative to root window.
         // With rare exceptions, this is the position of a nested window. Cases where the window
         // isn't nested are outlined in the comments throughout this function, but in addition to
         // that, fullscreen windows often aren't nested.
         let (inner_y_rel_root, child) = {
-            let coords = self
-                .translate_coords(window, root)
-                .expect("Failed to translate window coordinates");
+            let Ok(coords) = self.translate_coords(window, root) else { return fallback(0) };
             (coords.dst_y, coords.child)
         };
 
         let (width, height, border) = {
-            let inner_geometry =
-                self.get_geometry(window).expect("Failed to get inner window geometry");
+            let Ok(inner_geometry) = self.get_geometry(window) else { return fallback(0) };
             (inner_geometry.width, inner_geometry.height, inner_geometry.border_width)
         };
 
@@ -237,11 +233,9 @@ impl XConnection {
             // If the position value we have is for a nested window used as the client area, we'll
             // just climb up the hierarchy and get the geometry of the outermost window we're
             // nested in.
-            let outer_window =
-                self.climb_hierarchy(window, root).expect("Failed to climb window hierarchy");
+            let Some(outer_window) = self.climb_hierarchy(window, root) else { return fallback(border.into()) };
             let (outer_y, outer_width, outer_height) = {
-                let outer_geometry =
-                    self.get_geometry(outer_window).expect("Failed to get outer window geometry");
+                let Ok(outer_geometry) = self.get_geometry(outer_window) else { return fallback(border.into()) };
                 (outer_geometry.y, outer_geometry.width, outer_geometry.height)
             };
 
@@ -249,7 +243,7 @@ impl XConnection {
             // area, we can figure out what's in between.
             let diff_x = outer_width.saturating_sub(width) as u32;
             let diff_y = outer_height.saturating_sub(height) as u32;
-            let offset_y = inner_y_rel_root.saturating_sub(outer_y) as u32;
+            let offset_y = inner_y_rel_root.saturating_sub(outer_y).max(0) as u32;
 
             let left = diff_x / 2;
             let right = left;

@@ -561,8 +561,7 @@ impl UnownedWindow {
 
             // Try to create input context for the window.
             if let Some(ime) = event_loop.ime.as_ref() {
-                let result = ime.borrow_mut().create_context(window.xwindow as ffi::Window, false);
-                leap!(result);
+                ime.borrow_mut().create_context(window.xwindow as ffi::Window);
             }
 
             // These properties must be set after mapping

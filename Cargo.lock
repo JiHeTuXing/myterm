@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "myterm"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5744,6 +5744,7 @@ dependencies = [
  "dpi",
  "js-sys",
  "libc",
+ "libloading",
  "memmap2",
  "ndk",
  "objc2 0.5.3",
@@ -5757,6 +5758,8 @@ dependencies = [
  "redox_syscall 0.4.1",
  "rustix 0.38.44",
  "sctk-adwaita",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit 0.19.2",
  "smol_str",
  "tracing",

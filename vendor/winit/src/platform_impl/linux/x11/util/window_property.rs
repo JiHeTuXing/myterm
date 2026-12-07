@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytemuck::{NoUninit, Pod};
 
-use x11rb::connection::Connection;
+use x11rb::xcb_ffi::XCBConnection;
 use x11rb::errors::ReplyError;
 
 use super::*;
@@ -95,9 +95,10 @@ impl XConnection {
 }
 
 /// An iterator over the "windows" of the property that we are fetching.
-struct PropIterator<'a, C: ?Sized, T> {
+struct PropIterator<'a, T> {
     /// Handle to the connection.
-    conn: &'a C,
+    conn: &'a XCBConnection,
+    until: std::time::Instant,
 
     /// The window that we're fetching the property from.
     window: xproto::Window,
@@ -118,10 +119,10 @@ struct PropIterator<'a, C: ?Sized, T> {
     _phantom: std::marker::PhantomData<T>,
 }
 
-impl<'a, C: Connection + 'static, T: Pod> PropIterator<'a, C, T> {
+impl<'a, T: Pod> PropIterator<'a, T> {
     /// Create a new property iterator.
     fn new(
-        conn: &'a C,
+        conn: &'a XCBConnection,
         window: xproto::Window,
         property: xproto::Atom,
         property_type: xproto::Atom,
@@ -135,6 +136,7 @@ impl<'a, C: Connection + 'static, T: Pod> PropIterator<'a, C, T> {
 
         Self {
             conn,
+            until: reply::deadline(),
             window,
             property,
             property_type,
@@ -148,15 +150,10 @@ impl<'a, C: Connection + 'static, T: Pod> PropIterator<'a, C, T> {
     ///
     /// Returns whether there are more windows to fetch.
     fn next_window(&mut self, data: &mut Vec<T>) -> Result<bool, GetPropertyError> {
-        // Send the request and wait for the reply.
-        //
-        // A deadline here was implemented and then removed: `dlsym` cannot find
-        // libxcb's symbols because x11rb opens the library with `dlopen` under
-        // `RTLD_LOCAL`, and routing the wait through x11rb's internals broke
-        // window creation on a healthy server. The watchdog plus the recovery
-        // layer cover the same failure without touching this path. See
-        // vendor/README.md.
-        let reply = self
+        if std::time::Instant::now() >= self.until || self.offset >= 1024 * 1024 {
+            return Err(std::io::Error::other("X11 property budget exceeded").into());
+        }
+        let cookie = self
             .conn
             .get_property(
                 false,
@@ -165,8 +162,8 @@ impl<'a, C: Connection + 'static, T: Pod> PropIterator<'a, C, T> {
                 self.property_type,
                 self.offset,
                 PROPERTY_BUFFER_SIZE,
-            )?
-            .reply()?;
+            )?;
+        let reply = reply::receive(self.conn, cookie, self.until)?;
 
         // Make sure that the reply is of the correct type.
         if reply.type_ != self.property_type {

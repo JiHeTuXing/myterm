@@ -1,0 +1,415 @@
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use calloop::ping::Ping;
+use serde::{Deserialize, Serialize};
+use x11_dl::xlib::{self, Display, Window, XEvent, XKeyEvent};
+
+use super::ime::{Ime, ImeCreationError, ImeEvent};
+use super::XConnection;
+use crate::event::ElementState;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
+static NOTICE: AtomicBool = AtomicBool::new(false);
+const SPOT_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_EVENT: usize = 128 * 1024;
+
+pub fn configure(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+}
+pub fn take_notice() -> bool {
+    NOTICE.swap(false, Ordering::AcqRel)
+}
+pub(crate) fn unavailable() -> bool {
+    FAILED.load(Ordering::Acquire)
+}
+
+fn failed() {
+    if !FAILED.swap(true, Ordering::AcqRel) {
+        eprintln!("[myterm] desktop input method unavailable; disabled for this launch");
+        NOTICE.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Key {
+    pressed: bool,
+    window: Window,
+    root: Window,
+    time: xlib::Time,
+    modifiers: u32,
+    code: u32,
+}
+
+impl From<&XKeyEvent> for Key {
+    fn from(event: &XKeyEvent) -> Self {
+        Self {
+            pressed: event.type_ == xlib::KeyPress,
+            window: event.window,
+            root: event.root,
+            time: event.time,
+            modifiers: event.state,
+            code: event.keycode,
+        }
+    }
+}
+
+impl Key {
+    pub(super) fn event(self, display: *mut Display) -> XKeyEvent {
+        XKeyEvent {
+            type_: if self.pressed {
+                xlib::KeyPress
+            } else {
+                xlib::KeyRelease
+            },
+            window: self.window,
+            root: self.root,
+            time: self.time,
+            state: self.modifiers,
+            keycode: self.code,
+            display,
+            same_screen: xlib::True,
+            ..unsafe { std::mem::zeroed() }
+        }
+    }
+
+    pub(super) fn state(self) -> ElementState {
+        if self.pressed {
+            ElementState::Pressed
+        } else {
+            ElementState::Released
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Create(Window),
+    Remove(Window),
+    Allow(Window, bool),
+    Focus(Window, bool),
+    Spot(Window, i16, i16),
+    Key(Key),
+}
+
+#[derive(Default)]
+struct Context {
+    allowed: bool,
+    spot: Option<(i16, i16)>,
+    sent: Option<((i16, i16), Instant)>,
+}
+
+pub(super) struct Bridge {
+    child: Option<Child>,
+    socket: UnixDatagram,
+    windows: HashMap<Window, Context>,
+}
+
+fn socket_pair() -> io::Result<(UnixDatagram, OwnedFd)> {
+    let mut fds = [-1; 2];
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe {
+        (
+            UnixDatagram::from_raw_fd(fds[0]),
+            OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+impl Bridge {
+    pub fn start(sender: mpsc::SyncSender<(Window, ImeEvent)>, waker: Ping) -> Option<Self> {
+        if !ENABLED.load(Ordering::Acquire) {
+            return None;
+        }
+        Self::spawn(sender, waker).map_err(|_| failed()).ok()
+    }
+
+    fn spawn(sender: mpsc::SyncSender<(Window, ImeEvent)>, waker: Ping) -> io::Result<Self> {
+        let (socket, child_fd) = socket_pair()?;
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--xim-helper")
+            .stdin(Stdio::from(child_fd))
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = child.stdout.take().unwrap();
+        let bridge = Self {
+            child: Some(child),
+            socket,
+            windows: HashMap::new(),
+        };
+        std::thread::Builder::new()
+            .name("xim-events".into())
+            .spawn(move || {
+                let mut source = BufReader::new(output);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    use std::io::Read;
+                    if !matches!(
+                        source
+                            .by_ref()
+                            .take(MAX_EVENT as u64 + 1)
+                            .read_until(b'\n', &mut line),
+                        Ok(1..)
+                    ) || line.len() > MAX_EVENT
+                    {
+                        break;
+                    }
+                    let Ok(event) = serde_json::from_slice(&line) else {
+                        break;
+                    };
+                    if sender.send(event).is_err() {
+                        return;
+                    }
+                    waker.ping();
+                }
+                failed();
+                waker.ping();
+            })?;
+        Ok(bridge)
+    }
+
+    fn send(&mut self, request: Request) -> bool {
+        if unavailable() {
+            return false;
+        }
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let sent = unsafe {
+            libc::send(
+                self.socket.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent != bytes.len() as isize {
+            failed();
+            return false;
+        }
+        true
+    }
+
+    pub fn filter_key(&mut self, key: &XKeyEvent) -> bool {
+        if !self.send(Request::Key(Key::from(key))) {
+            return false;
+        }
+        let mut answer = [0];
+        if self.socket.recv(&mut answer).ok() != Some(1) {
+            failed();
+            return false;
+        }
+        answer[0] != 0
+    }
+
+    pub fn create_context(&mut self, window: Window) {
+        self.windows.insert(window, Context::default());
+        self.send(Request::Create(window));
+    }
+    pub fn remove_context(&mut self, window: Window) {
+        self.windows.remove(&window);
+        self.send(Request::Remove(window));
+    }
+    pub fn set_ime_allowed(&mut self, window: Window, allowed: bool) {
+        if let Some(context) = self.windows.get_mut(&window) {
+            if context.allowed == allowed {
+                return;
+            }
+            context.allowed = allowed;
+            context.sent = None;
+            self.send(Request::Allow(window, allowed));
+        }
+    }
+    pub fn is_ime_allowed(&self, window: Window) -> bool {
+        !unavailable()
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|context| context.allowed)
+    }
+    pub fn focus(&mut self, window: Window, focus: bool) {
+        self.send(Request::Focus(window, focus));
+    }
+    pub fn send_xim_spot(&mut self, window: Window, x: i16, y: i16) {
+        if let Some(context) = self.windows.get_mut(&window) {
+            context.spot = Some((x, y));
+        }
+    }
+    pub fn flush(&mut self) -> Vec<Window> {
+        if unavailable() {
+            self.stop();
+            return self.windows.drain().map(|(window, _)| window).collect();
+        }
+        let mut updates = Vec::new();
+        for (&window, context) in &mut self.windows {
+            let Some(spot) = context.spot else { continue };
+            if context.allowed
+                && !context
+                    .sent
+                    .is_some_and(|(last, at)| last == spot || at.elapsed() < SPOT_INTERVAL)
+            {
+                context.sent = Some((spot, Instant::now()));
+                updates.push(Request::Spot(window, spot.0, spot.1));
+            }
+        }
+        for update in updates {
+            self.send(update);
+        }
+        Vec::new()
+    }
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = std::thread::Builder::new()
+                .name("xim-reap".into())
+                .spawn(move || child.wait());
+        }
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn run_helper() -> io::Result<()> {
+    let socket = UnixDatagram::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    socket.peer_addr()?;
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(3);
+        libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
+    }
+    let xconn = Arc::new(XConnection::new(None).map_err(io::Error::other)?);
+    let (sender, events) = mpsc::channel();
+    let mut ime = Ime::new(xconn.clone(), sender.clone()).map_err(|err| match err {
+        ImeCreationError::OpenFailure(methods) => {
+            io::Error::other(format!("could not open {methods:?}"))
+        }
+        err => io::Error::other(format!("{err:?}")),
+    })?;
+    let mut focused = None;
+    let mut output = io::stdout().lock();
+    let mut buffer = [0; 1024];
+    let mut descriptors = [
+        libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: unsafe { (xconn.xlib.XConnectionNumber)(xconn.display) },
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        unsafe {
+            libc::alarm(2);
+        }
+        if descriptors[0].revents != 0 {
+            let len = socket.recv(&mut buffer)?;
+            if len == 0 {
+                return Ok(());
+            }
+            match serde_json::from_slice(&buffer[..len])? {
+                Request::Create(window) => {
+                    ime.create_context(window, false)
+                        .map_err(|err| io::Error::other(format!("{err:?}")))?;
+                }
+                Request::Remove(window) => {
+                    let _ = ime.remove_context(window);
+                }
+                Request::Allow(window, allowed) => {
+                    ime.set_ime_allowed(window, allowed);
+                    if ime.is_ime_allowed(window) != allowed {
+                        return Err(io::Error::other("could not create input context"));
+                    }
+                    if focused == Some(window) {
+                        let _ = ime.focus(window);
+                    }
+                }
+                Request::Focus(window, focus) => {
+                    if focus {
+                        focused = Some(window);
+                        let _ = ime.focus(window);
+                    } else {
+                        if focused == Some(window) {
+                            focused = None;
+                        }
+                        let _ = ime.unfocus(window);
+                    }
+                }
+                Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
+                Request::Key(key) => {
+                    let mut event = XEvent {
+                        key: key.event(xconn.display),
+                    };
+                    let filtered =
+                        unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
+                    socket.send(&[u8::from(filtered)])?;
+                }
+            }
+        }
+        for _ in 0..64 {
+            if unsafe { (xconn.xlib.XPending)(xconn.display) } == 0 {
+                break;
+            }
+            let mut event = std::mem::MaybeUninit::uninit();
+            unsafe {
+                (xconn.xlib.XNextEvent)(xconn.display, event.as_mut_ptr());
+            }
+            let mut event = unsafe { event.assume_init() };
+            if unsafe { (xconn.xlib.XFilterEvent)(&mut event, 0) } != 0 {
+                continue;
+            }
+            if matches!(event.get_type(), xlib::KeyPress | xlib::KeyRelease) {
+                let key = unsafe { &mut event.key };
+                if key.keycode == 0 && key.type_ == xlib::KeyPress {
+                    if let Some(ic) = ime.get_context(key.window) {
+                        let text = xconn.lookup_utf8(ic, key);
+                        if !text.is_empty() {
+                            let _ = sender.send((key.window, ImeEvent::Commit(text)));
+                        }
+                    }
+                } else if key.keycode != 0 {
+                    let _ = sender.send((key.window, ImeEvent::Forward(Key::from(&*key))));
+                }
+            }
+        }
+        for event in events.try_iter() {
+            let line = serde_json::to_vec(&event)?;
+            if line.len() >= MAX_EVENT {
+                return Err(io::Error::other("oversize input method event"));
+            }
+            output.write_all(&line)?;
+            output.write_all(b"\n")?;
+        }
+        output.flush()?;
+        let queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
+        unsafe {
+            libc::alarm(0);
+        }
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if queued { 0 } else { -1 }) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}

@@ -200,8 +200,7 @@ impl Args {
     ///
     /// The GUI never forks its multithreaded image: it starts a new `myterm
     /// --probe-ime`, waits a bounded time, and kills it if it is wedged. A
-    /// helper that cannot be started is treated as "unknown, keep XIM" so a
-    /// launcher/environment problem does not silently disable Chinese input.
+    /// helper that cannot be started also selects the keyboard fallback.
     #[cfg(target_os = "linux")]
     pub fn input_method_answers(limit: std::time::Duration) -> bool {
         use std::process::{Command, Stdio};
@@ -215,14 +214,14 @@ impl Args {
             .stderr(Stdio::null())
             .spawn()
         else {
-            return true;
+            return false;
         };
         let deadline = Instant::now() + limit;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
                 Ok(None) => {}
-                Err(_) => return true,
+                Err(_) => return false,
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();

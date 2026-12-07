@@ -90,14 +90,15 @@ impl XConnection {
             self.lookup_utf8_inner(ic, key_event, buffer.as_mut_ptr() as *mut u8, buffer.len());
 
         let bytes = if status == ffi::XBufferOverflow {
+            if !(1..=131072).contains(&count) { return String::new(); }
             vec = Vec::with_capacity(count as usize);
-            let (_, _, new_count) =
+            let (_, new_status, new_count) =
                 self.lookup_utf8_inner(ic, key_event, vec.as_mut_ptr(), vec.capacity());
-            debug_assert_eq!(count, new_count);
-
-            unsafe { vec.set_len(count as usize) };
-            &vec[..count as usize]
+            if new_status == ffi::XBufferOverflow || !(0..=count).contains(&new_count) { return String::new(); }
+            unsafe { vec.set_len(new_count as usize) };
+            &vec[..]
         } else {
+            if !(0..=TEXT_BUFFER_SIZE as c_int).contains(&count) { return String::new(); }
             unsafe { slice::from_raw_parts(buffer.as_ptr() as *const u8, count as usize) }
         };
 

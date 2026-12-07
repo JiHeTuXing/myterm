@@ -9,7 +9,7 @@ use x11_dl::xinput2::{
     XILeaveEvent, XIModifierState, XIRawEvent,
 };
 use x11_dl::xlib::{
-    self, Display as XDisplay, Window as XWindow, XAnyEvent, XClientMessageEvent, XConfigureEvent,
+    self, Display as XDisplay, Window as XWindow, XClientMessageEvent, XConfigureEvent,
     XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent,
     XReparentEvent, XSelectionEvent, XVisibilityEvent, XkbAnyEvent, XkbStateRec,
 };
@@ -28,7 +28,7 @@ use crate::event_loop::ActiveEventLoop as RootAEL;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::common::xkb::{self, XkbState};
 use crate::platform_impl::platform::common::xkb::Context;
-use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeEventReceiver, ImeRequest};
+use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeRequest};
 use crate::platform_impl::platform::x11::ActiveEventLoop;
 use crate::platform_impl::platform::ActiveEventLoop as PlatformActiveEventLoop;
 use crate::platform_impl::x11::atoms::*;
@@ -47,7 +47,7 @@ const KEYCODE_OFFSET: u8 = 8;
 pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
-    pub ime_event_receiver: ImeEventReceiver,
+    pub(super) ime_event_receiver: super::PeekableReceiver<(XWindow, ImeEvent)>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -80,7 +80,13 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         self.process_xevent(xev, &mut callback);
+        self.process_ime(callback);
+    }
 
+    pub fn process_ime<T: 'static, F>(&mut self, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
         let window_target = Self::window_target_mut(&mut self.target);
 
         // Handle IME requests.
@@ -100,10 +106,32 @@ impl EventProcessor {
             }
         }
 
+        let disabled = window_target.ime.as_ref().map(|ime| ime.borrow_mut().flush()).unwrap_or_default();
+        if super::ime_bridge::unavailable() {
+            self.is_composing = false;
+            for window in disabled {
+                callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Disabled) });
+            }
+            return;
+        }
+
         // Drain IME events.
-        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
+        for _ in 0..128 {
+            let Ok((window, event)) = self.ime_event_receiver.try_recv() else { break };
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
+                ImeEvent::Forward(key) => {
+                    if self.active_window == Some(window as u32) {
+                        let display = Self::window_target(&self.target).xconn.display;
+                        self.xinput_key_input(&mut key.event(display), key.state(), &mut callback);
+                    }
+                    continue;
+                },
+                ImeEvent::Commit(text) if self.active_window == Some(window as u32) => {
+                    self.is_composing = false;
+                    callback(&self.target, Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Preedit(String::new(), None)) });
+                    WindowEvent::Ime(Ime::Commit(text))
+                },
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
                 ImeEvent::Start => {
                     self.is_composing = true;
@@ -128,21 +156,6 @@ impl EventProcessor {
         }
     }
 
-    /// XFilterEvent tells us when an event has been discarded by the input method.
-    /// Specifically, this involves all of the KeyPress events in compose/pre-edit sequences,
-    /// along with an extra copy of the KeyRelease events. This also prevents backspace and
-    /// arrow keys from being detected twice.
-    #[must_use]
-    fn filter_event(&mut self, xev: &mut XEvent) -> bool {
-        let wt = Self::window_target(&self.target);
-        unsafe {
-            (wt.xconn.xlib.XFilterEvent)(xev, {
-                let xev: &XAnyEvent = xev.as_ref();
-                xev.window
-            }) == xlib::True
-        }
-    }
-
     fn process_xevent<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
@@ -161,7 +174,8 @@ impl EventProcessor {
                 .and_then(|ime| window.map(|window| ime.borrow().is_ime_allowed(window)))
                 .unwrap_or(false);
 
-            let filtered = forward_to_ime && self.filter_event(xev);
+            let filtered = forward_to_ime && ime.is_some_and(|ime| ime.borrow_mut().filter_key(xev.as_ref()));
+            if super::ime_bridge::unavailable() { self.is_composing = false; }
             if filtered {
                 let xev: &XKeyEvent = xev.as_ref();
                 if self.xmodmap.is_modifier(xev.keycode as u8) {
@@ -176,7 +190,7 @@ impl EventProcessor {
 
             filtered
         } else {
-            self.filter_event(xev)
+            false
         };
 
         // Don't process event if it was filtered.
@@ -307,7 +321,7 @@ impl EventProcessor {
                 }
             },
             _ => {
-                if event_type == self.xkbext.first_event as _ {
+                if event_type == i32::from(self.xkbext.first_event) {
                     let xev: &XkbAnyEvent = unsafe { &*(xev as *const _ as *const XkbAnyEvent) };
                     self.xkb_event(xev, &mut callback);
                 }
@@ -840,9 +854,7 @@ impl EventProcessor {
         // Since all XIM stuff needs to happen from the same thread, we destroy the input
         // context here instead of when dropping the window.
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut()
-                .remove_context(window as XWindow)
-                .expect("Failed to destroy input context");
+            ime.borrow_mut().remove_context(window as XWindow);
         }
 
         callback(&self.target, Event::WindowEvent { window_id, event: WindowEvent::Destroyed });
@@ -1018,26 +1030,6 @@ impl EventProcessor {
             return;
         }
 
-        let wt = Self::window_target(&self.target);
-
-        if let Some(ic) =
-            wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
-        {
-            let written = wt.xconn.lookup_utf8(ic, xev);
-            if !written.is_empty() {
-                let event = Event::WindowEvent {
-                    window_id,
-                    event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),
-                };
-                callback(&self.target, event);
-
-                let event =
-                    Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(written)) };
-
-                self.is_composing = false;
-                callback(&self.target, event);
-            }
-        }
     }
 
     fn send_synthic_modifier_from_core<T: 'static, F>(
@@ -1181,7 +1173,7 @@ impl EventProcessor {
             let x = unsafe { *value };
 
             let event = if let Some(&mut (_, ref mut info)) =
-                physical_device.scroll_axes.iter_mut().find(|&&mut (axis, _)| axis == i as _)
+                physical_device.scroll_axes.iter_mut().find(|&&mut (axis, _)| axis == i as i32)
             {
                 let delta = (x - info.position) / info.increment;
                 info.position = x;
@@ -1287,7 +1279,7 @@ impl EventProcessor {
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+            ime.borrow_mut().focus(xev.event, true);
         }
 
         if self.active_window == Some(window) {
@@ -1350,7 +1342,7 @@ impl EventProcessor {
         }
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+            ime.borrow_mut().focus(xev.event, false);
         }
 
         if self.active_window.take() == Some(window) {

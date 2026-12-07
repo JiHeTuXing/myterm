@@ -3161,6 +3161,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Count UI-thread progress even when eframe skips drawing a frame.
         self.heartbeat.beat();
+        #[cfg(target_os = "linux")]
+        if winit::platform::x11::take_xim_failure() {
+            self.recovery_notice.get_or_insert_with(Default::default).safe_mode = true;
+            ctx.request_repaint();
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             crate::watchdog::request_exit();
         }

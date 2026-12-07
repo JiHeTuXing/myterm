@@ -8,7 +8,6 @@ mod input_method;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use self::callbacks::*;
@@ -19,18 +18,19 @@ use self::input_method::PotentialInputMethods;
 use super::{ffi, util, XConnection, XError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Serialize, Deserialize)]
 pub enum ImeEvent {
     Enabled,
     Start,
     Update(String, usize),
     End,
     Disabled,
+    Commit(String),
+    Forward(super::ime_bridge::Key),
 }
 
 pub type ImeReceiver = Receiver<ImeRequest>;
 pub type ImeSender = Sender<ImeRequest>;
-pub type ImeEventReceiver = Receiver<(ffi::Window, ImeEvent)>;
 pub type ImeEventSender = Sender<(ffi::Window, ImeEvent)>;
 
 /// Request to control XIM handler from the window.

@@ -116,6 +116,9 @@ wayland-csd-adwaita-crossfont = [
 wayland-csd-adwaita-notitle = ["sctk-adwaita"]
 wayland-dlopen = ["wayland-backend/dlopen"]
 x11 = [
+    "dep:libloading",
+    "dep:serde",
+    "dep:serde_json",
     "x11-dl",
     "bytemuck",
     "percent-encoding",
@@ -197,6 +200,14 @@ optional = true
 
 [dependencies.smol_str]
 version = "0.2.0"
+
+[dependencies.serde_json]
+version = "1"
+optional = true
+
+[dependencies.libloading]
+version = "0.8"
+optional = true
 
 [dependencies.tracing]
 version = "0.1.40"

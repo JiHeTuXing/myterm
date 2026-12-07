@@ -14,6 +14,10 @@ use myterm::ui::App;
 
 fn main() -> eframe::Result {
     env_logger::init();
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--xim-helper") {
+        std::process::exit(if winit::platform::x11::run_xim_helper().is_ok() { 0 } else { 1 });
+    }
     let cli = Args::parse();
     if let Some(profile) = cli.profile() {
         if let Err(err) = myterm::config::set_profile(profile) {
@@ -107,58 +111,21 @@ fn main() -> eframe::Result {
 
     let config = Config::load();
 
-    // Two independent reasons to turn XIM off before winit reads it:
-    //
-    // * the setting, or a safe-mode retry;
-    // * the startup probe below, when the desktop input method does not
-    //   answer within its deadline.
-    //
-    // `XOpenIM` is the one call on the startup path that can park the process
-    // for ever: when fcitx (or another XIM server) is wedged it waits in
-    // `ppoll` with no timeout. The 12-04 field report ended exactly there.
-    // The probe runs in a child process with its own Xlib display, so a
-    // wedged server costs two seconds and an automatic fallback instead of a
-    // window that never appears. The built-in local input method remains
-    // available; only the external XIM server is skipped.
     let recovery_safe = cli.is_recover() && myterm::recovery::requests_safe_mode();
     let safe_mode = cli.is_safe_mode() || recovery_safe;
-    // Safe mode outranks the debugging override: a retry that still talks to
-    // the same wedged server would be pointless.
-    let keep_xim = !safe_mode && std::env::var_os("MYTERM_KEEP_XIM").is_some();
-    let ime_disabled = safe_mode || !config.use_input_method;
     let mut ime_notice = safe_mode;
-
-    if ime_disabled && !keep_xim {
-        // SAFETY: the main thread, before any other thread exists and before
-        // winit reads the environment.
-        unsafe { std::env::remove_var("XMODIFIERS") };
-        if safe_mode {
-            eprintln!("[myterm] safe mode: running this launch without XIM");
-        } else {
-            // Said out loud because the effect is invisible: the process
-            // simply behaves as if the desktop had no input method.
-            eprintln!("[myterm] input method disabled by settings; running without XIM");
-        }
-    }
-
-    // A probe that cannot answer must not become a window that never appears.
-    // It runs before the single-instance lock: the probe starts a separate
-    // `--probe-ime` process, and it must not inherit the lock file. If the
-    // parent is killed during the probe, an orphan holding that lock would make
-    // every later launch refuse to start with a pid that is still alive but
-    // shows no window. A second launch may probe twice; that is a much smaller
-    // problem than a stale lock.
-    if !ime_disabled
-        && !keep_xim
-        && std::env::var_os("XMODIFIERS").is_some()
-        && !myterm::startup::Args::input_method_answers(std::time::Duration::from_secs(4))
+    #[cfg(target_os = "linux")]
     {
-        // SAFETY: still the only thread; eframe has not been entered.
-        unsafe { std::env::remove_var("XMODIFIERS") };
-        ime_notice = true;
-        eprintln!(
-            "[myterm] the desktop input method did not answer; running without XIM"
-        );
+        let configured = std::env::var_os("XMODIFIERS").is_some_and(|value| {
+            !value.is_empty() && value != "@im=none" && value != "@im=local" && value != "@im="
+        });
+        let requested = configured && config.use_input_method && !safe_mode;
+        let available = requested && Args::input_method_answers(std::time::Duration::from_secs(2));
+        winit::platform::x11::configure_xim_helper(available);
+        if requested && !available {
+            eprintln!("[myterm] desktop input method unavailable at startup");
+            ime_notice = true;
+        }
     }
 
     // One window per settings directory on Unix.

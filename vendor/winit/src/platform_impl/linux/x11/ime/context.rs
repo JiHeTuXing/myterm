@@ -77,9 +77,9 @@ extern "C" fn preedit_draw_callback(
     let call_data = unsafe { &mut *(call_data as *mut XIMPreeditDrawCallbackStruct) };
     client_data.cursor_pos = call_data.caret as usize;
 
-    let chg_range =
-        call_data.chg_first as usize..(call_data.chg_first + call_data.chg_length) as usize;
-    if chg_range.start > client_data.text.len() || chg_range.end > client_data.text.len() {
+    let (Ok(start), Ok(length)) = (usize::try_from(call_data.chg_first), usize::try_from(call_data.chg_length)) else { return };
+    let chg_range = start..start.saturating_add(length);
+    if chg_range.end > client_data.text.len() {
         tracing::warn!(
             "invalid chg range: buffer length={}, but chg_first={} chg_length={}",
             client_data.text.len(),
@@ -106,8 +106,11 @@ extern "C" fn preedit_draw_callback(
 
         let new_text = unsafe { CStr::from_ptr(new_text) };
 
-        String::from(new_text.to_str().expect("Invalid UTF-8 String from IME")).chars().collect()
+        let Ok(text) = new_text.to_str() else { return };
+        if text.len() > 32768 { return; }
+        text.chars().collect()
     };
+    if client_data.text.len() - length + new_chars.len() > 32768 { return; }
     let mut old_text_tail = client_data.text.split_off(chg_range.end);
     client_data.text.truncate(chg_range.start);
     client_data.text.append(&mut new_chars);
