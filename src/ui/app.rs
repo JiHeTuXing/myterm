@@ -3163,6 +3163,11 @@ impl eframe::App for App {
         self.heartbeat.beat();
         #[cfg(target_os = "linux")]
         if winit::platform::x11::take_xim_failure() {
+            if self.terminal_owns_focus(ctx) {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.pane_mut().view.want_focus = true;
+                }
+            }
             self.recovery_notice.get_or_insert_with(Default::default).safe_mode = true;
             ctx.request_repaint();
         }

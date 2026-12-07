@@ -64,12 +64,12 @@ start_window -s test-shell
 type_marker healthy
 pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
 kill -STOP "$ime_pid"
-xdotool mousemove --window "$window" 80 65 click 1
-xdotool mousemove --window "$window" 750 450 click 1
-xdotool key Shift_L
-until_ready grep -q 'disabled for this launch' "$work/app.log"
+printf 'touch %s/first_paste' "$work" | xclip -selection clipboard -i >/dev/null 2>&1
+xdotool key ctrl+shift+v
 sleep .5
-xdotool windowfocus "$window" mousemove --window "$window" 750 450 click 1
+xdotool key Return
+until_ready test -f "$work/first_paste"
+until_ready grep -q 'disabled for this launch' "$work/app.log"
 type_marker fallback
 python3 -c 'print("a" * 10240, end="")' >"$work/payload"
 xclip -selection clipboard -i <"$work/payload" >/dev/null 2>&1

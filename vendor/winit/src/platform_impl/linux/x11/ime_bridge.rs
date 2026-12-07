@@ -290,6 +290,81 @@ impl Drop for Bridge {
     }
 }
 
+struct ServerSelection {
+    window: Window,
+    selection: xlib::Atom,
+    locales: xlib::Atom,
+}
+
+impl ServerSelection {
+    fn new(connection: &XConnection) -> io::Result<Self> {
+        let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+        let name = modifiers
+            .split('@')
+            .find_map(|part| part.strip_prefix("im="))
+            .ok_or_else(|| io::Error::other("missing XIM server name"))?;
+        let name = std::ffi::CString::new(format!("@server={name}"))?;
+        let display = connection.display;
+        let api = &connection.xlib;
+        unsafe {
+            let selection = (api.XInternAtom)(display, name.as_ptr(), xlib::True);
+            if selection == 0 {
+                return Err(io::Error::other("XIM selection unavailable"));
+            }
+            let locales = (api.XInternAtom)(display, b"LOCALES\0".as_ptr().cast(), xlib::False);
+            let root = (api.XDefaultRootWindow)(display);
+            let window = (api.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0);
+            Ok(Self {
+                window,
+                selection,
+                locales,
+            })
+        }
+    }
+
+    fn check(&self, connection: &XConnection) -> io::Result<()> {
+        unsafe extern "C" fn matches_reply(
+            _: *mut Display,
+            event: *mut XEvent,
+            data: *mut libc::c_char,
+        ) -> i32 {
+            let probe = unsafe { &*data.cast::<ServerSelection>() };
+            let event = unsafe { &*event };
+            if event.get_type() != xlib::SelectionNotify {
+                return 0;
+            }
+            let answer = unsafe { event.selection };
+            i32::from(
+                answer.requestor == probe.window
+                    && answer.selection == probe.selection
+                    && answer.target == probe.locales,
+            )
+        }
+        let display = connection.display;
+        unsafe {
+            (connection.xlib.XConvertSelection)(
+                display,
+                self.selection,
+                self.locales,
+                self.locales,
+                self.window,
+                xlib::CurrentTime,
+            );
+            let mut event = std::mem::MaybeUninit::uninit();
+            (connection.xlib.XIfEvent)(
+                display,
+                event.as_mut_ptr(),
+                Some(matches_reply),
+                std::ptr::from_ref(self).cast_mut().cast(),
+            );
+            if event.assume_init().selection.property == 0 {
+                return Err(io::Error::other("XIM selection has no owner"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn run_helper() -> io::Result<()> {
     let socket = UnixDatagram::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     socket.peer_addr()?;
@@ -299,6 +374,7 @@ pub fn run_helper() -> io::Result<()> {
         libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
     }
     let xconn = Arc::new(XConnection::new(None).map_err(io::Error::other)?);
+    let server = ServerSelection::new(&xconn)?;
     let (sender, events) = mpsc::channel();
     let mut ime = Ime::new(xconn.clone(), sender.clone()).map_err(|err| match err {
         ImeCreationError::OpenFailure(methods) => {
@@ -360,6 +436,9 @@ pub fn run_helper() -> io::Result<()> {
                 }
                 Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
                 Request::Key(key) => {
+                    if key.pressed {
+                        server.check(&xconn)?;
+                    }
                     let mut event = XEvent {
                         key: key.event(xconn.display),
                     };
