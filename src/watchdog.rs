@@ -1199,11 +1199,7 @@ fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
 
 /// The one probe allowed to hold a connection.
 ///
-/// A server-wide stall (a locked screen, a grab) makes `connect` block with no
-/// timeout of its own, so the thread cannot be joined. Without this gate every
-/// ten seconds of a long stall would leave another thread and another pending
-/// connection behind, and Xorg has a client limit.
-///
+/// The worker holds this gate until it has reaped its probe child.
 #[cfg(target_os = "linux")]
 static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -1215,7 +1211,6 @@ static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// locked screen) and a restart would only lose the layout.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_x_server() -> bool {
-    let display = std::env::var("DISPLAY").unwrap_or_default();
     if PROBE_RUNNING.swap(true, Ordering::AcqRel) {
         return false;
     }
@@ -1223,8 +1218,11 @@ pub(crate) fn probe_x_server() -> bool {
     let spawned = std::thread::Builder::new()
         .name("myterm-x-probe".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(|| probe_x_server_inner(&display))
-                .unwrap_or(false);
+            let result = std::panic::catch_unwind(|| {
+                let mut command = std::process::Command::new("/proc/self/exe");
+                run_x_probe(command.arg("--probe-x-server"), PROBE_LIMIT)
+            })
+            .unwrap_or(false);
             PROBE_RUNNING.store(false, Ordering::Release);
             let _ = tx.send(result);
         });
@@ -1241,10 +1239,35 @@ pub(crate) fn probe_x_server() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_x_server_inner(display: &str) -> bool {
-    use x11rb::protocol::xproto::ConnectionExt;
-    let Ok((conn, _screen)) = x11rb::rust_connection::RustConnection::connect(Some(display))
+fn run_x_probe(command: &mut std::process::Command, limit: Duration) -> bool {
+    use std::process::Stdio;
+    let deadline = Instant::now() + limit;
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
     else {
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                reap_bounded(&mut child, Duration::from_secs(1));
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_x_server_once() -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    unsafe { libc::alarm(5) };
+    let Ok((conn, _screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
         return false;
     };
     // `GetInputFocus` is a single synchronous round trip with no side effects.
@@ -2368,6 +2391,20 @@ mod tests {
         let out = run_bounded("printf", &["hello"], Duration::from_secs(2))
             .expect("printf must run");
         assert_eq!(out, "hello");
+    }
+
+    #[test]
+    fn a_stuck_probe_is_reaped_before_the_next_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "echo $$ >\"$1\"; exec sleep 60", "probe"])
+            .arg(&pid_file);
+        assert!(!run_x_probe(&mut command, Duration::from_secs(1)));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
+        assert!(run_x_probe(&mut std::process::Command::new("true"), PROBE_LIMIT));
     }
 
     /// The x86_64 encoding of "poll forever".

@@ -13,6 +13,13 @@ use myterm::startup::Args;
 use myterm::ui::App;
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--probe-x-server")
+    {
+        std::process::exit(i32::from(!myterm::watchdog::probe_x_server_once()));
+    }
     env_logger::init();
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--xim-helper") {
