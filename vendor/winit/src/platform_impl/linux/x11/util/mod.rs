@@ -70,9 +70,10 @@ impl XConnection {
         self.check_errors()
     }
 
-    pub fn sync_with_server(&self) -> Result<(), XError> {
-        unsafe { (self.xlib.XSync)(self.display, ffi::False) };
-        // println!("XSync");
-        self.check_errors()
+    pub fn sync_with_server(&self) -> Result<(), X11Error> {
+        self.flush_requests()?;
+        let conn = self.xcb_connection();
+        reply::receive(conn, conn.get_input_focus()?, reply::deadline())?;
+        self.check_errors().map_err(Into::into)
     }
 }

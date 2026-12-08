@@ -21,15 +21,14 @@ util/geometry.rs	let Ok(inner_geometry) = self.get_geometry(window) else { retur
 util/geometry.rs	let Ok(outer_geometry) = self.get_geometry(outer_window) else { return fallback(border.into()) };
 util/geometry.rs	pub fn get_geometry(
 util/geometry.rs	pub fn translate_coords(
-util/modifiers.rs	let keymap = xconn.xcb_connection().get_modifier_mapping().expect("get_modifier_mapping failed").reply().expect("get_modifier_mapping failed");
+util/mod.rs	reply::receive(conn, conn.get_input_focus()?, reply::deadline())?;
 util/window_property.rs	.get_property(
 util/wm.rs	self.get_property(
 util/wm.rs	self.get_property(root, supported_atom, xproto::Atom::from(xproto::AtomEnum::ATOM))
 util/wm.rs	self.get_property(root_window_wm_check.into(), wm_name_atom, utf8_string_atom);
-window.rs	.and_then(|cookie| cookie.reply().ok())
-window.rs	.get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])
+window.rs	.get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])?;
+window.rs	let Ok(cookie) = conn.get_property(false, self.xwindow, atom, atom, 0, 9) else { return };
 window.rs	let cookie = conn.get_property(
 window.rs	match self.xconn.get_geometry(self.xwindow) {
 window.rs	match self.xconn.get_property(
 window.rs	match self.xconn.translate_coords(self.xwindow, self.root) {
-xdisplay.rs	.reply()

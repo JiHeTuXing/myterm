@@ -1,3 +1,5 @@
+use super::ime_bridge::{Key, Message};
+use std::time::Instant;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
@@ -46,7 +48,8 @@ const KEYCODE_OFFSET: u8 = 8;
 pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
-    pub(super) ime_event_receiver: Option<super::PeekableReceiver<(XWindow, ImeEvent)>>,
+    pub(super) ime_event_receiver: Option<super::PeekableReceiver<Message>>,
+    pub(super) pending_keys: super::ime_queue::KeyQueue<Key>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -105,7 +108,37 @@ impl EventProcessor {
             }
         }
 
-        let disabled = window_target.ime.as_ref().map(|ime| ime.borrow_mut().flush()).unwrap_or_default();
+        for _ in 0..128 {
+            if super::ime_bridge::unavailable() { break; }
+            let Some(message) = self.ime_event_receiver.as_mut().and_then(|rx| rx.try_recv().ok()) else { break };
+            match message {
+                Message::Closed => super::ime_bridge::failed("helper exit"),
+                Message::Ime(window, event) => self.apply_ime(window, event, &mut callback),
+                Message::Reply { seq, filtered, events } => {
+                    let Ok(key) = self.pending_keys.reply(seq) else {
+                        super::ime_bridge::failed("unexpected key reply");
+                        break;
+                    };
+                    if let Some(key) = key.filter(|key| self.active_window == Some(key.window as u32)) {
+                        if filtered {
+                            let code = key.keycode();
+                            if self.xmodmap.is_modifier(code) {
+                                self.xfiltered_modifiers.truncate(MAX_MOD_REPLAY_LEN - 1);
+                                self.xfiltered_modifiers.push_front(code);
+                            }
+                        }
+                        for (window, event) in events { self.apply_ime(window, event, &mut callback); }
+                        if !filtered { self.dispatch_key(key, &mut callback); }
+                    }
+                    self.start_next_key();
+                }
+            }
+        }
+        if self.pending_keys.deadline().is_some_and(|until| Instant::now() >= until) {
+            super::ime_bridge::failed("key reply timeout");
+        }
+        let wt = Self::window_target(&self.target);
+        let disabled = wt.ime.as_ref().map(|ime| ime.borrow_mut().flush()).unwrap_or_default();
         if super::ime_bridge::unavailable() {
             self.ime_event_receiver.take();
             self.xfiltered_modifiers.clear();
@@ -113,13 +146,27 @@ impl EventProcessor {
             for window in disabled {
                 callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Disabled) });
             }
-            return;
+            for key in self.pending_keys.drain() { self.dispatch_key(key, &mut callback); }
         }
+    }
 
-        // Drain IME events.
-        for _ in 0..128 {
-            let Some(receiver) = self.ime_event_receiver.as_mut() else { break };
-            let Ok((window, event)) = receiver.try_recv() else { break };
+    fn start_next_key(&mut self) {
+        let Some((seq, key)) = self.pending_keys.start(Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) else { return };
+        let wt = Self::window_target(&self.target);
+        if !wt.ime.as_ref().is_some_and(|ime| ime.borrow_mut().send_key(seq, key)) {
+            super::ime_bridge::failed("key send failed");
+        }
+    }
+
+    fn dispatch_key<T: 'static>(&mut self, key: Key, callback: &mut impl FnMut(&RootAEL, Event<T>)) {
+        if self.active_window == Some(key.window as u32) {
+            let display = Self::window_target(&self.target).xconn.display;
+            self.xinput_key_input(&mut key.event(display), key.state(), callback);
+        }
+    }
+
+    fn apply_ime<T: 'static>(&mut self, window: XWindow, event: ImeEvent, mut callback: &mut impl FnMut(&RootAEL, Event<T>)) {
+            if self.active_window != Some(window as u32) && !matches!(event, ImeEvent::Enabled | ImeEvent::Disabled) { return; }
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Forward(key) => {
@@ -127,7 +174,7 @@ impl EventProcessor {
                         let display = Self::window_target(&self.target).xconn.display;
                         self.xinput_key_input(&mut key.event(display), key.state(), &mut callback);
                     }
-                    continue;
+                    return;
                 },
                 ImeEvent::Commit(text) if self.active_window == Some(window as u32) => {
                     self.is_composing = false;
@@ -151,11 +198,10 @@ impl EventProcessor {
                     self.is_composing = false;
                     WindowEvent::Ime(Ime::Disabled)
                 },
-                _ => continue,
+                _ => return,
             };
 
             callback(&self.target, Event::WindowEvent { window_id, event });
-        }
     }
 
     fn process_xevent<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
@@ -168,36 +214,17 @@ impl EventProcessor {
         // and forward back. This is not desired for e.g. games since some IMEs may delay the input
         // and game can toggle IME back when e.g. typing into some field where latency won't really
         // matter.
-        let filtered = if event_type == xlib::KeyPress || event_type == xlib::KeyRelease {
+        if matches!(event_type, xlib::KeyPress | xlib::KeyRelease) {
+            let key = Key::from(xev.as_ref());
             let wt = Self::window_target(&self.target);
-            let ime = wt.ime.as_ref();
-            let window = self.active_window.map(|window| window as XWindow);
-            let forward_to_ime = ime
-                .and_then(|ime| window.map(|window| ime.borrow().is_ime_allowed(window)))
-                .unwrap_or(false);
-
-            let filtered = forward_to_ime && ime.is_some_and(|ime| ime.borrow_mut().filter_key(xev.as_ref()));
-            if super::ime_bridge::unavailable() { self.is_composing = false; }
-            if filtered {
-                let xev: &XKeyEvent = xev.as_ref();
-                if self.xmodmap.is_modifier(xev.keycode as u8) {
-                    // Don't grow the buffer past the `MAX_MOD_REPLAY_LEN`. This could happen
-                    // when the modifiers are consumed entirely.
-                    if self.xfiltered_modifiers.len() == MAX_MOD_REPLAY_LEN {
-                        self.xfiltered_modifiers.pop_back();
-                    }
-                    self.xfiltered_modifiers.push_front(xev.keycode as u8);
+            if !self.pending_keys.is_empty() || wt.ime.as_ref().is_some_and(|ime| ime.borrow().is_ime_allowed(key.window)) {
+                if !self.pending_keys.push(key) {
+                    super::ime_bridge::failed("key queue full");
+                } else {
+                    self.start_next_key();
                 }
+                return;
             }
-
-            filtered
-        } else {
-            false
-        };
-
-        // Don't process event if it was filtered.
-        if filtered {
-            return;
         }
 
         match event_type {
@@ -838,7 +865,7 @@ impl EventProcessor {
         callback(&self.target, event);
     }
 
-    fn destroy_notify<T: 'static, F>(&self, xev: &XDestroyWindowEvent, mut callback: F)
+    fn destroy_notify<T: 'static, F>(&mut self, xev: &XDestroyWindowEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
     {
@@ -846,6 +873,12 @@ impl EventProcessor {
 
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
+
+        if self.active_window == Some(window) {
+            self.active_window = None;
+            self.is_composing = false;
+            self.pending_keys.lose_focus();
+        }
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
@@ -1283,6 +1316,7 @@ impl EventProcessor {
             return;
         }
 
+        self.pending_keys.lose_focus();
         self.active_window = Some(window);
 
         wt.update_listen_device_events(true);
@@ -1343,7 +1377,10 @@ impl EventProcessor {
             ime.borrow_mut().focus(xev.event, false);
         }
 
-        if self.active_window.take() == Some(window) {
+        if self.active_window == Some(window) {
+            self.active_window = None;
+            self.pending_keys.lose_focus();
+            self.is_composing = false;
             let window_id = mkwid(window);
 
             wt.update_listen_device_events(false);

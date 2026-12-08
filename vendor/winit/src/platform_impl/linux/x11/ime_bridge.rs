@@ -21,12 +21,12 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static NOTICE: AtomicBool = AtomicBool::new(false);
 const SPOT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT: usize = 128 * 1024;
-const KEY_WAIT_LIMIT: Duration = Duration::from_millis(200);
+pub(super) const KEY_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 pub fn configure(requested: bool, available: bool) {
     ENABLED.store(requested && available, Ordering::Release);
     if requested && !available {
-        failed();
+        failed("startup probe");
     }
 }
 pub fn take_notice() -> bool {
@@ -36,16 +36,16 @@ pub(crate) fn unavailable() -> bool {
     FAILED.load(Ordering::Acquire)
 }
 
-fn failed() {
+pub(super) fn failed(reason: &'static str) {
     if !FAILED.swap(true, Ordering::AcqRel) {
         NOTICE.store(true, Ordering::Release);
-        let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(move || {
             if let Ok(mut output) = std::fs::OpenOptions::new()
                 .append(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
                 .open("/proc/self/fd/2")
             {
-                let _ = writeln!(output, "[myterm] desktop input method unavailable; disabled for this launch");
+                let _ = writeln!(output, "[myterm] desktop input method unavailable; disabled for this launch ({reason})");
             }
         });
     }
@@ -54,7 +54,7 @@ fn failed() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Key {
     pressed: bool,
-    window: Window,
+    pub(super) window: Window,
     root: Window,
     time: xlib::Time,
     modifiers: u32,
@@ -75,6 +75,8 @@ impl From<&XKeyEvent> for Key {
 }
 
 impl Key {
+    pub(super) fn keycode(self) -> u8 { self.code as u8 }
+
     pub(super) fn event(self, display: *mut Display) -> XKeyEvent {
         XKeyEvent {
             type_: if self.pressed {
@@ -109,7 +111,14 @@ enum Request {
     Allow(Window, bool),
     Focus(Window, bool),
     Spot(Window, i16, i16),
-    Key(Key),
+    Key(u64, Key),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Message {
+    Ime(Window, ImeEvent),
+    Reply { seq: u64, filtered: bool, events: Vec<(Window, ImeEvent)> },
+    Closed,
 }
 
 #[derive(Default)]
@@ -123,8 +132,6 @@ pub(super) struct Bridge {
     child: Option<Child>,
     socket: UnixDatagram,
     windows: HashMap<Window, Context>,
-    last_reply: Instant,
-    key_wait: Duration,
 }
 
 fn socket_pair() -> io::Result<(UnixDatagram, OwnedFd)> {
@@ -149,16 +156,15 @@ fn socket_pair() -> io::Result<(UnixDatagram, OwnedFd)> {
 }
 
 impl Bridge {
-    pub fn start(sender: mpsc::SyncSender<(Window, ImeEvent)>, waker: Ping) -> Option<Self> {
+    pub fn start(sender: mpsc::SyncSender<Message>, waker: Ping) -> Option<Self> {
         if !ENABLED.load(Ordering::Acquire) {
             return None;
         }
-        Self::spawn(sender, waker).map_err(|_| failed()).ok()
+        Self::spawn(sender, waker).map_err(|_| failed("helper startup")).ok()
     }
 
-    fn spawn(sender: mpsc::SyncSender<(Window, ImeEvent)>, waker: Ping) -> io::Result<Self> {
+    fn spawn(sender: mpsc::SyncSender<Message>, waker: Ping) -> io::Result<Self> {
         let (socket, child_fd) = socket_pair()?;
-        socket.set_read_timeout(Some(KEY_WAIT_LIMIT))?;
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--xim-helper")
             .stdin(Stdio::from(child_fd))
@@ -169,8 +175,6 @@ impl Bridge {
             child: Some(child),
             socket,
             windows: HashMap::new(),
-            last_reply: Instant::now(),
-            key_wait: Duration::ZERO,
         };
         std::thread::Builder::new()
             .name("xim-events".into())
@@ -198,7 +202,7 @@ impl Bridge {
                     }
                     waker.ping();
                 }
-                failed();
+                let _ = sender.send(Message::Closed);
                 waker.ping();
             })?;
         Ok(bridge)
@@ -208,41 +212,25 @@ impl Bridge {
         if unavailable() {
             return false;
         }
-        let bytes = serde_json::to_vec(&request).unwrap();
-        let sent = unsafe {
-            libc::send(
+        let Ok(bytes) = serde_json::to_vec(&request) else { failed("encoding request"); return false };
+        let sent = loop {
+            let sent = unsafe { libc::send(
                 self.socket.as_raw_fd(),
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
+            ) };
+            if sent >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { break sent; }
         };
         if sent != bytes.len() as isize {
-            failed();
+            failed("helper socket");
             return false;
         }
         true
     }
 
-    pub fn filter_key(&mut self, key: &XKeyEvent) -> bool {
-        let start = Instant::now();
-        self.key_wait = self.key_wait.saturating_sub(start.duration_since(self.last_reply));
-        if self.key_wait >= KEY_WAIT_LIMIT {
-            failed();
-            return false;
-        }
-        if !self.send(Request::Key(Key::from(key))) {
-            return false;
-        }
-        let mut answer = [0];
-        if self.socket.recv(&mut answer).ok() != Some(1) {
-            failed();
-            return false;
-        }
-        self.last_reply = Instant::now();
-        let waited = self.last_reply.duration_since(start);
-        self.key_wait += waited.saturating_sub(Duration::from_millis(4));
-        answer[0] != 0
+    pub fn send_key(&mut self, seq: u64, key: Key) -> bool {
+        self.send(Request::Key(seq, key))
     }
 
     pub fn create_context(&mut self, window: Window) {
@@ -330,6 +318,7 @@ fn uses_external_xim() -> bool {
 
 struct ServerSelection {
     window: Window,
+    owner: Window,
     selection: xlib::Atom,
     locales: xlib::Atom,
 }
@@ -349,12 +338,15 @@ impl ServerSelection {
             if selection == 0 {
                 return Err(io::Error::other("XIM selection unavailable"));
             }
+            let owner = (api.XGetSelectionOwner)(display, selection);
+            if owner == 0 { return Err(io::Error::other("XIM server has exited")); }
             let locales = (api.XInternAtom)(display, b"LOCALES\0".as_ptr().cast(), xlib::False);
             let root = (api.XDefaultRootWindow)(display);
             let window = (api.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0);
             Ok(Self {
                 window,
                 selection,
+                owner,
                 locales,
             })
         }
@@ -388,13 +380,23 @@ impl ServerSelection {
                 self.window,
                 xlib::CurrentTime,
             );
+            (connection.xlib.XFlush)(display);
+            let until = Instant::now() + KEY_WAIT_LIMIT;
             let mut event = std::mem::MaybeUninit::uninit();
-            (connection.xlib.XIfEvent)(
+            while (connection.xlib.XCheckIfEvent)(
                 display,
                 event.as_mut_ptr(),
                 Some(matches_reply),
                 std::ptr::from_ref(self).cast_mut().cast(),
-            );
+            ) == 0 {
+                let mut fd = libc::pollfd { fd: (connection.xlib.XConnectionNumber)(display), events: libc::POLLIN, revents: 0 };
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { return Err(io::Error::other("XIM selection timed out")); }
+                if libc::poll(&mut fd, 1, remaining.as_millis().clamp(1, 8) as i32) < 0 &&
+                    io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return Err(io::Error::other("XIM selection did not answer"));
+                }
+            }
             if event.assume_init().selection.property == 0 {
                 return Err(io::Error::other("XIM selection has no owner"));
             }
@@ -446,7 +448,9 @@ pub fn run_helper() -> io::Result<()> {
             revents: 0,
         },
     ];
+    let mut next_check = Instant::now() + Duration::from_secs(1);
     loop {
+        let mut reply = None;
         unsafe {
             libc::alarm(2);
         }
@@ -484,7 +488,7 @@ pub fn run_helper() -> io::Result<()> {
                     }
                 }
                 Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
-                Request::Key(key) => {
+                Request::Key(seq, key) => {
                     if key.pressed {
                         if let Some(server) = &server {
                             server.check(&xconn)?;
@@ -495,7 +499,7 @@ pub fn run_helper() -> io::Result<()> {
                     };
                     let filtered =
                         unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
-                    socket.send(&[u8::from(filtered)])?;
+                    reply = Some((seq, filtered));
                 }
             }
         }
@@ -525,20 +529,37 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
         }
-        for event in events.try_iter() {
-            let line = serde_json::to_vec(&event)?;
+        let mut write_message = |message: Message| -> io::Result<()> {
+            let line = serde_json::to_vec(&message)?;
             if line.len() >= MAX_EVENT {
                 return Err(io::Error::other("oversize input method event"));
             }
             output.write_all(&line)?;
-            output.write_all(b"\n")?;
+            output.write_all(b"\n")
+        };
+        if let Some((seq, filtered)) = reply {
+            write_message(Message::Reply { seq, filtered, events: events.try_iter().collect() })?;
+        } else {
+            for (window, event) in events.try_iter() {
+                write_message(Message::Ime(window, event))?;
+            }
         }
         output.flush()?;
         let queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
+        let mut timeout = -1;
+        if let Some(server) = &server {
+            if Instant::now() >= next_check {
+                if unsafe { (xconn.xlib.XGetSelectionOwner)(xconn.display, server.selection) } != server.owner {
+                    return Err(io::Error::other("XIM server owner changed"));
+                }
+                next_check = Instant::now() + Duration::from_secs(1);
+            }
+            timeout = next_check.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
+        }
         unsafe {
             libc::alarm(0);
         }
-        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if queued { 0 } else { -1 }) } < 0 {
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if queued { 0 } else { timeout }) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }

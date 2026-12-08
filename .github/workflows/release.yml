@@ -53,7 +53,7 @@ jobs:
           sudo apt-get install -y \
             xvfb x11-utils libx11-dev \
             libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
-            libgl1 libegl1 xdotool xclip fcitx-bin fcitx-modules fcitx-ui-classic dbus-x11
+            libgl1 libegl1 xdotool xclip fcitx-bin fcitx-modules fcitx-ui-classic fcitx-pinyin dbus-x11
       - name: Build (release, for the round-trip check)
         run: cargo build --release --locked -j 2
       - name: No synchronous X round trips on the frame path
@@ -71,6 +71,10 @@ jobs:
           bash ci/x11-roundtrips.sh target/release/myterm
       - name: XIM runtime failure and recovery
         run: bash ci/x11-ime.sh target/release/myterm
+      - name: Chinese composition
+        run: IME_CASE=chinese bash ci/x11-ime.sh target/release/myterm
+      - name: XIM soak
+        run: IME_CASE=soak SOAK_SECONDS=600 bash ci/x11-ime.sh target/release/myterm
       - name: XIM stopped before startup
         run: bash ci/x11-ime-start-stopped.sh target/release/myterm
       - name: X11 focus and monitor refresh with delayed replies

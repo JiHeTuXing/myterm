@@ -1877,17 +1877,15 @@ impl UnownedWindow {
 
     #[inline]
     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
-        let mut wm_hints =
-            WmHints::get(self.xconn.xcb_connection(), self.xwindow as xproto::Window)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .flatten()
-                .unwrap_or_default();
-
-        wm_hints.urgent = request_type.is_some();
-        wm_hints
-            .set(self.xconn.xcb_connection(), self.xwindow as xproto::Window)
-            .expect_then_ignore_error("Failed to set WM hints");
+        let conn = self.xconn.xcb_connection();
+        let atom = xproto::AtomEnum::WM_HINTS;
+        let Ok(cookie) = conn.get_property(false, self.xwindow, atom, atom, 0, 9) else { return };
+        let Ok(property) = util::reply::receive(conn, cookie, util::reply::deadline()) else { return };
+        let Ok(hints) = WmHints::from_reply(&property) else { return };
+        if property.bytes_after != 0 { return; }
+        let mut hints = hints.unwrap_or_default();
+        hints.urgent = request_type.is_some();
+        if let Ok(cookie) = hints.set(conn, self.xwindow) { cookie.ignore_error(); }
     }
 
     #[inline]
@@ -1897,10 +1895,9 @@ impl UnownedWindow {
         let title = {
             let title_bytes = self
                 .xconn
-                .get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])
-                .expect("Failed to get title");
+                .get_property(self.xwindow, atoms[_NET_WM_NAME], atoms[UTF8_STRING])?;
 
-            String::from_utf8(title_bytes).expect("Bad title")
+            String::from_utf8_lossy(&title_bytes).into_owned()
         };
 
         // Get the activation token and then put it in the event queue.

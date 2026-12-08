@@ -1,5 +1,6 @@
 //! # X11
 #[doc(hidden)]
+pub use crate::platform_impl::x11::last_reply_timeout;
 pub use crate::platform_impl::x11::ime_bridge::{configure as configure_xim_helper, run_helper as run_xim_helper, take_notice as take_xim_failure};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};

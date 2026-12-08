@@ -53,12 +53,12 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 
 ## 下载
 
-最新版本：[v0.11.0](https://github.com/JiHeTuXing/myterm/releases)
+预发布构建：[GitHub Releases](https://github.com/JiHeTuXing/myterm/releases)
 
 | 平台 | 安装包 | 运行方式 |
 | --- | --- | --- |
-| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.11.0_arm64.deb` |
-| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i myterm_0.11.0_amd64.deb` |
+| 银河麒麟 V10 / 统信 UOS（arm64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i ./myterm_*_arm64.deb` |
+| 银河麒麟 V10 / 统信 UOS（x86-64） | [deb](https://github.com/JiHeTuXing/myterm/releases) | `sudo dpkg -i ./myterm_*_amd64.deb` |
 | Windows x86-64 | [ZIP](https://github.com/JiHeTuXing/myterm/releases) | 解压后运行 `myterm.exe` |
 
 麒麟系统的安装步骤、`dpkg` 校验失败和窗口打不开的处理见 [README-build.md](README-build.md)。
@@ -66,6 +66,11 @@ SFTP 可以作为独立标签页打开，也可以停靠在终端右侧（见首
 每个压缩包都包含图形客户端 `myterm`、`LICENSE`、`README.md` 和使用文档。Release 资产页提供每个文件的 SHA-256 摘要。
 
 Linux 版本面向 glibc 2.28 及以上环境，银河麒麟 V10（glibc 2.30）和统信 UOS 可以直接安装。
+
+## v0.11.2 源码更新
+
+- Linux X11 的按键过滤改为异步。输入法失联时，当前窗口排队的按键按顺序交给本地键盘处理。
+- 启动时读取窗口管理器原子、刷新修饰键映射和请求窗口提醒使用有期限的 X11 回包。卡顿报告记录最近一次回包超时和输入法助手状态。
 
 ## v0.11.0 更新
 

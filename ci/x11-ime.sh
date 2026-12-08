@@ -6,7 +6,9 @@ if [[ ${1:-} != --inside ]]; then
     trap 'rm -rf "$work"' EXIT
     mkdir -m 700 "$work/runtime" "$work/profile"
     cc -Wall -Werror -shared -fPIC "$(dirname "$0")/slow-xim.c" -o "$work/slow-xim.so" -ldl
-    timeout 100s xvfb-run -a dbus-run-session -- env XDG_CONFIG_HOME="$work/config" \
+    limit=180
+    if [[ ${IME_CASE:-} == soak ]]; then limit=$((${SOAK_SECONDS:-600} + 90)); fi
+    timeout "$limit" xvfb-run -a dbus-run-session -- env XDG_CONFIG_HOME="$work/config" \
         XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/runtime" \
         MYTERM_HOME="$work/profile" XMODIFIERS=@im=fcitx SHELL=/bin/sh \
         bash "$0" --inside "$(realpath "$1")" "$work"
@@ -18,7 +20,13 @@ work=$3
 app_pid=
 printf 'session_encryption_prompted = true\n' >"$MYTERM_HOME/config.toml"
 printf '[[session]]\nname = "test-shell"\nprotocol = "local"\n' >"$MYTERM_HOME/sessions.toml"
-fcitx -D -s 0 --disable all --enable fcitx-classic-ui,fcitx-x11,fcitx-xim,fcitx-keyboard,fcitx-xkb,fcitx-xkbdbus,fcitx-dbus,fcitx-ipc >"$work/fcitx.log" 2>&1 &
+addons=fcitx-classic-ui,fcitx-x11,fcitx-xim,fcitx-keyboard,fcitx-xkb,fcitx-xkbdbus,fcitx-dbus,fcitx-ipc
+if [[ ${IME_CASE:-} == chinese ]]; then
+    addons+=,fcitx-pinyin
+    mkdir -p "$XDG_CONFIG_HOME/fcitx"
+    printf '[Profile]\nEnabledIMList=fcitx-keyboard-us:True,pinyin:True\n' >"$XDG_CONFIG_HOME/fcitx/profile"
+fi
+fcitx -D -s 0 --disable all --enable "$addons" >"$work/fcitx.log" 2>&1 &
 ime_pid=$!
 cleanup() {
     status=$?
@@ -62,6 +70,77 @@ type_marker() {
 }
 
 start_window -s test-shell
+if [[ ${IME_CASE:-} == chinese ]]; then
+    fcitx-remote -c
+    xdotool type --delay 45 "cat >$work/chinese"
+    xdotool key Return
+    until_ready test -f "$work/chinese"
+    fcitx-remote -s pinyin
+    fcitx-remote -o
+    active_pinyin() { [[ $(fcitx-remote) == 2 ]]; }
+    until_ready active_pinyin
+    xdotool type --delay 100 nihao
+    xdotool key space
+    sleep .3
+    xdotool key Return
+    until_ready test -s "$work/chinese"
+    printf '你好\n' | cmp - "$work/chinese"
+    pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+    echo 'PASS: pinyin composition committed the expected UTF-8 bytes'
+    exit
+fi
+if [[ ${IME_CASE:-} == soak ]]; then
+    duration=${SOAK_SECONDS:-600}
+    [[ $duration =~ ^[1-9][0-9]*$ ]]
+    helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
+    xdotool type --delay 45 "stty -icanon -echo; cat >$work/input"
+    xdotool key Return
+    until_ready test -f "$work/input"
+    : >"$work/expected"
+    python3 -c 'print("abcdefghij" * 1024, end="")' >"$work/payload"
+    fd_count() { ls "/proc/$app_pid/fd" | wc -l; }
+    threads() { awk '/^Threads:/ {print $2}' "/proc/$app_pid/status"; }
+    rss() { awk '/^VmRSS:/ {print $2}' "/proc/$app_pid/status"; }
+    sleep 2
+    fds=$(fd_count); workers=$(threads); initial_rss=$(rss)
+    start=$SECONDS; next_key=0; next_focus=30; next_paste=0; next_pause=120
+    while (( SECONDS - start < duration )); do
+        now=$((SECONDS - start))
+        xdotool mousemove --window "$window" "$((740 + now % 20))" 450
+        if (( now >= next_key )); then
+            xdotool type --delay 45 "line$now"; xdotool key Return
+            printf 'line%s\n' "$now" >>"$work/expected"
+            until_ready cmp -s "$work/expected" "$work/input"
+            next_key=$((now + 10))
+        fi
+        if (( now >= next_paste )); then
+            xclip -selection clipboard -i <"$work/payload" >/dev/null 2>&1
+            xdotool key ctrl+shift+v
+            cat "$work/payload" >>"$work/expected"
+            until_ready cmp -s "$work/expected" "$work/input"
+            xdotool key Return
+            printf '\n' >>"$work/expected"
+            until_ready cmp -s "$work/expected" "$work/input"
+            next_paste=$((now + 60))
+        fi
+        if (( now >= next_focus )); then
+            xdotool windowfocus "$(xwininfo -root | awk '/Window id:/{print $4; exit}')"
+            xdotool windowfocus --sync "$window"
+            xdotool mousemove --window "$window" 750 450 click 1
+            next_focus=$((now + 30))
+        fi
+        if (( now >= next_pause )); then
+            kill -STOP "$ime_pid"; sleep .1; kill -CONT "$ime_pid"; next_pause=$((now + 120))
+        fi
+        kill -0 "$app_pid"; kill -0 "$helper"
+        [[ -z $(find "$MYTERM_HOME" -name 'stall-*.txt' -print -quit) ]]
+        sleep 1
+    done
+    until_ready cmp -s "$work/expected" "$work/input"
+    (( $(fd_count) <= fds + 4 && $(threads) <= workers + 2 && $(rss) <= initial_rss * 110 / 100 ))
+    echo "PASS: $duration seconds of XIM soak"
+    exit
+fi
 type_marker healthy
 pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
 kill -STOP "$ime_pid"
@@ -106,9 +185,34 @@ test ! -e "$MYTERM_HOME/recover.toml"
 kill "$app_pid"
 wait "$app_pid" || true
 app_pid=
-LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
+SLOW_XIM_USEC=60000 LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
 pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
-xdotool key --repeat 24 --delay 2 Shift_L
-until_ready helper_stopped
-type_marker slow_fallback
-echo 'PASS: sustained slow helper replies fall back to working terminal input'
+xdotool type --delay 30 "cat >$work/slow_input"
+xdotool key Return
+expected=$(printf 'abcdefghij%.0s' {1..20})
+xdotool type --delay 150 "$expected"
+xdotool key Return
+xdotool key ctrl+d
+for _ in {1..450}; do [[ -s "$work/slow_input" ]] && break; sleep .1; done
+test "$(cat "$work/slow_input")" = "$expected"
+pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+kill "$app_pid"
+wait "$app_pid" || true
+app_pid=
+SLOW_XIM_USEC=600000 LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
+pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+xdotool type --delay 2 "echo abcdefghijklmnopqrstuvwx >$work/replayed"
+xdotool key Return
+until_ready test -s "$work/replayed"
+test "$(cat "$work/replayed")" = abcdefghijklmnopqrstuvwx
+helper_stopped
+kill "$app_pid"
+wait "$app_pid" || true
+app_pid=
+start_window -s test-shell
+pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+kill -KILL "$ime_pid"
+for _ in {1..30}; do helper_stopped && break; sleep .1; done
+helper_stopped
+type_marker idle_exit
+echo 'PASS: slow input, ordered timeout replay and idle server exit'

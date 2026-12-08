@@ -42,9 +42,11 @@ mod dnd;
 mod event_processor;
 pub mod ffi;
 mod ime;
+mod ime_queue;
 pub(crate) mod ime_bridge;
 mod monitor;
 mod util;
+pub use util::reply::last_reply_timeout;
 mod window;
 mod xdisplay;
 mod xsettings;
@@ -312,6 +314,7 @@ impl<T: 'static> EventLoop<T> {
             devices: Default::default(),
             randr_event_offset,
             ime_receiver,
+            pending_keys: ime_queue::KeyQueue::new(),
             ime_event_receiver: Some(PeekableReceiver::from_recv(ime_event_receiver)),
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
@@ -396,7 +399,7 @@ impl<T: 'static> EventLoop<T> {
         // X Server.
         let wt = EventProcessor::window_target(&self.event_processor.target);
         wt.x_connection().sync_with_server().map_err(|x_err| {
-            EventLoopError::Os(os_error!(OsError::XError(Arc::new(X11Error::Xlib(x_err)))))
+            EventLoopError::Os(os_error!(OsError::XError(Arc::new(x_err))))
         })?;
 
         exit
@@ -462,6 +465,7 @@ impl<T: 'static> EventLoop<T> {
             min_timeout(control_flow_timeout, timeout)
         };
 
+        timeout = min_timeout(timeout, self.event_processor.pending_keys.deadline().map(|until| until.saturating_duration_since(start)));
         self.state.x11_readiness = Readiness::EMPTY;
         if let Err(error) =
             self.event_loop.dispatch(timeout, &mut self.state).map_err(std::io::Error::from)

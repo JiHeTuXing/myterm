@@ -91,6 +91,7 @@ fn focus_and_monitor_refresh_dispatch_while_replies_are_delayed() {
                 ..
             } => {
                 assert_eq!(window.available_monitors().collect::<Vec<_>>(), monitors);
+                window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                 let _ = release.send(());
                 delivered = true;
             }

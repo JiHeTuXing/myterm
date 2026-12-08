@@ -1204,35 +1204,8 @@ fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
 /// ten seconds of a long stall would leave another thread and another pending
 /// connection behind, and Xorg has a client limit.
 ///
-/// The epoch is what stops an abandoned probe from clearing the flag of the
-/// replacement that took over while it was stuck: a probe only releases the
-/// gate if it is still the newest one. The lock is held for a few instructions,
-/// never across `connect` or the wait.
 #[cfg(target_os = "linux")]
-struct ProbeGate {
-    running: bool,
-    epoch: u64,
-    abandoned_at: u64,
-}
-#[cfg(target_os = "linux")]
-static PROBE: std::sync::Mutex<ProbeGate> = std::sync::Mutex::new(ProbeGate {
-    running: false,
-    epoch: 0,
-    abandoned_at: 0,
-});
-
-#[cfg(target_os = "linux")]
-fn probe_lock() -> std::sync::MutexGuard<'static, ProbeGate> {
-    PROBE.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-#[cfg(target_os = "linux")]
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0)
-}
+static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Try a fresh X connection and one round trip.
 ///
@@ -1243,65 +1216,23 @@ fn epoch_secs() -> u64 {
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_x_server() -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    let epoch = {
-        let mut gate = probe_lock();
-        if gate.running {
-            // The previous probe has not come back. Allow one new attempt per
-            // minute, not one every call: otherwise a ten-minute server stall
-            // accumulates sixty threads and X clients.
-            if gate.abandoned_at == 0
-                || epoch_secs().saturating_sub(gate.abandoned_at) < 60
-            {
-                return false;
-            }
-        }
-        gate.running = true;
-        gate.abandoned_at = 0;
-        gate.epoch = gate.epoch.wrapping_add(1);
-        gate.epoch
-    };
+    if PROBE_RUNNING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("myterm-x-probe".into())
         .spawn(move || {
-            // The gate is released even if the probe panics. Leaving it set
-            // would make every later probe answer "did not answer" without
-            // trying, which reads as a permanent server-wide stall. Only the
-            // newest probe may release it: a thread abandoned inside `connect`
-            // can return minutes later, after a replacement has started.
             let result = std::panic::catch_unwind(|| probe_x_server_inner(&display))
                 .unwrap_or(false);
-            {
-                let mut gate = probe_lock();
-                if gate.epoch == epoch {
-                    gate.running = false;
-                    gate.abandoned_at = 0;
-                }
-            }
+            PROBE_RUNNING.store(false, Ordering::Release);
             let _ = tx.send(result);
         });
     if spawned.is_err() {
-        let mut gate = probe_lock();
-        if gate.epoch == epoch {
-            gate.running = false;
-            gate.abandoned_at = 0;
-        }
+        PROBE_RUNNING.store(false, Ordering::Release);
         return false;
     }
-    // A timed-out probe leaves its thread inside `connect`. Leave the gate
-    // closed so the next call does not spawn another immediately; the
-    // abandoned thread releases it when it returns, or the next call may take
-    // over after the minute.
-    match rx.recv_timeout(PROBE_LIMIT) {
-        Ok(result) => result,
-        Err(_) => {
-            let mut gate = probe_lock();
-            if gate.epoch == epoch {
-                gate.abandoned_at = epoch_secs();
-            }
-            false
-        }
-    }
+    rx.recv_timeout(PROBE_LIMIT).unwrap_or(false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1597,6 +1528,8 @@ fn write_report_with(
     for (label, value) in startup_facts() {
         let _ = writeln!(file, "{label}: {value}");
     }
+    #[cfg(target_os = "linux")]
+    let _ = writeln!(file, "last bounded X11 reply timeout (seq, type, wait): {:?}", winit::platform::x11::last_reply_timeout());
     match our_x_socket_fds() {
         fds if fds.is_empty() => {
             let _ = writeln!(file, "no X socket fd could be identified");
@@ -1611,12 +1544,37 @@ fn write_report_with(
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|_| format!("socket:[?]"));
                 let _ = writeln!(file, "fd {fd}  peer {peer}  {local}");
+                #[cfg(target_os = "linux")]
+                if let Some(inode) = local.strip_prefix("socket:[").and_then(|value| value.strip_suffix(']')) {
+                    use std::io::Read;
+                    let mut rows = String::new();
+                    if let Ok(sockets) = std::fs::File::open("/proc/net/unix") {
+                        let _ = sockets.take(1024 * 1024).read_to_string(&mut rows);
+                        if let Some(row) = rows.lines().find(|row| row.split_whitespace().nth(6) == Some(inode)) {
+                            let _ = writeln!(file, "unix: {row}");
+                        }
+                    }
+                }
             }
         }
     }
 
     // The input method is the other process the UI thread can wait on forever.
     let _ = writeln!(file, "\n== input method ==");
+    #[cfg(target_os = "linux")]
+    {
+        let helper = run_bounded("pgrep", &["-P", &pid.to_string(), "-f", "--", "--xim-helper"], Duration::from_secs(2));
+        if let Some(helper) = helper.ok().and_then(|out| out.trim().parse::<u32>().ok()) {
+            let _ = writeln!(file, "xim helper pid {helper}");
+            for field in ["syscall", "wchan", "status"] {
+                if let Ok(text) = std::fs::read_to_string(format!("/proc/{helper}/{field}")) {
+                    let _ = writeln!(file, "helper {field}: {text}");
+                }
+            }
+        } else {
+            let _ = writeln!(file, "xim helper: unavailable");
+        }
+    }
     for name in ["fcitx", "fcitx5", "sogouImeService", "ibus-daemon"] {
         match process_state(name) {
             Some(state) => {

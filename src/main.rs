@@ -16,7 +16,11 @@ fn main() -> eframe::Result {
     env_logger::init();
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--xim-helper") {
-        std::process::exit(if winit::platform::x11::run_xim_helper().is_ok() { 0 } else { 1 });
+        if let Err(error) = winit::platform::x11::run_xim_helper() {
+            eprintln!("[myterm] XIM helper exited: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let cli = Args::parse();
     if let Some(profile) = cli.profile() {

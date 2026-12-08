@@ -2,12 +2,25 @@
 
 use core::ops::Index;
 
+macro_rules! atom_name {
+    ($name:ident) => { stringify!($name).as_bytes() };
+    ($name:ident : $lit:literal) => { $lit };
+}
+
 macro_rules! atom_manager {
     ($($name:ident $(:$lit:literal)?),*) => {
-        x11rb::atom_manager! {
-            /// The atoms used by `winit`
-            pub Atoms: AtomsCookie {
-                $($name $(:$lit)?,)*
+        #[derive(Debug)]
+        #[allow(non_snake_case)]
+        pub struct Atoms { $(pub $name: x11rb::protocol::xproto::Atom,)* }
+
+        impl Atoms {
+            pub fn load(conn: &x11rb::xcb_ffi::XCBConnection, until: std::time::Instant)
+                -> Result<Self, x11rb::errors::ReplyError>
+            {
+                use x11rb::protocol::xproto::ConnectionExt;
+                let cookies = [$(conn.intern_atom(false, atom_name!($name $(:$lit)?))?,)*];
+                let mut values = cookies.into_iter();
+                Ok(Self { $($name: super::util::reply::receive(conn, values.next().unwrap(), until)?.atom,)* })
             }
         }
 

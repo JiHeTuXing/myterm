@@ -1,16 +1,6 @@
 use std::collections::HashSet;
-use std::slice;
-
-use x11_dl::xlib::{KeyCode as XKeyCode, XModifierKeymap};
-
-// Offsets within XModifierKeymap to each set of keycodes.
-// We are only interested in Shift, Control, Alt, and Logo.
-//
-// There are 8 sets total. The order of keycode sets is:
-//     Shift, Lock, Control, Mod1 (Alt), Mod2, Mod3, Mod4 (Logo), Mod5
-//
-// https://tronche.com/gui/x/xlib/input/XSetModifierMapping.html
-const NUM_MODS: usize = 8;
+use x11_dl::xlib::KeyCode as XKeyCode;
+use x11rb::protocol::xproto::ConnectionExt;
 
 /// Track which keys are modifiers, so we can properly replay them when they were filtered.
 #[derive(Debug, Default)]
@@ -29,28 +19,10 @@ impl ModifierKeymap {
     }
 
     pub fn reload_from_x_connection(&mut self, xconn: &super::XConnection) {
-        unsafe {
-            let keymap = (xconn.xlib.XGetModifierMapping)(xconn.display);
-
-            if keymap.is_null() {
-                return;
-            }
-
-            self.reset_from_x_keymap(&*keymap);
-
-            (xconn.xlib.XFreeModifiermap)(keymap);
-        }
-    }
-
-    fn reset_from_x_keymap(&mut self, keymap: &XModifierKeymap) {
-        let keys_per_mod = keymap.max_keypermod as usize;
-
-        let keys = unsafe {
-            slice::from_raw_parts(keymap.modifiermap as *const _, keys_per_mod * NUM_MODS)
-        };
-        self.modifiers.clear();
-        for key in keys {
-            self.modifiers.insert(*key);
+        let conn = xconn.xcb_connection();
+        let Ok(cookie) = conn.get_modifier_mapping() else { return };
+        if let Ok(mapping) = super::reply::receive(conn, cookie, super::reply::deadline()) {
+            self.modifiers = mapping.keycodes.into_iter().filter(|code| *code != 0).collect();
         }
     }
 }

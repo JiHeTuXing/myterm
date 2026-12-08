@@ -1,7 +1,7 @@
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libc::c_void;
@@ -12,13 +12,27 @@ use x11rb::errors::ReplyError;
 use x11rb::x11_utils::TryParse;
 use x11rb::xcb_ffi::XCBConnection;
 
-type PollReply = unsafe extern "C" fn(*mut c_void, u64, *mut *mut u8, *mut *mut u8) -> libc::c_int;
+static LAST_TIMEOUT: Mutex<Option<(u64, &'static str, Duration)>> = Mutex::new(None);
+
+pub fn last_reply_timeout() -> Option<(u64, &'static str, Duration)> {
+    LAST_TIMEOUT.try_lock().ok().and_then(|value| *value)
+}
+
+type Poll64 = unsafe extern "C" fn(*mut c_void, u64, *mut *mut u8, *mut *mut u8) -> libc::c_int;
+
+type Poll32 = unsafe extern "C" fn(*mut c_void, u32, *mut *mut u8, *mut *mut u8) -> libc::c_int;
+#[derive(Clone, Copy)]
+enum PollReply { Wide(Poll64), Narrow(Poll32) }
 
 fn poll_reply() -> io::Result<PollReply> {
     static API: OnceLock<Option<(Library, PollReply)>> = OnceLock::new();
     API.get_or_init(|| unsafe {
         let library = Library::new("libxcb.so.1").ok()?;
-        let poll = *library.get::<PollReply>(b"xcb_poll_for_reply64\0").ok()?;
+        let poll = if let Ok(symbol) = library.get::<Poll64>(b"xcb_poll_for_reply64\0") {
+            PollReply::Wide(*symbol)
+        } else {
+            PollReply::Narrow(*library.get::<Poll32>(b"xcb_poll_for_reply\0").ok()?)
+        };
         Some((library, poll))
     })
     .as_ref()
@@ -43,22 +57,28 @@ pub(crate) fn receive<Reply: TryParse>(
     until: Instant,
 ) -> Result<Reply, ReplyError> {
     let sequence = cookie.sequence_number();
+    let start = Instant::now();
+    let timed_out = || {
+        if let Ok(mut last) = LAST_TIMEOUT.try_lock() {
+            *last = Some((sequence, std::any::type_name::<Reply>(), start.elapsed()));
+        }
+        ReplyError::from(io::Error::from(io::ErrorKind::TimedOut))
+    };
     let result = (|| {
         let poll = poll_reply()?;
         if Instant::now() >= until {
-            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            return Err(timed_out());
         }
         connection.flush()?;
         loop {
             let mut data = ptr::null_mut();
             let mut error = ptr::null_mut();
             if unsafe {
-                poll(
-                    connection.get_raw_xcb_connection().cast(),
-                    sequence,
-                    &mut data,
-                    &mut error,
-                )
+                let raw = connection.get_raw_xcb_connection().cast();
+                match poll {
+                    PollReply::Wide(f) => f(raw, sequence, &mut data, &mut error),
+                    PollReply::Narrow(f) => f(raw, sequence as u32, &mut data, &mut error),
+                }
             } != 0
             {
                 let data = Allocation(data);
@@ -80,7 +100,7 @@ pub(crate) fn receive<Reply: TryParse>(
             }
             let remaining = until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                return Err(timed_out());
             }
             let mut descriptor = libc::pollfd {
                 fd: connection.as_raw_fd(),
