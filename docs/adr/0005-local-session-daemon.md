@@ -110,6 +110,7 @@ UI 启动本地 pane
 | daemon 被 SIGKILL | PTY master 关闭，shell 收到挂断并退出 |
 | 普通窗口关闭 | `on_exit` 发送 CLOSE；会话结束 |
 | attach 期间关闭视图 | 新建会话发 `CLOSE_UNUSED`；已被新视图接管的会话继续运行 |
+| 回放无法送达 | 本次 attach 创建的新会话发 `CLOSE_UNUSED`；复用会话只断开连接 |
 
 ## Test matrix
 
