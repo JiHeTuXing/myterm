@@ -1,7 +1,7 @@
 use super::ime_bridge::{Key, KeyDecision, Message};
 use std::time::Instant;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::slice;
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,10 @@ pub const MAX_MOD_REPLAY_LEN: usize = 32;
 /// The X11 documentation states: "Keycodes lie in the inclusive range `[8, 255]`".
 const KEYCODE_OFFSET: u8 = 8;
 
+/// A pause this long between queued raw keys is treated as the boundary
+/// between a dying composition's preedit and the user's fallback typing.
+const FALLBACK_GAP_MS: xlib::Time = 200;
+
 pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
@@ -74,6 +78,11 @@ pub struct EventProcessor {
     pub xfiltered_modifiers: VecDeque<u8>,
     pub xmodmap: util::ModifierKeymap,
     pub is_composing: bool,
+    /// Forwarded presses whose release arrived are ordinary keys. A release
+    /// with no forwarded press means the input method consumed the press into
+    /// a composition, which is what makes the fallback gap rule safe.
+    pub(super) forwarded_pressed: HashSet<u8>,
+    pub(super) consumed_press_seen: bool,
 }
 
 impl EventProcessor {
@@ -176,6 +185,24 @@ impl EventProcessor {
                 callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Preedit(String::new(), None)) });
                 callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Disabled) });
             }
+            // A composition leaves its keys queued. There is a pause before
+            // the user starts typing what they mean for the shell, so split
+            // at the largest gap in the queue: keys before it were preedit,
+            // keys after it are fallback typing. Only do this when a press
+            // was consumed (its release was forwarded without the press):
+            // otherwise an ordinary pause must not discard typed commands.
+            let snapshot = self.pending_keys.snapshot();
+            let mut split = 0;
+            let mut largest = 0;
+            for index in 1..snapshot.len() {
+                let gap = snapshot[index].time().saturating_sub(snapshot[index - 1].time());
+                if gap > largest { largest = gap; split = index; }
+            }
+            if self.consumed_press_seen && largest >= FALLBACK_GAP_MS {
+                self.pending_keys.discard_front(split);
+            }
+            self.consumed_press_seen = false;
+            self.forwarded_pressed.clear();
             for key in self.pending_keys.drain() { self.dispatch_key(key, &mut callback); }
         }
     }
@@ -200,6 +227,11 @@ impl EventProcessor {
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Forward(key) => {
+                    if key.state() == ElementState::Pressed {
+                        self.forwarded_pressed.insert(key.keycode());
+                    } else if !self.forwarded_pressed.remove(&key.keycode()) {
+                        self.consumed_press_seen = true;
+                    }
                     if self.active_window == Some(window as u32) {
                         let display = Self::window_target(&self.target).xconn.display;
                         self.xinput_key_input(&mut key.event(display), key.state(), &mut callback);
@@ -208,6 +240,8 @@ impl EventProcessor {
                 },
                 ImeEvent::Commit(text) if self.active_window == Some(window as u32) => {
                     self.is_composing = false;
+                    self.forwarded_pressed.clear();
+                    self.consumed_press_seen = false;
                     callback(&self.target, Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Preedit(String::new(), None)) });
                     WindowEvent::Ime(Ime::Commit(text))
                 },
@@ -221,11 +255,17 @@ impl EventProcessor {
                 },
                 ImeEvent::End => {
                     self.is_composing = false;
+                    self.forwarded_pressed.clear();
+                    self.consumed_press_seen = false;
                     // Issue empty preedit on `Done`.
                     WindowEvent::Ime(Ime::Preedit(String::new(), None))
                 },
                 ImeEvent::Disabled => {
-                    if self.active_window == Some(window as u32) { self.is_composing = false; }
+                    if self.active_window == Some(window as u32) {
+                        self.is_composing = false;
+                        self.forwarded_pressed.clear();
+                        self.consumed_press_seen = false;
+                    }
                     WindowEvent::Ime(Ime::Disabled)
                 },
                 _ => return,
@@ -914,6 +954,8 @@ impl EventProcessor {
             self.is_composing = false;
             self.xfiltered_modifiers.clear();
             self.pending_keys.lose_focus();
+            self.forwarded_pressed.clear();
+            self.consumed_press_seen = false;
         }
 
         // In the event that the window's been destroyed without being dropped first, we
@@ -1352,6 +1394,8 @@ impl EventProcessor {
         self.active_window = Some(window);
         self.is_composing = false;
         self.xfiltered_modifiers.clear();
+        self.forwarded_pressed.clear();
+        self.consumed_press_seen = false;
         if let Some(ime) = wt.ime.as_ref() {
             ime.borrow_mut().focus(xev.event, true, self.pending_keys.focus_epoch());
         }
@@ -1415,6 +1459,8 @@ impl EventProcessor {
             self.pending_keys.lose_focus();
             self.is_composing = false;
             self.xfiltered_modifiers.clear();
+            self.forwarded_pressed.clear();
+            self.consumed_press_seen = false;
             if let Some(ime) = wt.ime.as_ref() {
                 ime.borrow_mut().focus(xev.event, false, self.pending_keys.focus_epoch());
             }

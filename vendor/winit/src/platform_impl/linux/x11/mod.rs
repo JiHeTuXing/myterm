@@ -327,6 +327,8 @@ impl<T: 'static> EventLoop<T> {
             active_window: None,
             modifiers: Default::default(),
             is_composing: false,
+            forwarded_pressed: HashSet::new(),
+            consumed_press_seen: false,
         };
 
         // Register for device hotplug events

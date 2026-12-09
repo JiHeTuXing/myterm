@@ -86,6 +86,8 @@ impl From<&XKeyEvent> for Key {
 impl Key {
     pub(super) fn keycode(self) -> u8 { self.code as u8 }
 
+    pub(super) fn time(self) -> xlib::Time { self.time }
+
     pub(super) fn event(self, display: *mut Display) -> XKeyEvent {
         XKeyEvent {
             type_: if self.pressed {

@@ -74,6 +74,17 @@ fn await_server_extends_a_key_deadline_but_keeps_it_finite() {
 }
 
 #[test]
+fn fallback_can_drop_the_queued_composition_prefix() {
+    let mut queue = KeyQueue::new();
+    queue.push(1);
+    queue.push(2);
+    queue.push(3);
+    queue.discard_front(2);
+    assert_eq!(queue.snapshot(), vec![3]);
+    assert!(queue.drain().into_iter().eq([3]));
+}
+
+#[test]
 fn backlog_can_delay_but_not_disable_a_reply_timeout() {
     let mut queue = KeyQueue::new();
     let now = Instant::now();

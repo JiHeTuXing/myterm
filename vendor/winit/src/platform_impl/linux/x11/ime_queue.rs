@@ -32,6 +32,16 @@ impl<T: Copy> KeyQueue<T> {
         self.keys.is_empty()
     }
 
+    pub fn snapshot(&self) -> Vec<T> {
+        self.keys.iter().map(|(_, key)| *key).collect()
+    }
+
+    pub fn discard_front(&mut self, count: usize) {
+        for _ in 0..count.min(self.keys.len()) {
+            self.keys.pop_front();
+        }
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
