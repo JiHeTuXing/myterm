@@ -451,19 +451,39 @@ pub struct Output {
 // Input plumbing
 // ---------------------------------------------------------------------------
 
-fn send(backend: &Arc<Mutex<Option<Backend>>>, bytes: Vec<u8>) {
+/// Input accepted before an asynchronous local backend is installed.
+const MAX_PENDING_INPUT: usize = 8 * 1024 * 1024;
+
+fn send(backend: &Arc<Mutex<Option<Backend>>>, pending: &Arc<Mutex<Vec<u8>>>, bytes: Vec<u8>) {
     if bytes.is_empty() {
         return;
     }
-    if let Some(b) = backend.lock().unwrap().as_ref() {
+    // Keep the backend lock while appending: the installer takes the same
+    // order (backend, then pending). If the lock were dropped here, input
+    // could slip in after the installer flushed and before it stored the
+    // backend, and then wait forever for another attach.
+    let slot = backend.lock().unwrap();
+    if let Some(b) = slot.as_ref() {
         b.send(bytes);
+        return;
     }
+    let mut pending = pending.lock().unwrap();
+    if pending.len().saturating_add(bytes.len()) > MAX_PENDING_INPUT {
+        log::warn!("terminal input is waiting for a backend; dropping the excess");
+        return;
+    }
+    pending.extend_from_slice(&bytes);
 }
 
 /// Scroll back to the live prompt, then write.
-fn type_into(emu: &Arc<Mutex<Emulator>>, backend: &Arc<Mutex<Option<Backend>>>, bytes: Vec<u8>) {
+fn type_into(
+    emu: &Arc<Mutex<Emulator>>,
+    backend: &Arc<Mutex<Option<Backend>>>,
+    pending: &Arc<Mutex<Vec<u8>>>,
+    bytes: Vec<u8>,
+) {
     emu.lock().unwrap().scroll_to_bottom();
-    send(backend, bytes);
+    send(backend, pending, bytes);
 }
 
 /// Handle a key that the suggestion list owns, when it is open.
@@ -1373,6 +1393,7 @@ pub fn show(
     ui: &mut Ui,
     emu: &Arc<Mutex<Emulator>>,
     backend: &Arc<Mutex<Option<Backend>>>,
+    pending: &Arc<Mutex<Vec<u8>>>,
     st: &mut State,
     style: &Style<'_>,
     notice: Option<&Notice>,
@@ -1537,7 +1558,7 @@ pub fn show(
     // for two seconds.
     if let Some(text) = st.poll_clipboard() {
         st.note_paste();
-        type_into(emu, backend, InputEncoder(term_state).paste(&text));
+        type_into(emu, backend, pending, InputEncoder(term_state).paste(&text));
     }
 
     // ---- pointer --------------------------------------------------------
@@ -1588,6 +1609,7 @@ pub fn show(
                     st.last_cell = Some(cell);
                     type_report(
                         backend,
+                        pending,
                         &term_state,
                         MouseReport::Press { button: MOUSE_LEFT },
                         cell,
@@ -1614,6 +1636,7 @@ pub fn show(
                         st.last_cell = Some(cell);
                         type_report(
                             backend,
+                            pending,
                             &term_state,
                             MouseReport::Press { button },
                             cell,
@@ -1632,6 +1655,7 @@ pub fn show(
                     st.last_cell = Some(cell);
                     type_report(
                         backend,
+                        pending,
                         &term_state,
                         MouseReport::Drag { button },
                         cell,
@@ -1648,7 +1672,14 @@ pub fn show(
         let mods = mods_of(&modifiers);
         if let Some(button) = st.reported_button.take() {
             if let Some(cell) = st.last_cell.take() {
-                type_report(backend, &term_state, MouseReport::Release, cell, mods);
+                type_report(
+                    backend,
+                    pending,
+                    &term_state,
+                    MouseReport::Release,
+                    cell,
+                    mods,
+                );
                 let _ = button;
             }
         } else if let Some(sel) = st.selection.take() {
@@ -1725,6 +1756,7 @@ pub fn show(
                         for _ in 0..lines.unsigned_abs().min(16) {
                             type_report(
                                 backend,
+                                pending,
                                 &term_state,
                                 MouseReport::Press { button },
                                 cell,
@@ -1750,6 +1782,7 @@ pub fn show(
             ui,
             emu,
             backend,
+            pending,
             st,
             term_state,
             &mut out,
@@ -1827,7 +1860,7 @@ pub fn show(
         st.pick_moved = false;
         bytes.extend_from_slice(line.as_bytes());
         st.line.push_str(&line);
-        type_into(emu, backend, bytes.clone());
+        type_into(emu, backend, pending, bytes.clone());
         if style.report_input {
             out.typed = bytes;
         }
@@ -2416,13 +2449,14 @@ fn scrollbar(
 
 fn type_report(
     backend: &Arc<Mutex<Option<Backend>>>,
+    pending: &Arc<Mutex<Vec<u8>>>,
     state: &TermState,
     report: MouseReport,
     (row, col): (u16, u16),
     mods: Mods,
 ) {
     if let Some(bytes) = encode_mouse(*state, report, row, col, mods) {
-        send(backend, bytes);
+        send(backend, pending, bytes);
     }
 }
 
@@ -2434,6 +2468,7 @@ fn keyboard(
     ui: &mut Ui,
     emu: &Arc<Mutex<Emulator>>,
     backend: &Arc<Mutex<Option<Backend>>>,
+    pending: &Arc<Mutex<Vec<u8>>>,
     st: &mut State,
     state: TermState,
     out: &mut Output,
@@ -2451,7 +2486,7 @@ fn keyboard(
     let bytes = keyboard_events(&mut events, emu, st, state, out, held);
     ui.input_mut(|i| i.events = events);
     if !bytes.is_empty() {
-        type_into(emu, backend, bytes.clone());
+        type_into(emu, backend, pending, bytes.clone());
         if broadcast {
             out.typed = bytes;
         }
@@ -3624,6 +3659,7 @@ mod tests {
         events: Vec<egui::Event>,
         other_focus: bool,
     ) -> egui::FullOutput {
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         let font = FontId::monospace(16.0);
         let style = Style {
@@ -3648,7 +3684,7 @@ mod tests {
                 if other_focus {
                     ui.memory_mut(|mem| mem.request_focus(egui::Id::new("other-input")));
                 }
-                show(ui, emu, backend, st, &style, None);
+                show(ui, emu, backend, &pending, st, &style, None);
             },
         );
         output.textures_delta.clear();
@@ -3961,6 +3997,7 @@ mod tests {
     fn the_cursor_block_holds_the_text_it_sits_on() {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
         let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         // Ascenders, descenders and the underscore: the tallest and the lowest
         // ink a row of text can carry, so the row is measured over all of it.
@@ -3987,7 +4024,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+                let _ = show(ui, &emu, &backend, &pending, &mut st, &style, None);
             },
         );
         // There is no renderer here to apply the font texture to.
@@ -4061,6 +4098,7 @@ mod tests {
     fn every_glyph_lands_on_a_cell_column() {
         let emu = Arc::new(Mutex::new(Emulator::new(3, 60, 0)));
         let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         let cell = Vec2::new(8.0, 16.0);
         let font = FontId::monospace(14.0);
@@ -4091,7 +4129,7 @@ mod tests {
         };
         let mut st = State::default();
         let mut output = ctx.run_ui(raw, |ui| {
-            let _ = show(ui, &emu, &backend, &mut st, &style, None);
+            let _ = show(ui, &emu, &backend, &pending, &mut st, &style, None);
         });
         // There is no renderer here to apply the font texture to.
         output.textures_delta.clear();
@@ -4127,6 +4165,7 @@ mod tests {
     fn a_click_on_the_menu_leaves_the_selection_alone() {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
         let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         let font = FontId::monospace(12.0);
         let grid = pinned_grid(&font, Vec2::new(8.0, 16.0));
@@ -4172,7 +4211,7 @@ mod tests {
             };
             let mut popup_id = None;
             let mut output = ctx.run_ui(raw.clone(), |ui| {
-                let (_, response) = show(ui, &emu, &backend, &mut st, &style, None);
+                let (_, response) = show(ui, &emu, &backend, &pending, &mut st, &style, None);
                 popup_id = Some(egui::Popup::default_response_id(&response));
             });
             output.textures_delta.clear();
@@ -4181,7 +4220,7 @@ mod tests {
                 if menu_open {
                     egui::Popup::open_id(ui.ctx(), popup_id.unwrap());
                 }
-                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+                let _ = show(ui, &emu, &backend, &pending, &mut st, &style, None);
             });
             // There is no renderer here to apply the font texture to.
             output.textures_delta.clear();
@@ -4225,6 +4264,7 @@ mod tests {
     fn frames(notice: Option<&Notice>, passes: Vec<Vec<egui::Event>>) -> Drawn {
         let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
         let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         let cell = Vec2::new(8.0, 16.0);
         let font = FontId::monospace(14.0);
@@ -4251,7 +4291,7 @@ mod tests {
             };
             let mut out = Output::default();
             let mut output = ctx.run_ui(raw, |ui| {
-                out = show(ui, &emu, &backend, &mut st, &style, notice).0;
+                out = show(ui, &emu, &backend, &pending, &mut st, &style, notice).0;
             });
             // There is no renderer here to apply the font texture to.
             output.textures_delta.clear();
@@ -4562,6 +4602,7 @@ mod tests {
     fn a_bar_is_painted_inside_the_row_it_is_on() {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 20, 0)));
         let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let palette = Palette::default();
         let shade = '\u{2591}';
         let eighth = '\u{2581}';
@@ -4598,7 +4639,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = show(ui, &emu, &backend, &mut st, &style, None);
+                let _ = show(ui, &emu, &backend, &pending, &mut st, &style, None);
             },
         );
         // There is no renderer here to apply the font texture to.

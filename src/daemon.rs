@@ -47,6 +47,10 @@ const CLIENT_INPUT: u8 = 2;
 const CLIENT_RESIZE: u8 = 3;
 const CLIENT_DETACH: u8 = 4;
 const CLIENT_CLOSE: u8 = 5;
+/// Close a freshly created session only if no other view attached in the
+/// meantime. A stale attach worker uses this instead of `CLIENT_CLOSE`, so it
+/// cannot kill a shell a newer view has already taken over.
+const CLIENT_CLOSE_UNUSED: u8 = 6;
 
 const SERVER_REPLAY: u8 = 1;
 const SERVER_OUTPUT: u8 = 2;
@@ -277,6 +281,18 @@ impl Session {
         state.subscribers.retain(|sub| sub.token != token);
         if state.subscribers.is_empty() {
             state.detached_at = Some(Instant::now());
+        }
+    }
+
+    /// Drop one subscriber and report whether nobody else is attached.
+    fn detach_and_is_unused(&self, token: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.subscribers.retain(|sub| sub.token != token);
+        if state.subscribers.is_empty() {
+            state.detached_at = Some(Instant::now());
+            true
+        } else {
+            false
         }
     }
 
@@ -686,6 +702,37 @@ fn reap_sessions(sessions: &Mutex<HashMap<String, Arc<Session>>>, pending: &Atom
     }
 }
 
+/// Close a session that a stale attach worker created for a pane that no
+/// longer exists, unless another view has taken it over.
+///
+/// `pending` covers a client between `get_or_create` and `subscribe`; the
+/// subscriber list covers one that already attached. A client that arrives
+/// after the map removal creates a fresh session instead of inheriting this
+/// one, so closing the shell here cannot strand it.
+fn discard_session(shared: &Shared, id: &str, session: &Arc<Session>, token: u64) {
+    if shared.pending.load(Ordering::SeqCst) != 0 {
+        session.unsubscribe(token);
+        return;
+    }
+    let mut map = shared.sessions.lock().unwrap();
+    if shared.pending.load(Ordering::SeqCst) != 0 {
+        drop(map);
+        session.unsubscribe(token);
+        return;
+    }
+    if !session.detach_and_is_unused(token) {
+        return;
+    }
+    if map
+        .get(id)
+        .is_some_and(|current| Arc::ptr_eq(current, session))
+    {
+        map.remove(id);
+        drop(map);
+        session.close();
+    }
+}
+
 fn handle_client(stream: UnixStream, shared: Arc<Shared>) {
     let _client = ClientGuard(shared.clients.clone());
     if !same_user(&stream) {
@@ -799,6 +846,10 @@ fn handle_client_inner(stream: UnixStream, shared: &Shared) -> io::Result<()> {
             }
             Ok((CLIENT_CLOSE, _)) => {
                 session.close();
+                break;
+            }
+            Ok((CLIENT_CLOSE_UNUSED, _)) => {
+                discard_session(shared, &attach.id, &session, token);
                 break;
             }
             Ok((CLIENT_DETACH, _)) | Ok((CLIENT_ATTACH, _)) => break,
@@ -1013,7 +1064,9 @@ impl DaemonHandle {
             .name("mytermd-input".into())
             .spawn(move || {
                 for (kind, payload) in rx {
-                    let closing = kind == CLIENT_CLOSE || kind == CLIENT_DETACH;
+                    let closing = kind == CLIENT_CLOSE
+                        || kind == CLIENT_CLOSE_UNUSED
+                        || kind == CLIENT_DETACH;
                     let charged = if kind == CLIENT_INPUT {
                         payload.len()
                     } else {
@@ -1116,6 +1169,15 @@ impl DaemonHandle {
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             let _ = self.tx.send((CLIENT_CLOSE, Vec::new()));
+        }
+    }
+
+    /// Close the session this handle created unless another view attached to
+    /// it while the pane was going away. An attach that already reused the
+    /// session is left running.
+    pub fn discard(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.tx.send((CLIENT_CLOSE_UNUSED, Vec::new()));
         }
     }
 

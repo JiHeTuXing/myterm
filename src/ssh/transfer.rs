@@ -837,12 +837,23 @@ async fn pull_tree(
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        // A link can point at the directory being walked, or at `/`. The server
-        // decides both `path` and `kind` here, so following links is the one
-        // choice that cannot be made loop-safe.
+        // A link can point at the directory being walked, or at `/`, so a
+        // directory link is skipped: following it is the one choice that
+        // cannot be made loop-safe. A link to a file is copied through the
+        // link path, which the server resolves to the target's contents.
         if entry.kind == sftp::Kind::Symlink {
-            skipped_links += 1;
-            continue;
+            match sftp::stat_target(sftp, &entry.path).await {
+                Ok(target) if target.kind == sftp::Kind::Directory => {
+                    skipped_links += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("skipping unreadable symbolic link {}: {err:#}", entry.path);
+                    skipped_links += 1;
+                    continue;
+                }
+            }
         }
         let target =
             crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&entry.name)));
@@ -863,7 +874,7 @@ async fn pull_tree(
     }
     if skipped_links != 0 {
         log::warn!(
-            "skipped {skipped_links} symbolic link(s) while copying {remote}; following them is not loop-safe"
+            "skipped {skipped_links} symbolic link(s) to directories or unreadable links while copying {remote}; following directory links is not loop-safe"
         );
     }
     Ok(())

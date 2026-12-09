@@ -186,6 +186,19 @@ pub async fn stat(sftp: &SftpSession, path: &str) -> Result<Stat> {
     Ok(stat_from_meta(meta))
 }
 
+/// STAT a path, following a symbolic link to its target.
+///
+/// Recursive downloads use this to tell a link to a file (whose contents can
+/// be copied through the link) from a link to a directory (which could loop
+/// back into the tree being walked).
+pub async fn stat_target(sftp: &SftpSession, path: &str) -> Result<Stat> {
+    let meta = sftp
+        .metadata(path)
+        .await
+        .with_context(|| format!("stat {path}"))?;
+    Ok(stat_from_meta(meta))
+}
+
 /// LSTAT with the distinction between "absent" and "could not ask".
 ///
 /// An upload must not treat a permission error or an unsupported LSTAT as a

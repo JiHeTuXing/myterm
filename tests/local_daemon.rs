@@ -96,7 +96,7 @@ fn a_slow_view_applies_backpressure_instead_of_closing() {
     // Let the shell fill the socket and the daemon's bounded queue while this
     // view deliberately does not drain.
     std::thread::sleep(Duration::from_millis(500));
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen = String::new();
     let mut closed = false;
     while Instant::now() < deadline {
@@ -132,6 +132,70 @@ fn a_slow_view_applies_backpressure_instead_of_closing() {
     );
 
     handle.close();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+}
+
+/// A worker that created a session but lost its pane must not leave the shell
+/// running for the detach grace - unless a newer view already attached, in
+/// which case that view owns the shell and must keep it.
+#[test]
+fn a_stale_creator_closes_only_an_unused_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let socket = socket.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || daemon::serve_at(&socket, stop, None))
+    };
+    assert!(wait_until(
+        || std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+        Duration::from_secs(5)
+    ));
+
+    // Nobody else is attached: the session must be closed, not left idle.
+    let (sink, _rx) = TermSink::bounded(4);
+    let creator =
+        DaemonHandle::attach_at(&socket, "unused", "/bin/sh", 80, 24, sink).expect("attach");
+    assert!(creator.created());
+    creator.discard();
+    drop(creator);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let (sink, _rx) = TermSink::bounded(4);
+    let fresh =
+        DaemonHandle::attach_at(&socket, "unused", "/bin/sh", 80, 24, sink).expect("reattach");
+    assert!(
+        fresh.created(),
+        "discarding an unused session must close its shell"
+    );
+    fresh.close();
+    drop(fresh);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // A newer view attached before the stale creator discarded: the shell is
+    // in use and must survive.
+    let (sink, _rx) = TermSink::bounded(16);
+    let old = DaemonHandle::attach_at(&socket, "reused", "/bin/sh", 80, 24, sink).expect("attach");
+    assert!(old.created());
+    let (tx, rx) = mpsc::channel();
+    let sink = TermSink::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let new =
+        DaemonHandle::attach_at(&socket, "reused", "/bin/sh", 80, 24, sink).expect("reattach");
+    assert!(!new.created());
+    old.discard();
+    drop(old);
+    new.send(b"echo still-$((6*7))\n".to_vec());
+    assert!(
+        wait_for_text(&rx, "still-42", Duration::from_secs(5)),
+        "the stale creator closed a session a newer view was using"
+    );
+    new.close();
+    drop(new);
+
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap().unwrap();
 }

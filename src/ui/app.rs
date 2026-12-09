@@ -114,6 +114,10 @@ pub struct Pane {
     startup_script_owed: Arc<std::sync::atomic::AtomicBool>,
     pub emu: Arc<Mutex<Emulator>>,
     pub backend: Arc<Mutex<Option<Backend>>>,
+    /// Input typed before an asynchronous local backend finished attaching.
+    /// The terminal widget appends here while `backend` is None; install
+    /// flushes it into the new shell.
+    pending_input: Arc<Mutex<Vec<u8>>>,
     pub status: Arc<Mutex<Status>>,
     pub view: term_widget::State,
     /// Shell output waiting for the UI to feed the emulator. Bounded: a
@@ -187,6 +191,7 @@ impl Pane {
             )),
             emu: Arc::new(Mutex::new(emu)),
             backend: Arc::new(Mutex::new(None)),
+            pending_input: Arc::new(Mutex::new(Vec::new())),
             status: Arc::new(Mutex::new(Status::Connecting)),
             view,
             term_rx: None,
@@ -704,6 +709,7 @@ impl std::ops::DerefMut for Tab {
 #[derive(Clone)]
 struct PaneHandles {
     backend: Arc<Mutex<Option<Backend>>>,
+    pending_input: Arc<Mutex<Vec<u8>>>,
     status: Arc<Mutex<Status>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -724,9 +730,23 @@ impl PaneHandles {
 fn abandon_backend(backend: Backend) {
     match backend {
         #[cfg(unix)]
-        Backend::Daemon(handle) => handle.detach(),
+        Backend::Daemon(handle) => {
+            // A session this handle created has no earlier view to preserve.
+            // Close it, unless a newer attach reused it while this worker was
+            // finishing; `discard` checks the daemon's subscriber list.
+            if handle.created() {
+                handle.discard();
+            } else {
+                handle.detach();
+            }
+        }
         other => other.close(),
     }
+}
+
+/// Take keys typed while the backend was still being installed.
+fn take_pending_input(handles: &PaneHandles) -> Vec<u8> {
+    std::mem::take(&mut *handles.pending_input.lock().unwrap())
 }
 
 /// Install a backend only if the pane still owns this start generation.
@@ -745,11 +765,33 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
             abandon_backend(backend);
             return false;
         }
+        // The shell may have exited before this attach finished. Reporting
+        // Running then would hide the Closed status and leave a dead handle
+        // in the pane, so keep the terminal state and drop the new backend.
+        {
+            let status = handles.status.lock().unwrap();
+            if matches!(&*status, Status::Closed(_) | Status::Failed(_)) {
+                drop(status);
+                drop(slot);
+                abandon_backend(backend);
+                return false;
+            }
+        }
         old = slot.take();
+        // Flush before publishing the backend: the UI cannot see `slot` yet,
+        // so a new keystroke cannot overtake the buffered ones.
+        let pending = take_pending_input(handles);
+        if !pending.is_empty() {
+            backend.send(pending);
+        }
         *slot = Some(backend);
         handles
             .backend_token
             .store(token, std::sync::atomic::Ordering::SeqCst);
+        // Set Running under the same locks that guard the backend. A Closed
+        // event either arrived before this check (handled above) or blocks on
+        // the backend slot until this install finishes, so it wins afterwards.
+        *handles.status.lock().unwrap() = Status::Running;
     }
     if let Some(old) = old {
         abandon_backend(old);
@@ -771,7 +813,6 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
         }
         return false;
     }
-    *handles.status.lock().unwrap() = Status::Running;
     true
 }
 
@@ -1512,6 +1553,7 @@ impl App {
         let connect_error = tab.connect_error.lock().unwrap().clone();
         let handles = PaneHandles {
             backend: view.backend.clone(),
+            pending_input: view.pending_input.clone(),
             status: view.status.clone(),
             alive: view.alive.clone(),
             generation: view.generation.clone(),
@@ -1537,7 +1579,21 @@ impl App {
                             if let Some(script) = non_empty(&session.startup_script) {
                                 let _ = handle.send(format!("{script}\r").into_bytes());
                             }
-                            *handles.backend.lock().unwrap() = Some(Backend::Ssh(handle));
+                            // Hold the backend slot while taking the buffer:
+                            // input typed now sees `None` and appends under
+                            // the same lock, so it cannot fall between the
+                            // flush and the store.
+                            let mut slot = handles.backend.lock().unwrap();
+                            if !handles.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                                drop(slot);
+                                handle.close();
+                                return;
+                            }
+                            let pending = take_pending_input(&handles);
+                            if !pending.is_empty() {
+                                let _ = handle.send(pending);
+                            }
+                            *slot = Some(Backend::Ssh(handle));
                         }
                         Err(err) => {
                             *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
@@ -1735,6 +1791,7 @@ impl App {
                             }
                             Ok(TermEvent::Closed { exit }) => {
                                 *pane.status.lock().unwrap() = Status::Closed(exit);
+                                pane.pending_input.lock().unwrap().clear();
                                 // A shell that has exited has no backend left
                                 // to drive. Taking it here releases the daemon
                                 // handler, pty fds and connection instead of
@@ -1839,6 +1896,7 @@ impl App {
             .wrapping_add(1);
         let handles = PaneHandles {
             backend: view.backend.clone(),
+            pending_input: view.pending_input.clone(),
             status: view.status.clone(),
             alive: view.alive.clone(),
             generation: view.generation.clone(),
@@ -1874,7 +1932,7 @@ impl App {
                     ) {
                         Ok(handle) => {
                             if !thread_handles.is_current(token) {
-                                handle.detach();
+                                abandon_backend(Backend::Daemon(handle));
                                 return;
                             }
                             let owed = thread_handles
@@ -2427,6 +2485,7 @@ impl App {
             (
                 PaneHandles {
                     backend: pane.backend.clone(),
+                    pending_input: pane.pending_input.clone(),
                     status: pane.status.clone(),
                     alive: pane.alive.clone(),
                     generation: pane.generation.clone(),
@@ -2509,7 +2568,20 @@ impl App {
                     if let Some(script) = non_empty(&session.startup_script) {
                         let _ = handle.send(format!("{script}\r").into_bytes());
                     }
-                    *pane.backend.lock().unwrap() = Some(Backend::Ssh(handle));
+                    // Same lock order as `send`: backend first, then the
+                    // buffer, so a keystroke cannot land between the flush
+                    // and the store.
+                    let mut slot = pane.backend.lock().unwrap();
+                    if !pane.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                        drop(slot);
+                        handle.close();
+                        return;
+                    }
+                    let pending = take_pending_input(&pane);
+                    if !pending.is_empty() {
+                        let _ = handle.send(pending);
+                    }
+                    *slot = Some(Backend::Ssh(handle));
                 }
                 Err(err) => {
                     *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
@@ -6965,6 +7037,7 @@ impl App {
                     ui,
                     &view.emu,
                     &view.backend,
+                    &view.pending_input,
                     &mut view.view,
                     &style,
                     notice.as_ref(),
@@ -10836,6 +10909,7 @@ mod tests {
         let (handle, _rx) = crate::ssh::client::TerminalHandle::test_channel();
         let handles = PaneHandles {
             backend: Arc::new(Mutex::new(None)),
+            pending_input: Arc::new(Mutex::new(Vec::new())),
             status: Arc::new(Mutex::new(Status::Connecting)),
             alive: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(2)),
@@ -10849,6 +10923,53 @@ mod tests {
             Status::Connecting
         ));
         assert_eq!(handles.generation.load(Ordering::SeqCst), 2);
+    }
+
+    /// Keys typed while a local daemon was starting are held until the
+    /// backend exists, then delivered in order.
+    #[test]
+    fn input_typed_while_attaching_is_flushed_into_the_backend() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        let handles = PaneHandles {
+            backend: Arc::new(Mutex::new(None)),
+            pending_input: Arc::new(Mutex::new(b"early keys".to_vec())),
+            status: Arc::new(Mutex::new(Status::Connecting)),
+            alive: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(1)),
+            backend_token: Arc::new(AtomicU64::new(0)),
+            startup_script_owed: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::ssh::client::TermInput::Data(bytes)) if bytes == b"early keys"
+        ));
+        assert!(handles.pending_input.lock().unwrap().is_empty());
+    }
+
+    /// A shell can exit before its asynchronous attach finishes. Installing
+    /// the late backend must not report the dead pane as Running or keep the
+    /// handle around.
+    #[test]
+    fn a_finished_shell_is_not_reported_running_by_a_late_attach() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let (handle, _rx) = crate::ssh::client::TerminalHandle::test_channel();
+        let handles = PaneHandles {
+            backend: Arc::new(Mutex::new(None)),
+            pending_input: Arc::new(Mutex::new(Vec::new())),
+            status: Arc::new(Mutex::new(Status::Closed(Some(0)))),
+            alive: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(1)),
+            backend_token: Arc::new(AtomicU64::new(0)),
+            startup_script_owed: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(handles.backend.lock().unwrap().is_none());
+        assert!(matches!(
+            *handles.status.lock().unwrap(),
+            Status::Closed(Some(0))
+        ));
     }
 
     /// A hidden pane gives way to the one on screen: its output is drained on

@@ -215,7 +215,7 @@ jobs:
           seen="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "${api}/releases?per_page=100" \
-            | grep -o "\"tag_name\":\"v${version}-build\\.[0-9]*\"" | wc -l || true)"
+            | grep -oE "\"tag_name\": *\"v${version}-build\\.[0-9]*\"" | wc -l || true)"
           if [ "$seen" -gt 0 ]; then
             echo "::warning title=Version not iterated::${version} has ${seen} earlier release(s). Bump version in Cargo.toml and Cargo.lock before shipping."
           fi

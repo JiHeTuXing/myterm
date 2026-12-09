@@ -80,6 +80,7 @@ fn parse_shell(shell: &str) -> (String, Vec<String>) {
 /// name `bash` - which `parse_shell` accepts, and which its own test covers -
 /// would fail with `ENOENT` and leave a tab on a pty that closed immediately.
 /// Resolving here keeps the explicit `envp` the child is given.
+#[cfg(unix)]
 fn resolve_program(program: &str) -> String {
     if program.contains('/') {
         return program.to_string();

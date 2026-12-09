@@ -42,6 +42,7 @@ JSON/base64。
 | `RESIZE` | rows、cols |
 | `DETACH` | 保留会话，等下一次 attach |
 | `CLOSE` | 结束会话 |
+| `CLOSE_UNUSED` | 仅当没有其他订阅者时结束会话；用于关闭 attach 失败后无人认领的新会话 |
 
 守护进程 → 客户端：
 
@@ -61,6 +62,7 @@ JSON/base64。
 | 每订阅者待写队列 | 64 帧，满则暂停读取 PTY，向 shell 施加背压 |
 | 每会话待写 PTY 输入 | 16 MiB |
 | UI 待写 daemon 输入 | 16 MiB |
+| attach 完成前暂存的按键 | 8 MiB，超出丢弃并记录 |
 | 输入/输出单帧 | 9 MiB（含 8 MiB 粘贴的 bracketed 标记余量） |
 | UI 输出 channel | 256 帧（沿用现有 `TermSink`） |
 
@@ -84,7 +86,7 @@ UI 启动本地 pane
 
 1. socket 文件 0600；Linux 上用 `SO_PEERCRED` 校验对端 uid。
 2. UI 线程不连接 daemon、不等待 attach；attach 在 worker 线程完成，失败回退到进程内
-   PTY。
+   PTY。attach 期间的按键先进入有界缓冲区，backend 安装时按序写入，不能静默丢失。
 3. 一个 session 只有一个 reader 线程；输入/缩放在独立 writer 线程，PTY 写入阻塞不能
    堵住 CLOSE/RESIZE。
 4. 每个队列都有上限；没有上限的 `Vec`/channel 不能出现在输出、输入或历史路径。
@@ -107,12 +109,13 @@ UI 启动本地 pane
 | 历史超过 4 MiB | 从最旧整块丢弃，`truncated` 标志；attach 时先 reset |
 | daemon 被 SIGKILL | PTY master 关闭，shell 收到挂断并退出 |
 | 普通窗口关闭 | `on_exit` 发送 CLOSE；会话结束 |
+| attach 期间关闭视图 | 新建会话发 `CLOSE_UNUSED`；已被新视图接管的会话继续运行 |
 
 ## Test matrix
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `tests/local_daemon.rs` | attach、输入、输出、DETACH、重连回放、shell 退出、慢视图背压 |
+| `tests/local_daemon.rs` | attach、输入、输出、DETACH、重连回放、shell 退出、慢视图背压、`CLOSE_UNUSED` 只关闭无人复用的会话 |
 | `src/daemon.rs` unit tests | 帧编解码、attach 参数、非法 id、单帧大粘贴余量、长路径回退 |
 | `src/ui/app.rs::a_hidden_pane_does_not_run_on_every_frame` | 隐藏 pane 10 Hz 降频 |
 | 手工 Xvfb 脚本 | 启动本地 tab、`export` 变量、`kill -9` UI、重启后变量仍在 |
