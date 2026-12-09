@@ -6,9 +6,9 @@ use crate::config::{Config, Protocol, Session, Tunnel, TunnelKind, WorkspaceMapp
 use crate::i18n::{tr, Lang};
 use crate::ssh::client::{Challenge, HostKeyInfo, Reply, Trust};
 use crate::ssh::transfer::{Phase, Queue};
-use crate::{t, tl};
 use crate::ui::theme;
 use crate::util::{human_rate, human_size};
+use crate::{t, tl};
 
 /// Result of the session properties dialog.
 #[derive(Debug, PartialEq)]
@@ -800,13 +800,15 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
     let mut changed = false;
     let muted = theme::muted(ui);
     let (_, warn, _, _) = theme::tones(ui);
-    let warning = ui
-        .ctx()
-        .memory(|mem| mem.data.get_temp::<String>(egui::Id::new("shortcut-warning")));
+    let warning = ui.ctx().memory(|mem| {
+        mem.data
+            .get_temp::<String>(egui::Id::new("shortcut-warning"))
+    });
     // The command currently waiting for a key press, if any.
-    let recording_id = ui
-        .ctx()
-        .memory(|mem| mem.data.get_temp::<String>(egui::Id::new("shortcut-recording")));
+    let recording_id = ui.ctx().memory(|mem| {
+        mem.data
+            .get_temp::<String>(egui::Id::new("shortcut-recording"))
+    });
     let mut set_recording: Option<String> = None;
 
     let bindings = Bindings::resolve(&config.shortcuts);
@@ -839,8 +841,10 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
         });
 
     if let Some(id) = set_recording.clone() {
-        ui.ctx()
-            .memory_mut(|mem| mem.data.insert_temp(egui::Id::new("shortcut-recording"), id));
+        ui.ctx().memory_mut(|mem| {
+            mem.data
+                .insert_temp(egui::Id::new("shortcut-recording"), id)
+        });
     }
     if let Some(warning) = warning {
         ui.colored_label(warn, warning);
@@ -875,7 +879,9 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
                             // Take it from the command that had it, but say so:
                             // silently clearing a key the user had bound is how
                             // "I bound it and nothing happens" started.
-                            config.shortcuts.insert(other.id().to_string(), String::new());
+                            config
+                                .shortcuts
+                                .insert(other.id().to_string(), String::new());
                             config
                                 .shortcuts
                                 .insert(command.id().to_string(), chord.0.clone());
@@ -909,11 +915,15 @@ fn shortcuts_section(ui: &mut Ui, config: &mut Config) -> bool {
     }
     if let Some(id) = set_recording {
         if id.is_empty() {
-            ui.ctx()
-                .memory_mut(|mem| mem.data.remove::<String>(egui::Id::new("shortcut-recording")));
+            ui.ctx().memory_mut(|mem| {
+                mem.data
+                    .remove::<String>(egui::Id::new("shortcut-recording"))
+            });
         } else {
-            ui.ctx()
-                .memory_mut(|mem| mem.data.insert_temp(egui::Id::new("shortcut-recording"), id));
+            ui.ctx().memory_mut(|mem| {
+                mem.data
+                    .insert_temp(egui::Id::new("shortcut-recording"), id)
+            });
         }
     }
 
@@ -951,12 +961,18 @@ pub fn settings_dialog(
     // closing and reopening within a session, and so the picker does not reset
     // to the first page every frame.
     let page_id = egui::Id::new("settings-page");
-    let mut page = ui.ctx().memory(|mem| mem.data.get_temp::<usize>(page_id)).unwrap_or(0);
+    let mut page = ui
+        .ctx()
+        .memory(|mem| mem.data.get_temp::<usize>(page_id))
+        .unwrap_or(0);
     // Escape is the chord recorder's cancel key. Captured before the frame so
     // the recorder can claim it without the same press also closing the window.
     let recording = ui
         .ctx()
-        .memory(|mem| mem.data.get_temp::<String>(egui::Id::new("shortcut-recording")))
+        .memory(|mem| {
+            mem.data
+                .get_temp::<String>(egui::Id::new("shortcut-recording"))
+        })
         .is_some();
     let shown = egui::Window::new(tl!("Settings"))
         .open(open)
@@ -1004,16 +1020,15 @@ pub fn settings_dialog(
                 });
         });
     match &shown {
-        Some(r) if *open => {
-            theme::raise_window_once(ui.ctx(), "settings", r.response.layer_id)
-        }
+        Some(r) if *open => theme::raise_window_once(ui.ctx(), "settings", r.response.layer_id),
         _ => theme::forget_window(ui.ctx(), "settings"),
     }
     if !recording && shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
         *open = false;
         theme::forget_window(ui.ctx(), "settings");
     }
-    ui.ctx().memory_mut(|mem| mem.data.insert_temp(page_id, page));
+    ui.ctx()
+        .memory_mut(|mem| mem.data.insert_temp(page_id, page));
     changed
 }
 
@@ -1071,7 +1086,7 @@ fn general_page(ui: &mut Ui, config: &mut Config, muted: egui::Color32) -> bool 
     }
     ui.label(
         RichText::new(tl!(
-            "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light."
+            "Paper is the default. Modern is deep navy, Plain is neutral grey, Retro is amber on warm black."
         ))
         .size(11.0)
         .color(muted),
@@ -1360,7 +1375,10 @@ fn config_page(
         )
         .changed();
     changed |= ui
-        .checkbox(&mut config.confirm_close, t!("Ask before closing a live tab"))
+        .checkbox(
+            &mut config.confirm_close,
+            t!("Ask before closing a live tab"),
+        )
         .changed();
     changed |= ui
         .checkbox(
@@ -1369,7 +1387,10 @@ fn config_page(
         )
         .changed();
     changed |= ui
-        .checkbox(&mut config.restore_tabs, t!("Reopen tabs on the next launch"))
+        .checkbox(
+            &mut config.restore_tabs,
+            t!("Reopen tabs on the next launch"),
+        )
         .on_hover_text(t!(
             "Restored tabs wait for you to connect; nothing is dialled on its own."
         ))
@@ -1384,7 +1405,9 @@ fn config_page(
                     .range(80.0..=600.0)
                     .speed(2.0),
             )
-            .on_hover_text(t!("The column can also be widened by dragging its edge in the file list."))
+            .on_hover_text(t!(
+                "The column can also be widened by dragging its edge in the file list."
+            ))
             .changed();
         ui.add_space(10.0);
         ui.label(t!("Size width"));
@@ -1503,11 +1526,7 @@ fn config_page(
                 .size(10.5)
                 .color(if set { theme::tones(ui).0 } else { muted }),
         );
-        let label = if set {
-            t!("Change...")
-        } else {
-            t!("Set...")
-        };
+        let label = if set { t!("Change...") } else { t!("Set...") };
         if ui.button(label).clicked() {
             *lock_prompt = true;
             // The window's own body is tagged `Collapsible`, and `ui.close()`
@@ -1586,7 +1605,8 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
                                         // The button is placed first in a
                                         // right-to-left row, so it keeps its
                                         // width and the paths get what is left.
-                                        if !job.is_finished() && ui.small_button(t!("Cancel")).clicked()
+                                        if !job.is_finished()
+                                            && ui.small_button(t!("Cancel")).clicked()
                                         {
                                             job.cancel();
                                         }
@@ -1665,9 +1685,7 @@ pub fn transfers_dialog(ui: &mut Ui, queue: &Queue) -> bool {
             }
         });
     match &shown {
-        Some(r) if open => {
-            theme::raise_window_once(ui.ctx(), "transfers", r.response.layer_id)
-        }
+        Some(r) if open => theme::raise_window_once(ui.ctx(), "transfers", r.response.layer_id),
         _ => theme::forget_window(ui.ctx(), "transfers"),
     }
     if shown.is_some_and(|r| theme::escape_closes(ui, r.response.layer_id)) {
@@ -1729,7 +1747,10 @@ pub fn lock_password_dialog(
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let ready = !typed.is_empty() && typed == repeated;
-            if ui.add_enabled(ready, egui::Button::new(t!("Save"))).clicked() {
+            if ui
+                .add_enabled(ready, egui::Button::new(t!("Save")))
+                .clicked()
+            {
                 let (salt, hash) = crate::config::lock_credentials(typed);
                 config.lock_password_salt = salt;
                 config.lock_password_hash = hash;
@@ -1788,7 +1809,12 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::config::APP_NAME).size(22.0).strong().color(text));
+                        ui.label(
+                            RichText::new(crate::config::APP_NAME)
+                                .size(22.0)
+                                .strong()
+                                .color(text),
+                        );
                         ui.add_space(6.0);
                         theme::badge(
                             ui,
@@ -1825,11 +1851,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                             ui.label(shown.color(text));
                             ui.end_row();
                         };
-                        row(
-                            &t!("License"),
-                            "Apache License 2.0".to_string(),
-                            false,
-                        );
+                        row(&t!("License"), "Apache License 2.0".to_string(), false);
                         row(
                             &t!("Copyright"),
                             format!("\u{a9} 2026 {}", crate::config::APP_AUTHOR),
@@ -1852,11 +1874,7 @@ pub fn about_dialog(ui: &mut Ui) -> bool {
                                 .to_string(),
                             true,
                         );
-                        row(
-                            &t!("Settings"),
-                            crate::config::store_dir_display(),
-                            true,
-                        );
+                        row(&t!("Settings"), crate::config::store_dir_display(), true);
                     });
             });
 
@@ -1909,7 +1927,12 @@ fn palette_swatch(
     let (accent, hairline, muted) = (theme::accent(ui), theme::border(ui), theme::muted(ui));
     let (rect, response) = ui.allocate_exact_size(Vec2::new(96.0, 64.0), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            name,
+        )
     });
     if ui.is_rect_visible(rect) {
         let radius = ui.visuals().widgets.inactive.corner_radius;
@@ -1920,17 +1943,39 @@ fn palette_swatch(
         } else {
             hairline
         };
-        let width = if selected || response.has_focus() { 2.0 } else { 1.0 };
-        let fill = if selected { theme::accent_dim(ui) } else { ui.visuals().window_fill };
+        let width = if selected || response.has_focus() {
+            2.0
+        } else {
+            1.0
+        };
+        let fill = if selected {
+            theme::accent_dim(ui)
+        } else {
+            ui.visuals().window_fill
+        };
         let painter = ui.painter();
         painter.rect(rect, radius, fill, (width, edge), egui::StrokeKind::Inside);
         if response.has_focus() {
-            painter.rect_stroke(rect.shrink(3.0), radius, (1.0, accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect.shrink(3.0),
+                radius,
+                (1.0, accent),
+                egui::StrokeKind::Inside,
+            );
         }
 
-        let swatch = egui::Rect::from_min_max(rect.min + egui::vec2(5.0, 5.0), rect.max - egui::vec2(5.0, 19.0));
+        let swatch = egui::Rect::from_min_max(
+            rect.min + egui::vec2(5.0, 5.0),
+            rect.max - egui::vec2(5.0, 19.0),
+        );
         let rgb = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
-        painter.rect(swatch, CornerRadius::same(3), rgb(preset.background), (1.0, hairline), egui::StrokeKind::Inside);
+        painter.rect(
+            swatch,
+            CornerRadius::same(3),
+            rgb(preset.background),
+            (1.0, hairline),
+            egui::StrokeKind::Inside,
+        );
         let foreground = rgb(preset.foreground);
         let sample = painter.text(
             swatch.min + egui::vec2(6.0, 3.0),
@@ -1940,7 +1985,10 @@ fn palette_swatch(
             foreground,
         );
         painter.rect_filled(
-            egui::Rect::from_min_size(sample.right_top() + egui::vec2(4.0, 2.0), egui::vec2(2.0, 9.0)),
+            egui::Rect::from_min_size(
+                sample.right_top() + egui::vec2(4.0, 2.0),
+                egui::vec2(2.0, 9.0),
+            ),
             CornerRadius::ZERO,
             rgb(preset.cursor),
         );
@@ -1959,7 +2007,11 @@ fn palette_swatch(
             egui::Align2::CENTER_BOTTOM,
             name,
             FontId::proportional(11.0),
-            if selected { ui.visuals().text_color() } else { muted },
+            if selected {
+                ui.visuals().text_color()
+            } else {
+                muted
+            },
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2087,7 +2139,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
-                        true,
+                true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2103,7 +2155,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
-                        true,
+                true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2119,7 +2171,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
-                        true,
+                true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2137,7 +2189,7 @@ mod tests {
                 &mut config,
                 &mut open,
                 false,
-                        true,
+                true,
                 &mut security,
                 &mut lock_prompt,
             );
@@ -2147,7 +2199,8 @@ mod tests {
     }
 
     #[test]
-    fn every_page_of_the_properties_dialog_lays_out() {        for tab in [
+    fn every_page_of_the_properties_dialog_lays_out() {
+        for tab in [
             EditorTab::Session,
             EditorTab::Tunnel,
             EditorTab::Advanced,

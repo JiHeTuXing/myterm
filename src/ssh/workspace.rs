@@ -2,15 +2,15 @@
 //! File operations are rooted; executed programs run with the client's OS rights.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File as LocalFile, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
+use std::fs::{self, File as LocalFile, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,12 +200,7 @@ impl SftpSession {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn new_with_root(
-        root: PathBuf,
-        writable: bool,
-        token: String,
-        _root_fd: Option<()>,
-    ) -> Self {
+    fn new_with_root(root: PathBuf, writable: bool, token: String, _root_fd: Option<()>) -> Self {
         Self::new(root, writable, token)
     }
 }
@@ -215,9 +210,7 @@ impl server::Handler for SftpSession {
 
     async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Reject {
-            proceed_with_methods: Some(russh::MethodSet::from(
-                &[russh::MethodKind::Password][..],
-            )),
+            proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::Password][..])),
             partial_success: false,
         })
     }
@@ -322,14 +315,13 @@ impl LocalSftp {
     #[cfg(target_os = "linux")]
     fn new_with_root(root: PathBuf, writable: bool, provided_fd: Option<OwnedFd>) -> Self {
         let root_canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let (root_fd, root_error): (Option<OwnedFd>, Option<StatusCode>) =
-            match provided_fd {
-                Some(fd) => (Some(fd), None),
-                None => match LocalFile::open(&root) {
-                    Ok(file) => (Some(file.into()), None),
-                    Err(err) => (None, Some(io_status(&err))),
-                },
-            };
+        let (root_fd, root_error): (Option<OwnedFd>, Option<StatusCode>) = match provided_fd {
+            Some(fd) => (Some(fd), None),
+            None => match LocalFile::open(&root) {
+                Ok(file) => (Some(file.into()), None),
+                Err(err) => (None, Some(io_status(&err))),
+            },
+        };
         #[cfg(target_os = "linux")]
         let (use_beneath, beneath_failure) = match root_fd.as_ref() {
             Some(fd) => {
@@ -449,15 +441,11 @@ impl LocalSftp {
     /// symlink that would leave it. Older kernels return ENOSYS; the caller
     /// falls back to the canonicalize-based path.
     #[cfg(target_os = "linux")]
-    fn open_beneath(
-        &self,
-        path: &Path,
-        flags: i32,
-        mode: u32,
-    ) -> std::io::Result<OwnedFd> {
-        let root = self.root_fd.as_ref().ok_or_else(|| {
-            std::io::Error::from_raw_os_error(libc::ENOSYS)
-        })?;
+    fn open_beneath(&self, path: &Path, flags: i32, mode: u32) -> std::io::Result<OwnedFd> {
+        let root = self
+            .root_fd
+            .as_ref()
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOSYS))?;
         let path = if path.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -723,8 +711,7 @@ impl LocalSftp {
             return Ok(self.root.clone());
         }
         if value.ends_with('/') || value.ends_with("/.") {
-            let resolved =
-                fs::canonicalize(&out).map_err(|err| Self::status(&err))?;
+            let resolved = fs::canonicalize(&out).map_err(|err| Self::status(&err))?;
             if !resolved.starts_with(&self.root_canonical) {
                 return Err(StatusCode::PermissionDenied);
             }
@@ -737,9 +724,7 @@ impl LocalSftp {
         // A trailing slash or a trailing `.` asks for a directory, not the
         // same-named file. `components()` would erase that distinction and a
         // rename/unlink could act on the wrong entry.
-        if value != "/"
-            && (value.ends_with('/') || value.ends_with("/.") || value == ".")
-        {
+        if value != "/" && (value.ends_with('/') || value.ends_with("/.") || value == ".") {
             return Err(StatusCode::PermissionDenied);
         }
         let out = self.join_unresolved(value)?;
@@ -879,11 +864,9 @@ impl russh_sftp::server::Handler for LocalSftp {
             return Err(StatusCode::PermissionDenied);
         }
         if flags.intersects(
-            russh_sftp::protocol::OpenFlags::CREATE
-                | russh_sftp::protocol::OpenFlags::TRUNCATE,
+            russh_sftp::protocol::OpenFlags::CREATE | russh_sftp::protocol::OpenFlags::TRUNCATE,
         ) && !flags.intersects(
-            russh_sftp::protocol::OpenFlags::WRITE
-                | russh_sftp::protocol::OpenFlags::APPEND,
+            russh_sftp::protocol::OpenFlags::WRITE | russh_sftp::protocol::OpenFlags::APPEND,
         ) {
             return Err(StatusCode::PermissionDenied);
         }
@@ -903,9 +886,7 @@ impl russh_sftp::server::Handler for LocalSftp {
                 // that leaves a wider default-umask window.
                 options.mode(mode & 0o7777);
             }
-            options
-                .open(path)
-                .map_err(|err| Self::status(&err))?
+            options.open(path).map_err(|err| Self::status(&err))?
         };
         let handle = self.handle();
         self.files.insert(handle.clone(), file);
@@ -1171,9 +1152,7 @@ impl russh_sftp::server::Handler for LocalSftp {
             let relative = Self::relative_leaf(&path)?;
             let (parent, name) = self.parent_beneath(&relative)?;
             // SAFETY: the descriptor and name live for the call.
-            if unsafe {
-                libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
-            } < 0
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } < 0
             {
                 return Err(Self::status(&std::io::Error::last_os_error()));
             }
@@ -1234,9 +1213,16 @@ impl russh_sftp::server::Handler for LocalSftp {
 impl WorkspaceInfo {
     /// Paste into a POSIX shell on the server to define the shell helper.
     pub fn setup_command(&self) -> String {
+        // The command is copied into a shell, so neither the URL nor the
+        // token may escape its assignment. This does not make the token safe
+        // to share, but it stops a quote in either value from becoming shell
+        // syntax.
+        let url = crate::util::shell_quote(&self.url);
+        let token = crate::util::shell_quote(&self.token);
         format!(
-            "export MYTERM_WORKSPACE_URL='{}' MYTERM_WORKSPACE_TOKEN='{}'; export MYTERM_WORKSPACE_HELPER; MYTERM_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error -H \"Authorization: Bearer $MYTERM_WORKSPACE_TOKEN\" \"$MYTERM_WORKSPACE_URL/client.sh\" -o \"$MYTERM_WORKSPACE_HELPER\" && myterm_workspace() {{ sh \"$MYTERM_WORKSPACE_HELPER\" \"$@\"; }}",
-            self.url, self.token
+            "export MYTERM_WORKSPACE_URL={url} MYTERM_WORKSPACE_TOKEN={token}; export MYTERM_WORKSPACE_HELPER; MYTERM_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error -H \"Authorization: Bearer $MYTERM_WORKSPACE_TOKEN\" \"$MYTERM_WORKSPACE_URL/client.sh\" -o \"$MYTERM_WORKSPACE_HELPER\" && myterm_workspace() {{ sh \"$MYTERM_WORKSPACE_HELPER\" \"$@\"; }}",
+            url = url,
+            token = token
         )
     }
 }
@@ -1508,9 +1494,11 @@ async fn dispatch(request: Request, state: &Arc<State>) -> Result<Vec<u8>> {
         ("GET", "/client.sh") => {
             // Git may check the file out with CRLF on Windows. POSIX shells
             // must receive LF regardless of the client's platform.
-            Ok(include_str!("../../integrations/workspace/workspace-client.sh")
-                .replace("\r\n", "\n")
-                .into_bytes())
+            Ok(
+                include_str!("../../integrations/workspace/workspace-client.sh")
+                    .replace("\r\n", "\n")
+                    .into_bytes(),
+            )
         }
         ("GET", "/info") => json_bytes(json!({
             "root": state.mounts.first().map(|mount| &mount.root), "os": std::env::consts::OS,
@@ -2006,18 +1994,23 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("target"), b"keep").unwrap();
         std::fs::write(outside.path().join("outside"), b"outside").unwrap();
-        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("inside"))
-            .unwrap();
+        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("inside")).unwrap();
         std::os::unix::fs::symlink(outside.path().join("outside"), root.path().join("escape"))
             .unwrap();
         let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
 
         sftp.remove(0, "/inside".into()).await.unwrap();
-        assert!(root.path().join("target").exists(), "the target was deleted");
+        assert!(
+            root.path().join("target").exists(),
+            "the target was deleted"
+        );
         assert!(!root.path().join("inside").exists());
 
         sftp.remove(0, "/escape".into()).await.unwrap();
-        assert!(outside.path().join("outside").exists(), "the outside target was deleted");
+        assert!(
+            outside.path().join("outside").exists(),
+            "the outside target was deleted"
+        );
         assert!(!root.path().join("escape").exists());
         assert!(
             sftp.remove(0, "/".into()).await.is_err(),
@@ -2029,10 +2022,11 @@ mod tests {
     async fn renaming_a_symlink_moves_the_link_not_the_target() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("target"), b"keep").unwrap();
-        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("link"))
-            .unwrap();
+        std::os::unix::fs::symlink(root.path().join("target"), root.path().join("link")).unwrap();
         let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
-        sftp.rename(0, "/link".into(), "/moved".into()).await.unwrap();
+        sftp.rename(0, "/link".into(), "/moved".into())
+            .await
+            .unwrap();
         assert!(root.path().join("target").exists());
         assert!(std::fs::symlink_metadata(root.path().join("moved"))
             .unwrap()
@@ -2087,7 +2081,10 @@ mod tests {
         assert!(sftp.remove(0, "/file/".into()).await.is_err());
         assert!(sftp.remove(0, "/file/.".into()).await.is_err());
         assert!(root.path().join("file").exists());
-        assert!(sftp.rename(0, "/file/".into(), "/moved".into()).await.is_err());
+        assert!(sftp
+            .rename(0, "/file/".into(), "/moved".into())
+            .await
+            .is_err());
         assert!(root.path().join("file").exists());
     }
 
@@ -2146,11 +2143,8 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("inside"), b"inside").unwrap();
         std::fs::write(outside.path().join("secret"), b"secret").unwrap();
-        std::os::unix::fs::symlink(
-            outside.path().join("secret"),
-            root.path().join("escape"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.path().join("escape"))
+            .unwrap();
         let sftp = LocalSftp::new(root.path().to_path_buf(), true);
         if !sftp.use_beneath {
             // This runner's kernel (or seccomp policy) rejects openat2; the
@@ -2178,7 +2172,10 @@ mod tests {
         std::os::unix::fs::symlink("target", root.path().join("link")).unwrap();
         let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
         let attrs = sftp.lstat(0, "/link/.".into()).await.unwrap().attrs;
-        assert!(attrs.is_dir(), "lstat(link/.) did not follow to the directory");
+        assert!(
+            attrs.is_dir(),
+            "lstat(link/.) did not follow to the directory"
+        );
         let attrs = sftp.lstat(0, "/link".into()).await.unwrap().attrs;
         assert!(!attrs.is_dir(), "lstat(link) followed the link");
     }
@@ -2249,7 +2246,12 @@ mod tests {
         }
         assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
         assert!(sftp
-            .open(0, "/file".into(), OpenFlags::READ, FileAttributes::default())
+            .open(
+                0,
+                "/file".into(),
+                OpenFlags::READ,
+                FileAttributes::default()
+            )
             .await
             .is_ok());
     }

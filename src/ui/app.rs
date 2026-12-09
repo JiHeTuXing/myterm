@@ -20,16 +20,16 @@ use crate::ssh::monitor::{Monitor, ServerInfo, DEFAULT_INTERVAL};
 use crate::ssh::transfer::Queue;
 use crate::ssh::Backend;
 pub use crate::startup::Startup;
-use crate::{t, tl};
 use crate::terminal::Emulator;
 use crate::ui::browser::Browser;
 use crate::ui::caption;
-use crate::ui::send_bar;
 use crate::ui::dialogs::{self, ChallengeBuffer};
+use crate::ui::send_bar;
 use crate::ui::sidebar::{self, Sidebar};
 use crate::ui::terminal::{self as term_widget, Grid, Style as TermStyle};
 use crate::ui::theme;
 use crate::util::{human_rate, human_size, human_uptime};
+use crate::{t, tl};
 
 /// Width of the grab bar between two views of a split tab, in points.
 const DIVIDER: f32 = 6.0;
@@ -149,11 +149,7 @@ impl Pane {
         history: Arc<Mutex<crate::history::History>>,
         suggest: bool,
     ) -> Self {
-        let mut emu = Emulator::new(
-            session.rows.max(2),
-            session.cols.max(2),
-            scrollback,
-        );
+        let mut emu = Emulator::new(session.rows.max(2), session.cols.max(2), scrollback);
         emu.set_palette_colors(palette.foreground, palette.background);
         let mut view = term_widget::State::default();
         view.history = Some(history);
@@ -349,8 +345,7 @@ impl Find {
         // every frame. Four scans per second still notices new matches while
         // the user is looking at them.
         let due = needle_changed
-            || (content_changed
-                && self.scanned.elapsed() >= std::time::Duration::from_millis(250));
+            || (content_changed && self.scanned.elapsed() >= std::time::Duration::from_millis(250));
         if due {
             if self.needle.is_empty() {
                 self.hits.clear();
@@ -899,7 +894,6 @@ pub struct App {
 /// Width of the side tab strip while it is collapsed to icons.
 const TAB_SIDE_COLLAPSED_WIDTH: f32 = 48.0;
 
-
 impl App {
     /// Build the shell from the eframe creation context.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -950,10 +944,9 @@ impl App {
         let deferred_startup =
             (store.sessions_locked() && startup.session.is_some()).then(|| startup.clone());
         let storage_error = store.config_error_text().or_else(|| {
-            store
-                .session_error
-                .as_ref()
-                .map(|_| t!("Cannot read sessions.toml; the file will not be overwritten").to_string())
+            store.session_error.as_ref().map(|_| {
+                t!("Cannot read sessions.toml; the file will not be overwritten").to_string()
+            })
         });
         // An encrypted history stays locked until the vault is unlocked. The
         // app adopts the key below, after the security dialog reports success.
@@ -1219,7 +1212,14 @@ impl App {
             ),
         );
         let uid = self.next_uid();
-        let pane = Pane::new(uid, &session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest);
+        let pane = Pane::new(
+            uid,
+            &session,
+            scrollback,
+            &self.palette,
+            self.history.clone(),
+            self.store.config.history_suggest,
+        );
         let tab = Tab {
             kind: match session.protocol {
                 Protocol::Sftp => TabKind::Sftp,
@@ -1306,8 +1306,14 @@ impl App {
         let split_uid = self.uid;
         self.uid += 1;
         let uid = self.uid;
-        tab.panes
-            .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
+        tab.panes.push(Pane::new(
+            uid,
+            &tab.session,
+            scrollback,
+            &self.palette,
+            self.history.clone(),
+            self.store.config.history_suggest,
+        ));
         let at = tab.focused.min(tab.panes.len().saturating_sub(2));
         let old = tab.focused;
         let created = tab.panes.len() - 1;
@@ -2007,13 +2013,16 @@ impl App {
                 let scrollback = self.store.config.scrollback;
                 let uid = self.uid + 1;
                 self.uid = uid;
-                tab.panes
-                    .push(Pane::new(uid, &tab.session, scrollback, &self.palette, self.history.clone(), self.store.config.history_suggest));
+                tab.panes.push(Pane::new(
+                    uid,
+                    &tab.session,
+                    scrollback,
+                    &self.palette,
+                    self.history.clone(),
+                    self.store.config.history_suggest,
+                ));
                 // The direction it was split in, not always "beside".
-                let stacked = tab_state
-                    .panes
-                    .get(pane)
-                    .is_some_and(|pane| pane.stacked);
+                let stacked = tab_state.panes.get(pane).is_some_and(|pane| pane.stacked);
                 tab.insert_split(pane - 1, pane, stacked, uid);
             }
             // After the views exist: clamping to the old count would pin the
@@ -2232,8 +2241,14 @@ impl App {
             }
             match session.scp_direction {
                 crate::config::ScpDirection::Download => {
-                    let dir = if local.is_dir() {
-                        local.clone()
+                    // A local path can live on a hung NFS/CIFS mount. `is_dir`
+                    // is blocking I/O, so keep it off this async worker.
+                    let local_for_check = local.clone();
+                    let is_dir = tokio::task::spawn_blocking(move || local_for_check.is_dir())
+                        .await
+                        .unwrap_or(false);
+                    let dir = if is_dir {
+                        local
                     } else {
                         local
                             .parent()
@@ -2277,7 +2292,11 @@ impl App {
             std::cmp::Ordering::Greater => Some(target - 1),
         };
         self.confirm_restart_tab = self.confirm_restart_tab.and_then(remaining_index);
-        if let Some(NamePrompt { kind: NameKind::RenameTab(target), .. }) = &mut self.name_prompt {
+        if let Some(NamePrompt {
+            kind: NameKind::RenameTab(target),
+            ..
+        }) = &mut self.name_prompt
+        {
             if let Some(updated) = remaining_index(*target) {
                 *target = updated;
             } else {
@@ -2446,9 +2465,9 @@ enum TabMenuAction {
 /// it for the rare case where the line is wanted in a terminal.
 fn tab_menu(ui: &mut Ui, index: usize, action: &mut Option<(usize, TabMenuAction)>) {
     let item = |ui: &mut Ui,
-                    label: &str,
-                    action_id: TabMenuAction,
-                    click: &mut Option<(usize, TabMenuAction)>| {
+                label: &str,
+                action_id: TabMenuAction,
+                click: &mut Option<(usize, TabMenuAction)>| {
         if ui.button(label).clicked() {
             *click = Some((index, action_id));
             ui.close();
@@ -2461,12 +2480,7 @@ fn tab_menu(ui: &mut Ui, index: usize, action: &mut Option<(usize, TabMenuAction
         action,
     );
     ui.separator();
-    item(
-        ui,
-        t!("Duplicate tab"),
-        TabMenuAction::Duplicate,
-        action,
-    );
+    item(ui, t!("Duplicate tab"), TabMenuAction::Duplicate, action);
     item(ui, t!("Edit session"), TabMenuAction::Edit, action);
     item(ui, t!("Rename tab"), TabMenuAction::Rename, action);
     ui.separator();
@@ -3092,8 +3106,13 @@ impl App {
     /// Repaint the whole shell with the tokens of the chosen theme.
     fn apply_theme(&self, ctx: &Context) {
         let t = theme::tokens(self.store.config.theme);
-        log::info!("theme {:?} dark={} surface={:?} panel_fill={:?}",
-            self.store.config.theme, t.dark, t.surface, ctx.global_style().visuals.panel_fill);
+        log::info!(
+            "theme {:?} dark={} surface={:?} panel_fill={:?}",
+            self.store.config.theme,
+            t.dark,
+            t.surface,
+            ctx.global_style().visuals.panel_fill
+        );
         theme::apply(
             ctx,
             self.store.config.theme,
@@ -3192,7 +3211,9 @@ impl eframe::App for App {
                     tab.pane_mut().view.want_focus = true;
                 }
             }
-            self.recovery_notice.get_or_insert_with(Default::default).safe_mode = true;
+            self.recovery_notice
+                .get_or_insert_with(Default::default)
+                .safe_mode = true;
             ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -3261,10 +3282,8 @@ impl eframe::App for App {
                     Some("config.toml.bak") => {
                         // The backup has its own timer; marking settings dirty
                         // would also rewrite sessions for an unrelated file.
-                        self.backup_retry_at = Some(
-                            std::time::Instant::now()
-                                + std::time::Duration::from_secs(30),
-                        );
+                        self.backup_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                     }
                     Some("window.toml") => {
                         // The snapshot was submitted but not written. Let the
@@ -3343,10 +3362,7 @@ impl eframe::App for App {
         // `from_gray(148)`, egui's untouched default, beside a correctly
         // themed dialog. Panels inherit a style from their parent `Ui`, so
         // setting it here reaches every one of them.
-        let style = theme::style_for(
-            self.store.config.theme,
-            self.store.config.font_size,
-        );
+        let style = theme::style_for(self.store.config.theme, self.store.config.font_size);
         // The root `Ui` covers the panels; dialogs are `Window`s drawn on the
         // `Context` and otherwise keep egui's default dark scroll bars and
         // widget colours beside a light window (the black scrollbar in
@@ -3468,7 +3484,10 @@ impl eframe::App for App {
             let dragged = shown.response.rect.width();
             let room = ui.available_width() + dragged;
             let clamped = dragged + 1.0 >= room && dragged < self.store.config.sidebar_width;
-            if !dragging && (released || !clamped) && (dragged - self.store.config.sidebar_width).abs() > 2.0 {
+            if !dragging
+                && (released || !clamped)
+                && (dragged - self.store.config.sidebar_width).abs() > 2.0
+            {
                 self.store.config.sidebar_width = dragged;
                 self.dirty = true;
             }
@@ -3571,10 +3590,8 @@ impl eframe::App for App {
                     // keep the overlay alive while the pointer is on the menu.
                     let pointer = ui.ctx().pointer_hover_pos();
                     let layer = pointer.and_then(|pos| ui.ctx().layer_id_at(pos));
-                    let overlay_layer = egui::LayerId::new(
-                        egui::Order::Middle,
-                        egui::Id::new("tab-side-overlay"),
-                    );
+                    let overlay_layer =
+                        egui::LayerId::new(egui::Order::Middle, egui::Id::new("tab-side-overlay"));
                     let over_panel = shown.response.hovered()
                         && layer.is_some_and(|under| under == shown.response.layer_id);
                     let over_overlay = layer == Some(overlay_layer);
@@ -4025,11 +4042,7 @@ impl App {
             || self
                 .tabs
                 .iter()
-                .any(|tab| {
-                    tab.browser
-                        .as_ref()
-                        .is_some_and(Browser::has_pending_work)
-                })
+                .any(|tab| tab.browser.as_ref().is_some_and(Browser::has_pending_work))
             || follow_pending
     }
 
@@ -4079,11 +4092,7 @@ impl App {
             // Not while focus mode is on: it hides the panels deliberately and
             // puts them back on exit. Reopening here made the dock impossible to
             // hide with `Ctrl+Shift+F` on any connected tab.
-            if alive
-                && tab.wants_browser
-                && !tab.show_browser
-                && !focusing
-            {
+            if alive && tab.wants_browser && !tab.show_browser && !focusing {
                 tab.show_browser = true;
                 for pane in &mut tab.panes {
                     pane.follow_checked = false;
@@ -4229,7 +4238,11 @@ impl App {
                 );
             });
             ui.add_space(14.0);
-            let mut typed = self.lock.as_ref().map(|l| l.typed.clone()).unwrap_or_default();
+            let mut typed = self
+                .lock
+                .as_ref()
+                .map(|l| l.typed.clone())
+                .unwrap_or_default();
             let field = ui.add_sized(
                 [ui.available_width(), theme::field_height(ui)],
                 theme::field(&mut typed).password(true),
@@ -4298,14 +4311,22 @@ impl App {
                     i.events.retain(|event| {
                         !matches!(
                             event,
-                            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                pressed: true,
+                                ..
+                            }
                         )
                     });
                 });
             }
         });
         if attempt {
-            let typed = self.lock.as_ref().map(|l| l.typed.clone()).unwrap_or_default();
+            let typed = self
+                .lock
+                .as_ref()
+                .map(|l| l.typed.clone())
+                .unwrap_or_default();
             if crate::config::lock_accepts(&self.store.config, &typed) {
                 self.lock = None;
                 self.last_input = std::time::Instant::now();
@@ -4380,10 +4401,7 @@ impl App {
                     _ => None,
                 };
                 if let Some(shortcut) = hit {
-                    if let egui::Event::Key {
-                        key, modifiers, ..
-                    } = &i.events[index]
-                    {
+                    if let egui::Event::Key { key, modifiers, .. } = &i.events[index] {
                         if modifiers.alt || modifiers.ctrl || modifiers.command {
                             if let Some(ch) = crate::ui::terminal::printable_of(*key) {
                                 taken_text.push(ch);
@@ -4793,15 +4811,16 @@ impl App {
                             (chunk, stale)
                         }
                         Err(_) => {
-                            let _ = tx.send(Err(t!("The terminal buffer is unavailable").to_string()));
+                            let _ =
+                                tx.send(Err(t!("The terminal buffer is unavailable").to_string()));
                             return;
                         }
                     };
                     if stale {
-                        let _ = tx.send(Err(t!(
-                            "Terminal output changed during export; try again"
-                        )
-                        .to_string()));
+                        let _ = tx
+                            .send(Err(
+                                t!("Terminal output changed during export; try again").to_string()
+                            ));
                         return;
                     }
                     out.push_str(&chunk.0);
@@ -4844,17 +4863,11 @@ impl App {
             return;
         };
         if saving.writer.is_some() {
-            let received = saving
-                .writer
-                .as_ref()
-                .expect("checked above")
-                .try_recv();
+            let received = saving.writer.as_ref().expect("checked above").try_recv();
             match received {
                 Ok((path, Ok(()))) => {
-                    self.notice = Some((
-                        t!("Saved {0}", path).to_string(),
-                        std::time::Instant::now(),
-                    ));
+                    self.notice =
+                        Some((t!("Saved {0}", path).to_string(), std::time::Instant::now()));
                     return;
                 }
                 Ok((path, Err(err))) => {
@@ -4930,8 +4943,12 @@ impl App {
             });
         if let Err(err) = spawned {
             self.notice = Some((
-                t!("Could not write {0}: {1}", path.display().to_string(), err.to_string())
-                    .to_string(),
+                t!(
+                    "Could not write {0}: {1}",
+                    path.display().to_string(),
+                    err.to_string()
+                )
+                .to_string(),
                 std::time::Instant::now(),
             ));
         } else {
@@ -5105,9 +5122,8 @@ impl App {
                     .is_some_and(|saved| Store::is_same_session(saved, origin))
             });
             if editing {
-                self.storage_error = Some(
-                    t!("Close the bookmark editor before deleting this session").to_string(),
-                );
+                self.storage_error =
+                    Some(t!("Close the bookmark editor before deleting this session").to_string());
             } else {
                 self.store.remove(index);
                 self.dirty = true;
@@ -5175,14 +5191,12 @@ impl App {
         // menus: the app name, the menus, then the drag area and the window
         // buttons. One row instead of two.
         egui::Panel::top("menubar")
-            .frame(
-                theme::bar(ui).inner_margin(Margin {
-                    top: 0,
-                    bottom: 0,
-                    left: 0,
-                    right: 0,
-                }),
-            )
+            .frame(theme::bar(ui).inner_margin(Margin {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+            }))
             .show(ui, |ui| {
                 let bar_height = caption::STRIP;
                 let full = ui.available_rect_before_wrap();
@@ -5285,240 +5299,246 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut right = ui.cursor().left();
         let (button, _) = egui::menu::MenuButton::new(tl!("Session")).ui(ui, |ui| {
-                    // The list first, and always reachable: it is where a saved
-                    // session is opened from, and on a window with no tabs it
-                    // was the one thing the menu did not offer.
-                    let listed = self.sidebar_visible();
-                    if ui
-                        .add(egui::Button::new(tl!("View bookmarks\tCtrl+Shift+H")).selected(listed))
-                        .on_hover_text(t!("Show or hide the list of saved sessions"))
-                        .clicked()
-                    {
-                        self.toggle_sidebar();
-                        ui.close();
+            // The list first, and always reachable: it is where a saved
+            // session is opened from, and on a window with no tabs it
+            // was the one thing the menu did not offer.
+            let listed = self.sidebar_visible();
+            if ui
+                .add(egui::Button::new(tl!("View bookmarks\tCtrl+Shift+H")).selected(listed))
+                .on_hover_text(t!("Show or hide the list of saved sessions"))
+                .clicked()
+            {
+                self.toggle_sidebar();
+                ui.close();
+            }
+            if ui
+                .button(tl!("Manage bookmarks..."))
+                .on_hover_text(t!("Edit, duplicate or delete a saved session"))
+                .clicked()
+            {
+                self.show_bookmarks_window = true;
+                ui.close();
+            }
+            ui.separator();
+            // One entry. The protocol - SSH, SFTP, SCP or a local
+            // shell - is the first field of the dialog that follows,
+            // so asking which kind first was a menu that only ever
+            // opened the same form.
+            if ui.button(tl!("New bookmark...\tCtrl+Shift+N")).clicked() {
+                let session = self.store.config.new_session(Protocol::Ssh);
+                self.editor_origin = None;
+                self.editor = Some(
+                    dialogs::SessionEditor::new(session, t!("New bookmark"))
+                        .with_store_passwords(self.store.config.store_passwords),
+                );
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tl!("Reconnect\tCtrl+Shift+R")).clicked() {
+                self.reconnect_active();
+                ui.close();
+            }
+            if ui.button(tl!("Copy SSH connection")).clicked() {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    if let Some(text) = connection_string(&tab.session) {
+                        ctx.copy_text(text);
                     }
-                    if ui
-                        .button(tl!("Manage bookmarks..."))
-                        .on_hover_text(t!("Edit, duplicate or delete a saved session"))
-                        .clicked()
-                    {
-                        self.show_bookmarks_window = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    // One entry. The protocol - SSH, SFTP, SCP or a local
-                    // shell - is the first field of the dialog that follows,
-                    // so asking which kind first was a menu that only ever
-                    // opened the same form.
-                    if ui.button(tl!("New bookmark...\tCtrl+Shift+N")).clicked() {
-                        let session = self.store.config.new_session(Protocol::Ssh);
-                        self.editor_origin = None;
-                        self.editor = Some(
-                            dialogs::SessionEditor::new(session, t!("New bookmark"))
-                                .with_store_passwords(self.store.config.store_passwords),
-                        );
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tl!("Reconnect\tCtrl+Shift+R")).clicked() {
-                        self.reconnect_active();
-                        ui.close();
-                    }
-                    if ui.button(tl!("Copy SSH connection")).clicked() {
-                        if let Some(tab) = self.tabs.get(self.active) {
-                            if let Some(text) = connection_string(&tab.session) {
-                                ctx.copy_text(text);
-                            }
-                        }
-                        ui.close();
-                    }
-                    if ui.button(tl!("Close tab\tCtrl+Shift+W")).clicked() {
-                        self.close_active_tab();
-                        ui.close();
-                    }
-                });
+                }
+                ui.close();
+            }
+            if ui.button(tl!("Close tab\tCtrl+Shift+W")).clicked() {
+                self.close_active_tab();
+                ui.close();
+            }
+        });
         right = right.max(button.rect.right());
 
-                let (button, _) = egui::menu::MenuButton::new(tl!("Terminal")).ui(ui, |ui| {
-                    if ui.button(tl!("Copy\tCtrl+Shift+C")).clicked() {
-                        self.copy_selection(&ctx);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Paste\tCtrl+Shift+V")).clicked() {
-                        self.paste_clipboard();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tl!("Toggle SFTP browser\tCtrl+Shift+B")).clicked() {
-                        self.toggle_browser();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tl!("Find in terminal\tCtrl+Shift+G")).clicked() {
-                        self.toggle_find();
-                        ui.close();
-                    }
-                    if ui.button(tl!("Zoom in\tCtrl+Alt+=")).clicked() {
-                        self.zoom_font(1);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Zoom out\tCtrl+Alt+-")).clicked() {
-                        self.zoom_font(-1);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Reset zoom\tCtrl+Alt+0")).clicked() {
-                        self.store.config.font_size = crate::config::Config::default().font_size;
-                        self.dirty = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .button(t!("Export log..."))
-                        .on_hover_text(t!("Saves this view's whole buffer, scrollback included"))
-                        .clicked()
-                    {
-                        self.export_buffer();
-                        ui.close();
-                    }
-                    let showing = self
-                        .tabs
+        let (button, _) = egui::menu::MenuButton::new(tl!("Terminal")).ui(ui, |ui| {
+            if ui.button(tl!("Copy\tCtrl+Shift+C")).clicked() {
+                self.copy_selection(&ctx);
+                ui.close();
+            }
+            if ui.button(tl!("Paste\tCtrl+Shift+V")).clicked() {
+                self.paste_clipboard();
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(tl!("Toggle SFTP browser\tCtrl+Shift+B"))
+                .clicked()
+            {
+                self.toggle_browser();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tl!("Find in terminal\tCtrl+Shift+G")).clicked() {
+                self.toggle_find();
+                ui.close();
+            }
+            if ui.button(tl!("Zoom in\tCtrl+Alt+=")).clicked() {
+                self.zoom_font(1);
+                ui.close();
+            }
+            if ui.button(tl!("Zoom out\tCtrl+Alt+-")).clicked() {
+                self.zoom_font(-1);
+                ui.close();
+            }
+            if ui.button(tl!("Reset zoom\tCtrl+Alt+0")).clicked() {
+                self.store.config.font_size = crate::config::Config::default().font_size;
+                self.dirty = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(t!("Export log..."))
+                .on_hover_text(t!("Saves this view's whole buffer, scrollback included"))
+                .clicked()
+            {
+                self.export_buffer();
+                ui.close();
+            }
+            let showing = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.pane().view.show_marks);
+            let label = if showing {
+                t!("Hide timestamps")
+            } else {
+                t!("Show timestamps")
+            };
+            if ui
+                .button(label)
+                .on_hover_text(t!(
+                    "Times are recorded either way; exports always include them"
+                ))
+                .clicked()
+            {
+                self.toggle_marks();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tl!("Split right\tCtrl+Shift+D")).clicked() {
+                self.split_tab(self.active, false);
+                ui.close();
+            }
+            if ui.button(tl!("Split down\tCtrl+Shift+E")).clicked() {
+                self.split_tab(self.active, true);
+                ui.close();
+            }
+            if ui.button(tl!("Close view\tCtrl+Shift+X")).clicked() {
+                self.close_focused_view();
+                ui.close();
+            }
+            let broadcasting = self.tabs.get(self.active).is_some_and(|tab| tab.broadcast);
+            if ui
+                .add_enabled(
+                    self.tabs
                         .get(self.active)
-                        .is_some_and(|tab| tab.pane().view.show_marks);
-                    let label = if showing {
-                        t!("Hide timestamps")
-                    } else {
-                        t!("Show timestamps")
-                    };
-                    if ui
-                        .button(label)
-                        .on_hover_text(t!("Times are recorded either way; exports always include them"))
-                        .clicked()
-                    {
-                        self.toggle_marks();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tl!("Split right\tCtrl+Shift+D")).clicked() {
-                        self.split_tab(self.active, false);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Split down\tCtrl+Shift+E")).clicked() {
-                        self.split_tab(self.active, true);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Close view\tCtrl+Shift+X")).clicked() {
-                        self.close_focused_view();
-                        ui.close();
-                    }
-                    let broadcasting = self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.broadcast);
-                    if ui
-                        .add_enabled(
-                            self.tabs
-                                .get(self.active)
-                                .is_some_and(|tab| tab.panes.len() > 1),
-                            egui::Button::new(t!("Broadcast input\tCtrl+Shift+I"))
-                                .selected(broadcasting),
-                        )
-                        .clicked()
-                    {
-                        if let Some(tab) = self.tabs.get_mut(self.active) {
-                            tab.broadcast = !tab.broadcast;
-                        }
-                        ui.close();
-                    }
-                    if ui.button(tl!("Transfer queue\tCtrl+Shift+U")).clicked() {
-                        self.show_transfers = true;
-                        ui.close();
-                    }
-                    if ui.button(tl!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
-                        self.toggle_sidebar();
-                        ui.close();
-                    }
-                    if ui.button(tl!("Focus mode\tCtrl+Shift+F")).clicked() {
-                        self.toggle_focus_mode();
-                        ui.close();
-                    }
-                    let sending = self.send_bar.is_some();
-                    if ui
-                        .add(egui::Button::new(t!("Send to terminals\tCtrl+Shift+Enter")).selected(sending))
-                        .clicked()
-                    {
-                        self.toggle_send_bar();
-                        ui.close();
-                    }
-                    if ui.button(tl!("Fullscreen\tF11")).clicked() {
-                        if let Some(ctx) = self.ctx.clone() {
-                            self.toggle_fullscreen(&ctx);
-                        }
-                        ui.close();
-                    }
-                });
-                right = right.max(button.rect.right());
+                        .is_some_and(|tab| tab.panes.len() > 1),
+                    egui::Button::new(t!("Broadcast input\tCtrl+Shift+I")).selected(broadcasting),
+                )
+                .clicked()
+            {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.broadcast = !tab.broadcast;
+                }
+                ui.close();
+            }
+            if ui.button(tl!("Transfer queue\tCtrl+Shift+U")).clicked() {
+                self.show_transfers = true;
+                ui.close();
+            }
+            if ui.button(tl!("Toggle sidebar\tCtrl+Shift+H")).clicked() {
+                self.toggle_sidebar();
+                ui.close();
+            }
+            if ui.button(tl!("Focus mode\tCtrl+Shift+F")).clicked() {
+                self.toggle_focus_mode();
+                ui.close();
+            }
+            let sending = self.send_bar.is_some();
+            if ui
+                .add(egui::Button::new(t!("Send to terminals\tCtrl+Shift+Enter")).selected(sending))
+                .clicked()
+            {
+                self.toggle_send_bar();
+                ui.close();
+            }
+            if ui.button(tl!("Fullscreen\tF11")).clicked() {
+                if let Some(ctx) = self.ctx.clone() {
+                    self.toggle_fullscreen(&ctx);
+                }
+                ui.close();
+            }
+        });
+        right = right.max(button.rect.right());
 
-                let (button, _) = egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
-                    // Three entries, one per page of the settings window.
-                    //
-                    // The palette list that used to hang under here has gone:
-                    // a look owns its colours, so listing six schemes beside
-                    // "Configuration" offered choices that either did nothing
-                    // or did not belong in a menu. The pages are where they
-                    // live now.
-                    if ui.button(tl!("Language...")).clicked() {
-                        self.open_settings_at(ui, 0);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Configuration...")).clicked() {
-                        self.open_settings_at(ui, 1);
-                        ui.close();
-                    }
-                    if ui.button(tl!("Shortcuts...")).clicked() {
-                        self.open_settings_at(ui, 2);
-                        ui.close();
-                    }
-                });
-                right = right.max(button.rect.right());
+        let (button, _) = egui::menu::MenuButton::new(tl!("Settings")).ui(ui, |ui| {
+            // Three entries, one per page of the settings window.
+            //
+            // The palette list that used to hang under here has gone:
+            // a look owns its colours, so listing six schemes beside
+            // "Configuration" offered choices that either did nothing
+            // or did not belong in a menu. The pages are where they
+            // live now.
+            if ui.button(tl!("Language...")).clicked() {
+                self.open_settings_at(ui, 0);
+                ui.close();
+            }
+            if ui.button(tl!("Configuration...")).clicked() {
+                self.open_settings_at(ui, 1);
+                ui.close();
+            }
+            if ui.button(tl!("Shortcuts...")).clicked() {
+                self.open_settings_at(ui, 2);
+                ui.close();
+            }
+        });
+        right = right.max(button.rect.right());
 
-                let (button, _) = egui::menu::MenuButton::new(tl!("Help")).ui(ui, |ui| {
-                    if ui.button(tl!("About myterm")).clicked() {
-                        // One dialog at a time: they are both centred, and two
-                        // stacked windows over the same spot is a mess.
-                        self.show_history = false;
-                        self.show_about = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .button(t!("Command history..."))
-                        .on_hover_text(t!("Everything typed here, with a search box"))
-                        .clicked()
-                    {
-                        self.show_about = false;
-                        self.show_history = true;
-                        ui.close();
-                    }
-                    if ui.button(tl!("GitHub repository")).clicked() {
-                        ui.ctx()
-                            .open_url(egui::OpenUrl::same_tab(crate::config::REPOSITORY_URL));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tl!("Open settings folder")).clicked() {
-                        let dir = crate::config::store_dir();
-                        let create = dir.clone();
-                        // A config directory is usually local and fast, but a
-                        // home on a hung network mount must not freeze the
-                        // menu that asked for it.
-                        std::thread::spawn(move || {
-                            let _ = std::fs::create_dir_all(&create);
-                        });
-                        open_in_file_manager(&dir);
-                        ui.close();
-                    }
+        let (button, _) = egui::menu::MenuButton::new(tl!("Help")).ui(ui, |ui| {
+            if ui.button(tl!("About myterm")).clicked() {
+                // One dialog at a time: they are both centred, and two
+                // stacked windows over the same spot is a mess.
+                self.show_history = false;
+                self.show_about = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(t!("Command history..."))
+                .on_hover_text(t!("Everything typed here, with a search box"))
+                .clicked()
+            {
+                self.show_about = false;
+                self.show_history = true;
+                ui.close();
+            }
+            if ui.button(tl!("GitHub repository")).clicked() {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::same_tab(crate::config::REPOSITORY_URL));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(tl!("Open settings folder")).clicked() {
+                let dir = crate::config::store_dir();
+                let create = dir.clone();
+                // A config directory is usually local and fast, but a
+                // home on a hung network mount must not freeze the
+                // menu that asked for it. Open it only after the
+                // directory actually exists; otherwise xdg-open can
+                // race the mkdir and fail on the first launch.
+                std::thread::spawn(move || match std::fs::create_dir_all(&create) {
+                    Ok(()) => open_in_file_manager(&create),
+                    Err(err) => log::warn!(
+                        "could not create the settings directory {}: {err}",
+                        create.display()
+                    ),
                 });
-                right = right.max(button.rect.right());
+                ui.close();
+            }
+        });
+        right = right.max(button.rect.right());
         right
     }
 
@@ -5583,7 +5603,11 @@ impl App {
                         Status::Closed(_) => idle,
                     };
                     theme::dot(ui, color);
-                    ui.label(egui::RichText::new(bar.status.label()).size(12.0).color(color));
+                    ui.label(
+                        egui::RichText::new(bar.status.label())
+                            .size(12.0)
+                            .color(color),
+                    );
                     // A message from the last command that had something to
                     // say - an export written, a file saved. Fades out on its
                     // own rather than making the user dismiss a dialog.
@@ -5621,20 +5645,12 @@ impl App {
                     // moving files for. Clicking it opens the full queue.
                     {
                         let jobs = self.queue.jobs();
-                        let running: Vec<_> = jobs
-                            .iter()
-                            .filter(|job| !job.is_finished())
-                            .collect();
+                        let running: Vec<_> =
+                            jobs.iter().filter(|job| !job.is_finished()).collect();
                         if !running.is_empty() {
                             let direction = running[0].direction.arrow();
-                            let done: u64 = running
-                                .iter()
-                                .map(|job| job.snapshot().done)
-                                .sum();
-                            let total: u64 = running
-                                .iter()
-                                .map(|job| job.snapshot().total)
-                                .sum();
+                            let done: u64 = running.iter().map(|job| job.snapshot().done).sum();
+                            let total: u64 = running.iter().map(|job| job.snapshot().total).sum();
                             let text = if running.len() > 1 {
                                 t!(
                                     "{0} {1} transfers  {2}/{3}",
@@ -5710,14 +5726,12 @@ impl App {
         };
         let mut close = false;
         egui::Panel::bottom("send-bar")
-            .frame(
-                theme::bar(ui).inner_margin(Margin {
-                    top: 4,
-                    bottom: 6,
-                    left: 8,
-                    right: 8,
-                }),
-            )
+            .frame(theme::bar(ui).inner_margin(Margin {
+                top: 4,
+                bottom: 6,
+                left: 8,
+                right: 8,
+            }))
             .show(ui, |ui| {
                 close = bar.ui(ui);
             });
@@ -5933,8 +5947,7 @@ impl App {
                 let new_session = if compact {
                     theme::ghost(ui, "+").on_hover_text(t!("New session"))
                 } else {
-                    theme::ghost(ui, t!("+ New session"))
-                        .on_hover_text(t!("New session"))
+                    theme::ghost(ui, t!("+ New session")).on_hover_text(t!("New session"))
                 };
                 if new_session.clicked() {
                     select = Some(usize::MAX);
@@ -6043,9 +6056,10 @@ impl App {
                                 } else if response.clicked() {
                                     select = Some(index);
                                 }
-                                let menu = |ui: &mut Ui, action: &mut Option<(usize, TabMenuAction)>| {
-                                    tab_menu(ui, index, action);
-                                };
+                                let menu =
+                                    |ui: &mut Ui, action: &mut Option<(usize, TabMenuAction)>| {
+                                        tab_menu(ui, index, action);
+                                    };
                                 // A right-click answers on either half of the tab.
                                 close_button.context_menu(|ui| menu(ui, &mut menu_action));
                                 response.context_menu(|ui| menu(ui, &mut menu_action));
@@ -6164,10 +6178,7 @@ impl App {
     /// stays for the keyboard shortcut and the menu, where a stray chord or a
     /// mis-aimed item is the thing worth catching.
     fn close_tab_for_user(&mut self, index: usize, deliberate: bool) {
-        let live = self
-            .tabs
-            .get(index)
-            .is_some_and(|tab| tab.is_live());
+        let live = self.tabs.get(index).is_some_and(|tab| tab.is_live());
         if live && self.store.config.confirm_close && !deliberate {
             self.active = index;
             self.confirm_close = Some(index);
@@ -6207,8 +6218,8 @@ impl App {
         let sessions = self.sidebar_visible();
         let session_switch_right = self.store.config.sidebar_on_right;
         let dock_switch_right = !self.store.config.sftp_on_left;
-        let show_dock = dock_kind == TabKind::Terminal
-            && self.tabs[index].session.protocol.is_remote();
+        let show_dock =
+            dock_kind == TabKind::Terminal && self.tabs[index].session.protocol.is_remote();
         let mut toggle_sidebar = false;
         let show_browser = self.tabs[index].show_browser;
         let kind = self.tabs[index].kind;
@@ -6566,11 +6577,7 @@ impl App {
             copy_on_select: self.store.config.copy_on_select,
             right_click_paste: self.store.config.right_click_paste,
         };
-        let status = self.tabs[index].panes[pane]
-            .status
-            .lock()
-            .unwrap()
-            .clone();
+        let status = self.tabs[index].panes[pane].status.lock().unwrap().clone();
         // Whether this is a local tab decides the wording: a shell that exits
         // is a courtesy, a peer that hangs up is not, and the two were being
         // reported identically.
@@ -6636,9 +6643,9 @@ impl App {
                 &close,
             );
             if broadcasting {
-                response.clone().on_hover_text(t!(
-                    "What you type here is sent to every view of this tab"
-                ));
+                response
+                    .clone()
+                    .on_hover_text(t!("What you type here is sent to every view of this tab"));
             }
         }
 
@@ -6682,17 +6689,17 @@ impl App {
         }
         // The other views' shells, gathered while `view` is still borrowed:
         // the send below happens after its last use, so the borrow can end.
-        let broadcast_to: Vec<Arc<Mutex<Option<Backend>>>> = if tab.broadcast && !out.typed.is_empty()
-        {
-            tab.panes
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != pane)
-                .map(|(_, other)| other.backend.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let broadcast_to: Vec<Arc<Mutex<Option<Backend>>>> =
+            if tab.broadcast && !out.typed.is_empty() {
+                tab.panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != pane)
+                    .map(|(_, other)| other.backend.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         // Broadcast: the bytes this view just typed go to every other view's
         // shell as well, so one command runs everywhere at once. The other
@@ -6716,8 +6723,7 @@ impl App {
         // With right-click-paste on, a plain right click pastes and must not
         // also raise the menu; Shift+right-click is how the menu is reached
         // then, which is the bargain the setting makes.
-        let menu_allowed = !self.store.config.right_click_paste
-            || ui.input(|i| i.modifiers.shift);
+        let menu_allowed = !self.store.config.right_click_paste || ui.input(|i| i.modifiers.shift);
         let action = if menu_allowed {
             terminal_context_menu(&response, split)
         } else {
@@ -6791,9 +6797,8 @@ impl App {
                     }
                     // Output arriving inside the 250 ms scan throttle must
                     // schedule the frame that rescans it.
-                    ui.ctx().request_repaint_after(
-                        std::time::Duration::from_millis(250),
-                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
                     let (total, current) = find.refresh(&mut emu.lock().unwrap());
                     let label = match current {
                         Some(index) if total > 0 => t!("{0} of {1}", index + 1, total),
@@ -7065,7 +7070,11 @@ impl App {
     /// A receiver left behind by a pane the user switched away from can move
     /// the browser when they return, and its result is no longer authoritative.
     fn cancel_follow_for(&mut self, index: usize, pane: usize) {
-        if let Some(pane) = self.tabs.get_mut(index).and_then(|tab| tab.panes.get_mut(pane)) {
+        if let Some(pane) = self
+            .tabs
+            .get_mut(index)
+            .and_then(|tab| tab.panes.get_mut(pane))
+        {
             pane.cwd_check = None;
             pane.probe_rx = None;
             pane.force_probe = false;
@@ -7659,16 +7668,22 @@ fn side_tab_row(
             Sense::hover(),
         )
     } else {
-        ui.interact(close, ui.id().with(("side-tab-close", index)), Sense::click())
+        ui.interact(
+            close,
+            ui.id().with(("side-tab-close", index)),
+            Sense::click(),
+        )
     };
     let lit = response.hovered() || close_button.hovered();
     let radius = egui::CornerRadius::same(7);
 
     if selected {
-        ui.painter().rect_filled(rect, radius, theme::accent_dim(ui));
+        ui.painter()
+            .rect_filled(rect, radius, theme::accent_dim(ui));
         // The leading bar: a sidebar's way of saying "this is the one".
         let bar = Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height()));
-        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), accent);
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::same(2), accent);
     } else if lit {
         ui.painter()
             .rect_filled(rect, radius, v.widgets.hovered.weak_bg_fill);
@@ -7722,7 +7737,11 @@ fn side_tab_row(
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(12.0),
-        if selected || lit { text } else { text.gamma_multiply(0.88) },
+        if selected || lit {
+            text
+        } else {
+            text.gamma_multiply(0.88)
+        },
     );
 
     if views > 1 {
@@ -7737,11 +7756,8 @@ fn side_tab_row(
     if news {
         // A dot rather than the horizontal strip's tint: on a row that already
         // has a status colour, a second colour needs to be a shape.
-        ui.painter().circle_filled(
-            Pos2::new(rect.right() - 4.0, rect.top() + 5.0),
-            2.5,
-            accent,
-        );
+        ui.painter()
+            .circle_filled(Pos2::new(rect.right() - 4.0, rect.top() + 5.0), 2.5, accent);
     }
     let hovered = close_button.hovered();
     if hovered {
@@ -7962,8 +7978,7 @@ fn welcome_row(ui: &mut Ui, width: f32, glyph: &str, title: &str, detail: &str) 
     // No hover text: the row already says its name in full, and a tooltip that
     // repeats it lands on the row below - which is what made the second and
     // third entries look like they had overlapping labels.
-    response.on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// Turn the stored setting into the language to use right now.
@@ -8142,8 +8157,7 @@ impl App {
                     // unticking it changed nothing until the next tab - which
                     // is why it looked like the setting did not work.
                     let suggest_was = self.store.config.history_suggest;
-                    let encryption_manageable =
-                        !self.read_only || self.store.sessions_locked();
+                    let encryption_manageable = !self.read_only || self.store.sessions_locked();
                     if dialogs::settings_dialog(
                         ui,
                         &mut self.store.config,
@@ -8313,10 +8327,7 @@ impl App {
             self.show_about = false;
         }
 
-        if !self.read_only
-            && self.security.is_none()
-            && self.store.needs_encryption_prompt()
-        {
+        if !self.read_only && self.security.is_none() && self.store.needs_encryption_prompt() {
             self.security = super::security::SecurityDialog::initial(&self.store);
         }
         if let Some(dialog) = &mut self.security {
@@ -8420,10 +8431,7 @@ impl App {
     fn sync_history_cipher(&mut self) {
         let key = self.store.history_key();
         let dir = self.store.directory().to_path_buf();
-        self.history
-            .lock()
-            .unwrap()
-            .sync_key(&dir, key);
+        self.history.lock().unwrap().sync_key(&dir, key);
     }
 
     /// Write the command history when the last write is old enough.
@@ -8926,9 +8934,15 @@ impl App {
             // and stored only once the connection is actually up.
             // Which secret, if any, is worth remembering from this answer.
             let secret = match (&reply, &pending.request.challenge) {
-                (Reply::Secret(secret), Challenge::Password { host, port, username, .. }) => {
-                    Some((host.clone(), *port, username.clone(), secret.clone()))
-                }
+                (
+                    Reply::Secret(secret),
+                    Challenge::Password {
+                        host,
+                        port,
+                        username,
+                        ..
+                    },
+                ) => Some((host.clone(), *port, username.clone(), secret.clone())),
                 // A server that offers only keyboard-interactive - the PAM
                 // default on Ubuntu and Kylin - asks for the password as a
                 // single no-echo prompt. It never produces a `Password`
@@ -8938,7 +8952,13 @@ impl App {
                 // uses.
                 (
                     Reply::Responses(answers),
-                    Challenge::KeyboardInteractive { host, port, username, prompts, .. },
+                    Challenge::KeyboardInteractive {
+                        host,
+                        port,
+                        username,
+                        prompts,
+                        ..
+                    },
                 ) if answers.len() == 1
                     && !answers[0].is_empty()
                     // The same check the auto-answer path uses, so the two
@@ -9096,11 +9116,9 @@ impl App {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(t!(
-                        "They are deleted with it, and there is no undo."
-                    ))
-                    .size(11.5)
-                    .color(theme::tones(ui).2),
+                    egui::RichText::new(t!("They are deleted with it, and there is no undo."))
+                        .size(11.5)
+                        .color(theme::tones(ui).2),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -9180,7 +9198,10 @@ impl App {
             TerminalMenuAction::Copy => self.copy_selection_of(index, ctx),
             TerminalMenuAction::Paste => self.paste_into(index),
             TerminalMenuAction::SelectAll => {
-                if let Some(view) = self.tabs.get_mut(index).and_then(|tab| tab.panes.get_mut(pane))
+                if let Some(view) = self
+                    .tabs
+                    .get_mut(index)
+                    .and_then(|tab| tab.panes.get_mut(pane))
                 {
                     let (rows, cols) = view.emu.lock().unwrap().size();
                     view.view.selection = Some(term_widget::Selection {
@@ -9332,19 +9353,13 @@ fn terminal_context_menu(response: &egui::Response, split: bool) -> Option<Termi
                     t!("Close view\tCtrl+Shift+X"),
                     TerminalMenuAction::CloseView,
                 ),
-                (
-                    t!("Close other views"),
-                    TerminalMenuAction::CloseOtherViews,
-                ),
+                (t!("Close other views"), TerminalMenuAction::CloseOtherViews),
                 (
                     t!("Close views to the right"),
                     TerminalMenuAction::CloseViewsAfter,
                 ),
             ],
-            vec![(
-                t!("Close tab\tCtrl+Shift+W"),
-                TerminalMenuAction::CloseTab,
-            )],
+            vec![(t!("Close tab\tCtrl+Shift+W"), TerminalMenuAction::CloseTab)],
         ]
         .into_iter()
         .enumerate()
@@ -9469,7 +9484,6 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
     }
 
-
     /// A background tab that printed something is marked; looking at it clears
     /// the mark, and a tab that has printed nothing is never marked.
     ///
@@ -9532,7 +9546,11 @@ mod tests {
         app.tabs[0].panes[1].emu.lock().unwrap().visible_tick = 1;
         app.tabs[0].mark_seen();
 
-        app.tabs[0].panes[1].emu.lock().unwrap().feed(b"new line\r\n");
+        app.tabs[0].panes[1]
+            .emu
+            .lock()
+            .unwrap()
+            .feed(b"new line\r\n");
         assert!(
             app.tabs[0].has_news(),
             "the quiet view's output was hidden by its busier sibling"
@@ -9848,14 +9866,7 @@ mod tests {
     fn a_transfer_tab_never_asks_for_a_shell() {
         let (app, _dir) = test_app();
         let session = app.store.config.new_session(Protocol::Scp);
-        let pane = Pane::new(
-            1,
-            &session,
-            1000,
-            &app.palette,
-            app.history.clone(),
-            true,
-        );
+        let pane = Pane::new(1, &session, 1000, &app.palette, app.history.clone(), true);
         assert!(!pane.wants_shell, "a transfer tab wants no shell");
 
         let ssh = app.store.config.new_session(Protocol::Ssh);
@@ -9889,7 +9900,10 @@ mod tests {
         *app.tabs[0].pane().status.lock().unwrap() = Status::Connecting;
         app.poll_connections();
         assert!(
-            matches!(*app.tabs[0].pane().status.lock().unwrap(), Status::Connecting),
+            matches!(
+                *app.tabs[0].pane().status.lock().unwrap(),
+                Status::Connecting
+            ),
             "a tab that has not connected yet must keep dialling"
         );
 
@@ -9900,7 +9914,10 @@ mod tests {
         let ended = app.poll_connections();
         assert!(ended, "the loss must be announced");
         assert!(
-            matches!(*app.tabs[0].pane().status.lock().unwrap(), Status::Closed(_)),
+            matches!(
+                *app.tabs[0].pane().status.lock().unwrap(),
+                Status::Closed(_)
+            ),
             "a dead transport closes the tab"
         );
     }
@@ -10079,8 +10096,16 @@ mod tests {
         let taken = app.take_shortcuts(&ctx);
         assert!(taken.is_empty(), "Alt+B is not a myterm shortcut");
         let left = ctx.input(|i| i.events.clone());
-        assert!(left.iter().any(|event| matches!(event, Event::Key { key: egui::Key::B, .. })));
-        assert!(left.iter().any(|event| matches!(event, Event::Text(text) if text == "b")));
+        assert!(left.iter().any(|event| matches!(
+            event,
+            Event::Key {
+                key: egui::Key::B,
+                ..
+            }
+        )));
+        assert!(left
+            .iter()
+            .any(|event| matches!(event, Event::Text(text) if text == "b")));
         let mut output = ctx.end_pass();
         output.textures_delta.clear();
     }
@@ -10088,7 +10113,8 @@ mod tests {
     /// The `ssh` line a tab copies must reach the same host as the session
     /// without carrying the password or the key's contents along.
     #[test]
-    fn copying_a_connection_describes_the_session_and_nothing_private() {        use super::*;
+    fn copying_a_connection_describes_the_session_and_nothing_private() {
+        use super::*;
         let mut session = Session::new(Protocol::Ssh);
         session.username = "deploy".into();
         session.host = "10.0.0.4".into();
@@ -10224,7 +10250,10 @@ mod tests {
         app.close_tab(0);
         assert_eq!(app.tabs[app.active].session.name, "B");
         assert_eq!(app.confirm_restart_tab, Some(0));
-        assert!(matches!(app.name_prompt.as_ref().map(|p| &p.kind), Some(NameKind::RenameTab(0))));
+        assert!(matches!(
+            app.name_prompt.as_ref().map(|p| &p.kind),
+            Some(NameKind::RenameTab(0))
+        ));
 
         app.close_tab(0);
         assert_eq!(app.tabs[app.active].session.name, "C");
@@ -10268,14 +10297,18 @@ mod tests {
         app.remember_password(&wanted, "test-password");
 
         assert_eq!(
-            app.store.sessions[0].password.as_str(), "test-password",
+            app.store.sessions[0].password.as_str(),
+            "test-password",
             "the bookmark has to hold the password that worked"
         );
         assert!(app.dirty, "and the file has to be written");
 
         // What was stored is what a later connect looks up.
         let want = app.store.sessions[0].clone();
-        assert_eq!(app.store.saved_password(&want).as_deref(), Some("test-password"));
+        assert_eq!(
+            app.store.saved_password(&want).as_deref(),
+            Some("test-password")
+        );
     }
 
     /// A password saved for one bookmark is not found for another.
@@ -10338,7 +10371,8 @@ mod tests {
         // waiting" half here, then land it through the same call the UI makes.
         app.poll_connections();
         assert_eq!(
-            app.store.sessions[0].password.as_str(), "",
+            app.store.sessions[0].password.as_str(),
+            "",
             "a dead transport must not count as success"
         );
         app.remember_password(&wanted, "typed");
@@ -10440,10 +10474,7 @@ mod tests {
         {
             let tab = &app.tabs[0];
             assert!(
-                matches!(
-                    *tab.panes[0].status.lock().unwrap(),
-                    Status::Running
-                ),
+                matches!(*tab.panes[0].status.lock().unwrap(), Status::Running),
                 "a local tab is live as soon as it is opened, with no transport to dial"
             );
             let backend = tab.panes[0].backend.lock().unwrap();
@@ -10788,7 +10819,10 @@ mod tests {
         }
         for (rows, cols) in &sizes {
             assert!(*rows >= 4, "a view has no rows: {sizes:?}");
-            assert!(*cols >= 40, "a stacked view should keep the full width: {sizes:?}");
+            assert!(
+                *cols >= 40,
+                "a stacked view should keep the full width: {sizes:?}"
+            );
         }
         assert_eq!(
             sizes[0].1, sizes[1].1,
@@ -10860,8 +10894,8 @@ mod tests {
             for close_at in 0..6usize {
                 let (mut app, _dir) = test_app();
                 let mut seeded = app.store.config.new_session(Protocol::Ssh);
-        seeded.host = "10.0.0.1".into();
-        app.new_tab(seeded);
+                seeded.host = "10.0.0.1".into();
+                app.new_tab(seeded);
                 for _ in 0..5 {
                     app.split_tab(0, false);
                 }
@@ -10999,8 +11033,7 @@ mod tests {
         seeded.host = "10.0.0.1".into();
         app.new_tab(seeded);
         // A screen with something to look for.
-        app.tabs[0]
-            .panes[0]
+        app.tabs[0].panes[0]
             .emu
             .lock()
             .unwrap()
@@ -11032,8 +11065,7 @@ mod tests {
 
         // Output that arrives while the bar is open must not leave a stale
         // hit list behind.
-        app.tabs[0]
-            .panes[0]
+        app.tabs[0].panes[0]
             .emu
             .lock()
             .unwrap()
@@ -11063,8 +11095,7 @@ mod tests {
         let selected = app.tabs[0].find.as_ref().unwrap().current_absolute;
         // A later output burst refreshes the hit list but must not drag the
         // user back to the newest match.
-        app.tabs[0]
-            .panes[0]
+        app.tabs[0].panes[0]
             .emu
             .lock()
             .unwrap()
@@ -11170,9 +11201,7 @@ mod tests {
             "the target must be quoted: {line}"
         );
         assert!(
-            !line.contains("; rm -rf ~ ")
-                && line.matches(';').count() == 1
-                && line.contains('\''),
+            !line.contains("; rm -rf ~ ") && line.matches(';').count() == 1 && line.contains('\''),
             "an unquoted metacharacter could run: {line}"
         );
 
@@ -11216,7 +11245,11 @@ mod tests {
                 },
             ],
         });
-        assert_eq!(landed, vec![None, Some(0)], "the hole is recorded, not skipped");
+        assert_eq!(
+            landed,
+            vec![None, Some(0)],
+            "the hole is recorded, not skipped"
+        );
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.tabs[0].session.host, "10.0.0.9");
     }
@@ -11254,7 +11287,10 @@ mod tests {
             report: Some(path.into()),
             tabs: vec![
                 tab(first, "a"),
-                RecoveryTab { live: false, state: TabState::default() },
+                RecoveryTab {
+                    live: false,
+                    state: TabState::default(),
+                },
                 tab(second, "c"),
             ],
             ..Default::default()
@@ -11308,14 +11344,22 @@ mod tests {
         });
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 300.0));
         ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
             |ui| {
                 let dismiss = app.recovery_notice.as_ref().unwrap().show(ui);
                 assert!(screen.contains_rect(dismiss.rect));
-                assert!(ui.available_height() >= 180.0, "the banner should stay compact");
+                assert!(
+                    ui.available_height() >= 180.0,
+                    "the banner should stay compact"
+                );
                 dismiss.request_focus();
             },
-        ).textures_delta.clear();
+        )
+        .textures_delta
+        .clear();
         ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -11329,7 +11373,9 @@ mod tests {
                 ..Default::default()
             },
             |ui| app.show_recovery_banner(ui),
-        ).textures_delta.clear();
+        )
+        .textures_delta
+        .clear();
         assert!(app.recovery_notice.is_none());
     }
 
@@ -11504,7 +11550,10 @@ mod tests {
         });
         app.deliver_send_bar();
         // The first is out immediately.
-        assert!(matches!(rx.try_recv(), Ok(crate::ssh::client::TermInput::Data(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::ssh::client::TermInput::Data(_))
+        ));
         assert!(
             rx.try_recv().is_err(),
             "the second must wait for the delay, not follow at once"
@@ -11512,7 +11561,11 @@ mod tests {
         // Looking again before the delay is up still sends nothing.
         app.pump_send_queue();
         assert!(rx.try_recv().is_err(), "the delay was not respected");
-        assert_eq!(app.send_queue.len(), 1, "the second command is still queued");
+        assert_eq!(
+            app.send_queue.len(),
+            1,
+            "the second command is still queued"
+        );
     }
 
     /// A split's direction is read from the tree, not from a position.
@@ -11567,9 +11620,18 @@ mod tests {
         // views keep their own orientations.
         assert!(tab.remove_pane(0), "four views can lose one");
         assert_eq!(tab.panes.len(), 3);
-        assert!(split_is_stacked(&tab.splits, 0), "the old view 1 is still stacked");
-        assert!(!split_is_stacked(&tab.splits, 1), "the old view 2 is still flat");
-        assert!(!split_is_stacked(&tab.splits, 2), "the old view 3 is still flat");
+        assert!(
+            split_is_stacked(&tab.splits, 0),
+            "the old view 1 is still stacked"
+        );
+        assert!(
+            !split_is_stacked(&tab.splits, 1),
+            "the old view 2 is still flat"
+        );
+        assert!(
+            !split_is_stacked(&tab.splits, 2),
+            "the old view 3 is still flat"
+        );
     }
 
     /// The saved active index counts the same tabs the saved list keeps.
@@ -11781,7 +11843,10 @@ mod tests {
         // The first call has nothing saved yet, so it writes.
         app.layout_saved = None;
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
+        assert!(crate::persist::flush_path(
+            &path,
+            std::time::Duration::from_secs(10)
+        ));
         assert!(path.exists(), "the first autosave did not write a layout");
         let first = std::fs::read(&path).unwrap();
 
@@ -11802,7 +11867,10 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
+        assert!(crate::persist::flush_path(
+            &path,
+            std::time::Duration::from_secs(10)
+        ));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             first,
@@ -11884,7 +11952,10 @@ mod tests {
 
         let mut state = app.window_state();
         let text = toml::to_string(&state).unwrap();
-        assert!(!text.contains("layout-secret"), "a startup secret was saved");
+        assert!(
+            !text.contains("layout-secret"),
+            "a startup secret was saved"
+        );
         assert!(state.tabs[0].session.startup_script.is_empty());
         assert!(state.tabs[0].session.startup_command.is_empty());
 
@@ -12103,10 +12174,7 @@ mod tests {
             let mut frame = eframe::Frame::_new_kittest();
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        Pos2::ZERO,
-                        egui::vec2(1200.0, 760.0),
-                    )),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 760.0))),
                     events,
                     ..Default::default()
                 },
@@ -12320,7 +12388,10 @@ mod tests {
         app.new_tab(seeded);
         app.layout_saved = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         app.autosave_layout(&ctx);
-        assert!(crate::persist::flush_path(&path, std::time::Duration::from_secs(10)));
+        assert!(crate::persist::flush_path(
+            &path,
+            std::time::Duration::from_secs(10)
+        ));
         assert_ne!(
             std::fs::read(&path).unwrap(),
             before,
@@ -12357,7 +12428,10 @@ mod tests {
                 "the layout carried a password"
             );
         }
-        assert_eq!(state.tabs[0].session.name, "prod", "the session itself is kept");
+        assert_eq!(
+            state.tabs[0].session.name, "prod",
+            "the session itself is kept"
+        );
     }
 
     #[test]

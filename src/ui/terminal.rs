@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Align2, Color32, Context, CornerRadius, CursorIcon, EventFilter, FontId, Layout, Modifiers,
-    Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, EventFilter, FontId, Layout,
+    Modifiers, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use vt100::{Color, MouseProtocolMode};
 
@@ -234,9 +234,8 @@ impl State {
             });
         if spawned.is_ok() {
             self.clipboard_rx = Some(rx);
-            self.clipboard_deadline = Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(2),
-            );
+            self.clipboard_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         }
     }
 
@@ -255,7 +254,21 @@ impl State {
         };
         self.clipboard_rx = None;
         self.clipboard_deadline = None;
-        text
+        // The selection owner decides how much text there is, and nothing on
+        // the path capped it: a huge clipboard became one copy here, one in
+        // `paste`, and one more appended to the tracked line. Refusing is the
+        // only safe answer - truncating could cut a command in half.
+        match text {
+            Some(text) if text.len() <= MAX_PASTE_BYTES => Some(text),
+            Some(text) => {
+                log::warn!(
+                    "refusing a {}-byte clipboard paste; the limit is {MAX_PASTE_BYTES}",
+                    text.len()
+                );
+                None
+            }
+            None => None,
+        }
     }
 }
 
@@ -264,6 +277,16 @@ impl State {
 /// `Line` events are one notch each; touchpads send many small `Point` deltas
 /// for one gesture. Accumulating them keeps Ctrl+wheel from racing.
 const WHEEL_POINTS_PER_NOTCH: f32 = 50.0;
+
+/// The largest clipboard paste accepted. The selection owner decides how much
+/// text there is, so without a cap one paste could hold three copies of a
+/// multi-hundred-megabyte string at once.
+const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How much of the line being typed is tracked for history and suggestions.
+/// Nothing reads past this, and a line this long is not a command anyone will
+/// run again.
+const MAX_TRACKED_LINE: usize = 64 * 1024;
 
 /// Turn accumulated wheel points into whole zoom notches.
 fn wheel_notches(accumulator: &mut f32, points: f32) -> i32 {
@@ -489,7 +512,10 @@ fn take_suggestion_key(st: &mut State, event: &egui::Event) -> bool {
         egui::Key::Tab | egui::Key::Enter if st.pick_moved => {
             if let Some(history) = &st.history {
                 let line = st.line.clone();
-                let found = history.lock().unwrap().matches(&line, crate::history::SUGGESTIONS);
+                let found = history
+                    .lock()
+                    .unwrap()
+                    .matches(&line, crate::history::SUGGESTIONS);
                 if let Some(picked) = found.get(st.pick.min(found.len().saturating_sub(1))) {
                     st.apply = Some(picked.clone());
                 }
@@ -538,11 +564,7 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
             if st.line_origin.is_none() && !text.is_empty() {
                 st.line_origin = caret_origin(emu);
             }
-            for ch in text.chars() {
-                if !ch.is_control() {
-                    st.line.push(ch);
-                }
-            }
+            append_tracked_line(st, text, true);
         }
         // A Chinese/IME commit is typing too, but it does not arrive as a
         // `Text` event. Without this arm every IME-entered command was sent to
@@ -551,11 +573,7 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
             if st.line_origin.is_none() && !text.is_empty() {
                 st.line_origin = caret_origin(emu);
             }
-            for ch in text.chars() {
-                if !ch.is_control() {
-                    st.line.push(ch);
-                }
-            }
+            append_tracked_line(st, text, true);
         }
         egui::Event::Key {
             key,
@@ -589,10 +607,7 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
                 // not follow it. Dropping the origin makes the next Enter read
                 // the whole visible row instead of trusting a stale start, and
                 // costs only a suggestion until the line is retyped.
-                egui::Key::ArrowLeft
-                | egui::Key::ArrowRight
-                | egui::Key::Home
-                | egui::Key::End => {
+                egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home | egui::Key::End => {
                     st.line_origin = None;
                 }
                 _ => {}
@@ -609,10 +624,38 @@ fn track_line(st: &mut State, event: &egui::Event, held: Modifiers, emu: &Arc<Mu
                 if st.line_origin.is_none() && !text.is_empty() {
                     st.line_origin = caret_origin(emu);
                 }
-                st.line.push_str(text);
+                // `st.line` is only ever read to decide what a later Enter
+                // filed, so a line too long to be a command does not need to be
+                // held in full. Without a cap one paste parked the whole
+                // clipboard here for as long as the prompt stayed open.
+                append_tracked_line(st, text, false);
             }
         }
         _ => {}
+    }
+}
+
+/// Append as much of `text` as fits in the tracked-line byte budget.
+///
+/// The budget is in bytes, while `chars()` is not, so each character's UTF-8
+/// length is charged explicitly. `drop_controls` keeps the line model from
+/// accepting control characters as typed text.
+fn append_tracked_line(st: &mut State, text: &str, drop_controls: bool) {
+    if st.line.len() >= MAX_TRACKED_LINE {
+        return;
+    }
+    let room = MAX_TRACKED_LINE - st.line.len();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        if drop_controls && ch.is_control() {
+            continue;
+        }
+        let width = ch.len_utf8();
+        if used + width > room {
+            break;
+        }
+        st.line.push(ch);
+        used += width;
     }
 }
 
@@ -1083,7 +1126,12 @@ fn paint_stamps(
     // the eye almost always repeat the same clock. Formatting once per distinct
     // moment rather than once per row keeps this off the frame's hot path.
     let mut last: Option<(std::time::SystemTime, String)> = None;
-    for (index, at) in stamps.iter().skip(page_start).take(rows as usize).enumerate() {
+    for (index, at) in stamps
+        .iter()
+        .skip(page_start)
+        .take(rows as usize)
+        .enumerate()
+    {
         let y = cells.min.y + index as f32 * cell.y + cell.y * 0.5;
         if last.as_ref().map(|(when, _)| when) != Some(at) {
             last = Some((*at, format!("[{}]", crate::util::clock_time(*at))));
@@ -1355,8 +1403,7 @@ pub fn show(
     let (want_cols, want_rows) = fit(fits, style.grid.cell);
     let (rows, cols) = {
         let mut term = emu.lock().unwrap();
-        let (cell_width, cell_height) =
-            cell_pixels(style.grid.cell, ui.ctx().pixels_per_point());
+        let (cell_width, cell_height) = cell_pixels(style.grid.cell, ui.ctx().pixels_per_point());
         term.set_cell_pixels(cell_width, cell_height);
         if (want_cols, want_rows) != term.size() {
             out.resized = Some(term.resize(want_rows, want_cols));
@@ -1373,7 +1420,9 @@ pub fn show(
     // before the count was worked out - subtracting it again here would paint
     // the last eleven columns outside the widget and clip them.
     let size = Vec2::new(
-        (span.x + gutter_width).min(available.x).max(style.grid.cell.x),
+        (span.x + gutter_width)
+            .min(available.x)
+            .max(style.grid.cell.x),
         span.y.min(available.y).max(style.grid.cell.y),
     ) + Vec2::new(2.0 * style.pad, 2.0 * style.pad + strip);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -1424,7 +1473,10 @@ pub fn show(
     };
     let cells = Rect::from_min_size(
         Pos2::new(cells.left() + gutter, cells.top()),
-        Vec2::new((cells.width() - gutter).max(style.grid.cell.x), cells.height()),
+        Vec2::new(
+            (cells.width() - gutter).max(style.grid.cell.x),
+            cells.height(),
+        ),
     );
     ui.painter().rect(
         rect,
@@ -1600,9 +1652,8 @@ pub fn show(
                 let _ = button;
             }
         } else if let Some(sel) = st.selection.take() {
-            let deliberate =
-                pointer.button_double_clicked(egui::PointerButton::Primary)
-                    || pointer.button_triple_clicked(egui::PointerButton::Primary);
+            let deliberate = pointer.button_double_clicked(egui::PointerButton::Primary)
+                || pointer.button_triple_clicked(egui::PointerButton::Primary);
             let sel = widen(emu, sel, &pointer);
             if sel.is_empty() && !deliberate {
                 // A plain click: clear the old selection.
@@ -1663,9 +1714,9 @@ pub fn show(
                     // vim, less and tmux asked for mouse reports: the wheel
                     // belongs to them, and scrolling the local scrollback at
                     // the same time would move the view away from the cursor.
-                    if let Some(cell) = active_cell.or_else(|| {
-                        hover.and_then(|p| cell_at(cells, style.grid.cell, p))
-                    }) {
+                    if let Some(cell) = active_cell
+                        .or_else(|| hover.and_then(|p| cell_at(cells, style.grid.cell, p)))
+                    {
                         let button = if lines > 0 {
                             MOUSE_WHEEL_UP
                         } else {
@@ -1695,7 +1746,15 @@ pub fn show(
 
     // ---- keyboard -------------------------------------------------------
     if focused {
-        keyboard(ui, emu, backend, st, term_state, &mut out, style.report_input);
+        keyboard(
+            ui,
+            emu,
+            backend,
+            st,
+            term_state,
+            &mut out,
+            style.report_input,
+        );
     }
 
     // Paint after input so a drag's new endpoint is visible in this frame,
@@ -1834,7 +1893,10 @@ fn suggestions(
     if st.line.trim().is_empty() {
         return;
     }
-    let matches = history.lock().unwrap().matches(&st.line, crate::history::SUGGESTIONS);
+    let matches = history
+        .lock()
+        .unwrap()
+        .matches(&st.line, crate::history::SUGGESTIONS);
     if matches.is_empty() {
         st.pick = 0;
         return;
@@ -2108,11 +2170,7 @@ fn cell_pixels(cell: Vec2, pixels_per_point: f32) -> (u16, u16) {
     } else {
         1.0
     };
-    let convert = |value: f32| {
-        (value * scale)
-            .round()
-            .clamp(1.0, f32::from(u16::MAX)) as u16
-    };
+    let convert = |value: f32| (value * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
     (convert(cell.x), convert(cell.y))
 }
 
@@ -2176,9 +2234,10 @@ fn allowed_link(url: &str) -> bool {
     !url.is_empty()
         && url.len() <= MAX_LINK
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
-        && ["https://", "http://", "ftp://"]
-            .iter()
-            .any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
+        && ["https://", "http://", "ftp://"].iter().any(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
 }
 
 /// The URL covering `column` in a row given one cell per grid column, if any.
@@ -2213,7 +2272,11 @@ fn url_at(columns: &[String], column: usize) -> Option<String> {
     let mut search_from = 0;
     while let Some(at) = ["https://", "http://", "ftp://"]
         .iter()
-        .filter_map(|scheme| trimmed[search_from..].find(scheme).map(|i| (i + search_from, *scheme)))
+        .filter_map(|scheme| {
+            trimmed[search_from..]
+                .find(scheme)
+                .map(|i| (i + search_from, *scheme))
+        })
         .min_by_key(|(start, _)| *start)
     {
         let (start, scheme) = at;
@@ -2253,17 +2316,14 @@ fn trim_sentence_punctuation<'a>(url: &'a str, scheme: &str) -> &'a str {
     let mut end = url.len();
     loop {
         let candidate = &url[..end];
-        let drop = candidate
-            .chars()
-            .last()
-            .is_some_and(|last| match last {
-                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | ']' | '}' => true,
-                ')' => {
-                    // Keep it when the address opened one: a Wikipedia link.
-                    candidate.matches(')').count() > candidate.matches('(').count()
-                }
-                _ => false,
-            });
+        let drop = candidate.chars().last().is_some_and(|last| match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | ']' | '}' => true,
+            ')' => {
+                // Keep it when the address opened one: a Wikipedia link.
+                candidate.matches(')').count() > candidate.matches('(').count()
+            }
+            _ => false,
+        });
         if !drop || end <= scheme.len() {
             break;
         }
@@ -2277,7 +2337,13 @@ fn trim_sentence_punctuation<'a>(url: &'a str, scheme: &str) -> &'a str {
 /// It only appears once there is anything to scroll back through, so a fresh
 /// screen keeps every pixel. Dragging it walks the scrollback; clicking beside
 /// it jumps the view to that point.
-fn scrollbar(ui: &mut Ui, emu: &Arc<Mutex<Emulator>>, cells: Rect, style: &Style<'_>, rows: u16) -> bool {
+fn scrollbar(
+    ui: &mut Ui,
+    emu: &Arc<Mutex<Emulator>>,
+    cells: Rect,
+    style: &Style<'_>,
+    rows: u16,
+) -> bool {
     let (history, offset) = {
         let mut term = emu.lock().unwrap();
         (term.history_len(), term.scroll_offset)
@@ -2392,6 +2458,7 @@ fn keyboard(
     }
 }
 
+#[allow(deprecated)] // Enabled/Disabled are our fallback bridge until egui replaces them.
 fn keyboard_events(
     events: &mut Vec<egui::Event>,
     emu: &Arc<Mutex<Emulator>>,
@@ -2404,12 +2471,12 @@ fn keyboard_events(
     // IME and key events can arrive in either order within a frame. Reserve
     // the whole batch for composition, including the key that accepts/cancels
     // a candidate, so Enter cannot accidentally execute the shell command.
-    let composing = !st.ime.text.is_empty()
-        || events.iter().any(|event| {
-            matches!(event,
+    let has_composition = events.iter().any(|event| {
+        matches!(event,
             egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text))
                 if !text.is_empty())
-        });
+    });
+    let mut composing = !st.ime.text.is_empty() || has_composition;
     // `Event::Text` already carries the keyboard layout and the shift state, so
     // printable keys must not be encoded a second time from their key event.
     // Text that accompanies a Ctrl/Alt key is a chord side effect, not typing;
@@ -2434,6 +2501,10 @@ fn keyboard_events(
     });
     let mut keep = Vec::new();
     let mut bytes = Vec::new();
+    // A commit ends composition, but an accepting key can arrive after it in
+    // the same frame. Keep swallowing that key; stop swallowing ordinary text,
+    // which is real typing that followed the candidate.
+    let mut committed = false;
     for event in std::mem::take(events) {
         // While the list is open the arrow keys belong to it, not to the
         // shell. When it is closed nothing is intercepted, so Up and Down keep
@@ -2446,7 +2517,18 @@ fn keyboard_events(
         // its own input; whatever is typed there is not a command line, so the
         // buffer is neither followed nor filed. Without this, quitting vim with
         // `:wq` put `:wq` in the shell history.
-        if state.alternate_screen {
+        //
+        // A key the input method owns is skipped here too: an Enter consumed by
+        // a candidate still ran `commit_line`, which took the tracked line and
+        // reset the suggestion state while no CR ever reached the shell.
+        let swallowed = match &event {
+            egui::Event::Key { .. } => composing || committed,
+            egui::Event::Text(_) => composing && !committed,
+            _ => false,
+        };
+        if swallowed {
+            // Nothing to track; the match below drops the event.
+        } else if state.alternate_screen {
             st.line.clear();
             st.line_origin = None;
             st.pasted = false;
@@ -2463,14 +2545,34 @@ fn keyboard_events(
                 } => {
                     st.ime.text = text;
                     st.ime.active_range = active_range_chars;
+                    if st.ime.text.is_empty() && !has_composition {
+                        composing = false;
+                    }
                 }
                 egui::ImeEvent::Commit(text) => {
                     bytes.extend_from_slice(text.as_bytes());
                     st.ime = Composition::default();
+                    committed = true;
                 }
-                _ => {}
+                // The input method went away mid-composition. Nothing else
+                // will ever clear the preedit, so leaving it set made
+                // `composing` true on every later frame and swallowed every
+                // keystroke from then on - the terminal looked like it had no
+                // keyboard at all until focus moved away and back.
+                egui::ImeEvent::Disabled => {
+                    st.ime = Composition::default();
+                    composing = false;
+                }
+                egui::ImeEvent::Enabled => {}
+                // The terminal grid is not an editable text buffer; deleting
+                // surrounding text is the IME's business, not the shell's.
+                egui::ImeEvent::DeleteSurrounding { .. } => {}
             },
-            egui::Event::Key { .. } | egui::Event::Text(_) if composing => {}
+            // Keys stay reserved after a commit in the same batch (the Enter
+            // that accepted the candidate must not run the command), but text
+            // that follows the commit is ordinary typing.
+            egui::Event::Text(_) if composing && !committed => {}
+            egui::Event::Key { .. } if composing || committed => {}
             egui::Event::Key {
                 key,
                 pressed: true,
@@ -2519,8 +2621,7 @@ fn keyboard_events(
                 if held.ctrl || held.alt {
                     let first = text.chars().next();
                     if first.is_some_and(|c| {
-                        chord_chars.contains(&c.to_ascii_lowercase())
-                            || chord_chars.contains(&c)
+                        chord_chars.contains(&c.to_ascii_lowercase()) || chord_chars.contains(&c)
                     }) {
                         continue;
                     }
@@ -2533,12 +2634,26 @@ fn keyboard_events(
                             .unwrap_or_default(),
                     );
                 } else if text.chars().count() > 1 {
+                    if text.len() > MAX_PASTE_BYTES {
+                        log::warn!(
+                            "refusing a {}-byte text event; the limit is {MAX_PASTE_BYTES}",
+                            text.len()
+                        );
+                        continue;
+                    }
                     bytes.extend_from_slice(text.as_bytes());
                 } else {
                     keep.push(event.clone());
                 }
             }
             egui::Event::Paste(ref text) => {
+                if text.len() > MAX_PASTE_BYTES {
+                    log::warn!(
+                        "refusing a {}-byte paste event; the limit is {MAX_PASTE_BYTES}",
+                        text.len()
+                    );
+                    continue;
+                }
                 bytes.extend(encoder.paste(text));
             }
             egui::Event::Copy | egui::Event::Cut => match st.selection {
@@ -2702,10 +2817,12 @@ mod tests {
             "git commit -m 'cd /tmp'",
             "printf 'pushd'",
         ] {
-            assert!(!looks_like_directory_command(line), "false positive {line:?}");
+            assert!(
+                !looks_like_directory_command(line),
+                "false positive {line:?}"
+            );
         }
     }
-
 
     /// Typing is followed until Enter, which files the line in the history and
     /// starts a new one; Backspace and Ctrl+C take it back.
@@ -2717,7 +2834,12 @@ mod tests {
         st.history = Some(history.clone());
 
         for ch in "ls -l".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         assert_eq!(st.line, "ls -l");
 
@@ -2767,10 +2889,16 @@ mod tests {
         let mut st = State::default();
         st.history = Some(history.clone());
 
-        let alt = Modifiers { alt: true, ..Default::default() };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         track_line(&mut st, &egui::Event::Text("[".into()), alt, &emu);
         track_line(&mut st, &egui::Event::Text("]".into()), alt, &emu);
-        assert!(st.line.is_empty(), "the bracket never became a command line");
+        assert!(
+            st.line.is_empty(),
+            "the bracket never became a command line"
+        );
         track_line(
             &mut st,
             &key_event(egui::Key::Enter, Modifiers::default()),
@@ -2780,7 +2908,10 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 0, "nothing was recorded");
 
         // Typing with shift held is still typing.
-        let shift = Modifiers { shift: true, ..Default::default() };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
         track_line(&mut st, &egui::Event::Text("A".into()), shift, &emu);
         assert_eq!(st.line, "A");
     }
@@ -2789,7 +2920,10 @@ mod tests {
     /// accompanying Text event is not sent a second time.
     #[test]
     fn an_alt_letter_chord_reaches_the_shell_once() {
-        let alt = Modifiers { alt: true, ..Default::default() };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         let mut st = State::default();
         let events = vec![
             egui::Event::Key {
@@ -2914,7 +3048,12 @@ mod tests {
 
         // Typing after the paste is a fresh line and is recorded normally.
         for ch in "ls".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         emu.lock().unwrap().feed(b"ls");
         track_line(
@@ -2936,11 +3075,22 @@ mod tests {
         st.history = Some(history.clone());
 
         for ch in "rm -rf /".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         track_line(
             &mut st,
-            &key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() }),
+            &key_event(
+                egui::Key::C,
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
             Modifiers::default(),
             &emu,
         );
@@ -2948,7 +3098,12 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 0, "nothing was recorded");
 
         for ch in "   ".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         track_line(
             &mut st,
@@ -2979,7 +3134,12 @@ mod tests {
 
         for ch in "kvi".chars() {
             emu.lock().unwrap().feed(ch.to_string().as_bytes());
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         assert_eq!(st.line, "kvi");
         // The shell receives the Tab and completes; the buffer knows nothing.
@@ -3009,7 +3169,12 @@ mod tests {
         let mut st = State::default();
         st.history = Some(history.clone());
         for ch in "hunter2".chars() {
-            track_line(&mut st, &egui::Event::Text(ch.to_string()), Modifiers::default(), &emu);
+            track_line(
+                &mut st,
+                &egui::Event::Text(ch.to_string()),
+                Modifiers::default(),
+                &emu,
+            );
         }
         track_line(
             &mut st,
@@ -3031,11 +3196,18 @@ mod tests {
         let mut st = State::default();
         st.suggesting = false;
         let up = key_event(egui::Key::ArrowUp, Modifiers::default());
-        assert!(!take_suggestion_key(&mut st, &up), "closed: the shell gets it");
+        assert!(
+            !take_suggestion_key(&mut st, &up),
+            "closed: the shell gets it"
+        );
 
         st.suggesting = true;
         assert!(take_suggestion_key(&mut st, &up), "open: the list takes it");
-        assert_eq!(st.pick, crate::history::SUGGESTIONS - 1, "Up wraps to the end");
+        assert_eq!(
+            st.pick,
+            crate::history::SUGGESTIONS - 1,
+            "Up wraps to the end"
+        );
 
         let down = key_event(egui::Key::ArrowDown, Modifiers::default());
         assert!(take_suggestion_key(&mut st, &down));
@@ -3049,7 +3221,13 @@ mod tests {
 
         // A Ctrl chord is not the list's business.
         st.suggesting = true;
-        let ctrl_c = key_event(egui::Key::C, Modifiers { ctrl: true, ..Default::default() });
+        let ctrl_c = key_event(
+            egui::Key::C,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
         assert!(!take_suggestion_key(&mut st, &ctrl_c));
     }
 
@@ -3072,10 +3250,7 @@ mod tests {
             !take_suggestion_key(&mut st, &tab),
             "a list nobody has walked through must not take Tab"
         );
-        assert!(
-            !take_suggestion_key(&mut st, &enter),
-            "nor Enter"
-        );
+        assert!(!take_suggestion_key(&mut st, &enter), "nor Enter");
 
         // Once an arrow moves the pick, both belong to the list.
         let down = key_event(egui::Key::ArrowDown, Modifiers::default());
@@ -3115,7 +3290,9 @@ mod tests {
     /// Counted in characters, not bytes, because a row is one cell per column:
     /// an ideograph before the needle is three bytes and one cell.
     fn column_of(line: &str, needle: &str) -> usize {
-        let at = line.find(needle).expect("the test line contains the needle");
+        let at = line
+            .find(needle)
+            .expect("the test line contains the needle");
         line[..at].chars().count()
     }
 
@@ -3137,11 +3314,20 @@ mod tests {
     #[test]
     fn a_url_is_found_up_to_its_punctuation() {
         let cases = [
-            ("see https://example.com/docs for more", "https://example.com/docs"),
+            (
+                "see https://example.com/docs for more",
+                "https://example.com/docs",
+            ),
             ("https://example.com/a.", "https://example.com/a"),
             ("(https://example.com/x)", "https://example.com/x"),
-            ("https://en.wikipedia.org/wiki/Rust_(language)", "https://en.wikipedia.org/wiki/Rust_(language)"),
-            ("http://localhost:8080/path?q=1,", "http://localhost:8080/path?q=1"),
+            (
+                "https://en.wikipedia.org/wiki/Rust_(language)",
+                "https://en.wikipedia.org/wiki/Rust_(language)",
+            ),
+            (
+                "http://localhost:8080/path?q=1,",
+                "http://localhost:8080/path?q=1",
+            ),
             ("ftp://files.example.org/pub", "ftp://files.example.org/pub"),
         ];
         for (line, want) in cases {
@@ -3152,7 +3338,11 @@ mod tests {
             assert_eq!(found.as_deref(), Some(want), "line: {line:?}");
         }
         assert_eq!(url_at(&cells("no link here"), 0), None);
-        assert_eq!(url_at(&cells("https://"), 0), None, "a bare scheme is not a link");
+        assert_eq!(
+            url_at(&cells("https://"), 0),
+            None,
+            "a bare scheme is not a link"
+        );
     }
 
     /// A row with ideographs before the link: a wide character occupies two
@@ -3245,11 +3435,7 @@ mod tests {
 
     /// The same, with modifiers held - what a real frame looks like while a
     /// chord is being pressed.
-    fn input_bytes_with(
-        st: &mut State,
-        events: Vec<egui::Event>,
-        held: Modifiers,
-    ) -> Vec<u8> {
+    fn input_bytes_with(st: &mut State, events: Vec<egui::Event>, held: Modifiers) -> Vec<u8> {
         let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
         let mut events = events;
         keyboard_events(
@@ -3308,6 +3494,33 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_commit_in_the_same_frame_is_not_swallowed() {
+        let mut st = State::default();
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("你好".into())),
+                    egui::Event::Text("a".into()),
+                ]
+            ),
+            "你好a".as_bytes()
+        );
+        // The accepting Enter still cannot run the command, whichever side of
+        // the commit it arrives on.
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("你好".into())),
+                    key(egui::Key::Enter),
+                ]
+            ),
+            "你好".as_bytes()
+        );
+    }
+
+    #[test]
     fn cancelling_composition_restores_normal_terminal_keys() {
         let mut st = State::default();
         input_bytes(&mut st, vec![preedit("zhong")]);
@@ -3316,6 +3529,35 @@ mod tests {
         assert_eq!(
             input_bytes(&mut st, vec![key(egui::Key::ArrowUp)]),
             b"\x1b[A"
+        );
+    }
+
+    #[test]
+    fn fallback_keys_after_preedit_dismissal_survive_in_the_same_frame() {
+        let mut st = State::default();
+        input_bytes(&mut st, vec![preedit("nihao")]);
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    preedit(""),
+                    egui::Event::Text("firstkey".into()),
+                    key(egui::Key::Enter)
+                ]
+            ),
+            b"firstkey\r"
+        );
+    }
+
+    #[test]
+    fn long_paste_does_not_grow_the_tracked_line_past_its_byte_budget() {
+        let mut st = State::default();
+        let text = "中".repeat(30_000);
+        let _ = input_bytes(&mut st, vec![egui::Event::Paste(text)]);
+        assert!(
+            st.line.len() <= MAX_TRACKED_LINE,
+            "tracked line grew to {} bytes",
+            st.line.len()
         );
     }
 
@@ -4235,10 +4477,7 @@ mod tests {
         // And it must NOT count for a terminal that does not have the
         // keyboard: `ui.input` is the frame's whole event list, so reading it
         // unguarded reconnected a restored tab from inside any dialog.
-        let unfocused_enter = frames(
-            Some(&hung_up()),
-            vec![vec![], vec![enter_event]],
-        );
+        let unfocused_enter = frames(Some(&hung_up()), vec![vec![], vec![enter_event]]);
         assert!(
             !unfocused_enter.out.restart,
             "an Enter meant for another widget must not reconnect this session",

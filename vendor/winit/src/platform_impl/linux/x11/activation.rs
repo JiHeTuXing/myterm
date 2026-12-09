@@ -56,17 +56,17 @@ impl XConnection {
         let atoms = self.atoms();
 
         // Set the _NET_STARTUP_ID property on the window.
-        self.xcb_connection()
-            .change_property(
-                xproto::PropMode::REPLACE,
-                window,
-                atoms[_NET_STARTUP_ID],
-                xproto::AtomEnum::STRING,
-                8,
-                startup_id.len().try_into().unwrap(),
-                startup_id.as_bytes(),
-            )?
-            .check()?;
+        let connection = self.xcb_connection();
+        let cookie = connection.change_property(
+            xproto::PropMode::REPLACE,
+            window,
+            atoms[_NET_STARTUP_ID],
+            xproto::AtomEnum::STRING,
+            8,
+            startup_id.len().try_into().unwrap(),
+            startup_id.as_bytes(),
+        )?;
+        super::util::reply::check_void(connection, cookie, super::util::reply::deadline())?;
 
         // Send the message indicating that the startup is over.
         let message = {

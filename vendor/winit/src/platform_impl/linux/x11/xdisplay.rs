@@ -151,7 +151,7 @@ impl XConnection {
             tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
         }
 
-        let atoms = Atoms::load(&xcb, until)
+        let atoms = Atoms::load(&xcb, super::util::reply::deadline())
             .map_err(|e| XNotSupported::XcbConversionError(Arc::new(e)))?;
 
         Ok(XConnection {
@@ -189,14 +189,16 @@ impl XConnection {
         let cookie = xcb.get_selection_owner(xsettings_screen).ok()?;
         let selector_window = super::util::reply::receive(xcb, cookie, until).ok()?.owner;
 
-        xcb.change_window_attributes(
+        if selector_window == x11rb::NONE {
+            return None;
+        }
+        let cookie = xcb.change_window_attributes(
             selector_window,
             &xproto::ChangeWindowAttributesAux::new()
                 .event_mask(xproto::EventMask::PROPERTY_CHANGE),
         )
-        .ok()?
-        .check()
         .ok()?;
+        super::util::reply::check_void(xcb, cookie, until).ok()?;
 
         Some(xsettings_screen)
     }

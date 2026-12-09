@@ -22,6 +22,7 @@ util/geometry.rs	let Ok(outer_geometry) = self.get_geometry(outer_window) else {
 util/geometry.rs	pub fn get_geometry(
 util/geometry.rs	pub fn translate_coords(
 util/mod.rs	reply::receive(conn, conn.get_input_focus()?, reply::deadline())?;
+util/reply.rs	let barrier = connection.get_input_focus()?;
 util/window_property.rs	.get_property(
 util/wm.rs	self.get_property(
 util/wm.rs	self.get_property(root, supported_atom, xproto::Atom::from(xproto::AtomEnum::ATOM))

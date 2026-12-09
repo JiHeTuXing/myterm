@@ -159,6 +159,27 @@ pub struct UnownedWindow {
     activation_sender: WakeSender<super::ActivationToken>,
 }
 
+struct PendingWindow<'a> {
+    connection: &'a XConnection,
+    id: Option<xproto::Window>,
+}
+
+impl PendingWindow<'_> {
+    fn finish(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for PendingWindow<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            if let Ok(cookie) = self.connection.xcb_connection().destroy_window(id) {
+                cookie.ignore_error();
+            }
+        }
+    }
+}
+
 macro_rules! leap {
     ($e:expr) => {
         match $e {
@@ -338,6 +359,7 @@ impl UnownedWindow {
         let parent = window_attrs.platform_specific.x11.embed_window.unwrap_or(root);
 
         // finally creating the window
+        let pending_window;
         let xwindow = {
             let (x, y) = position.map_or((0, 0), Into::into);
             let wid = leap!(xconn.xcb_connection().generate_id());
@@ -354,7 +376,9 @@ impl UnownedWindow {
                 visual,
                 &window_attributes,
             );
-            leap!(leap!(result).check());
+            let cookie = leap!(result);
+            pending_window = PendingWindow { connection: xconn, id: Some(wid) };
+            leap!(util::reply::check_void(xconn.xcb_connection(), cookie, util::reply::deadline()));
 
             wid
         };
@@ -493,12 +517,12 @@ impl UnownedWindow {
                 aspect: None,
                 win_gravity: None,
             };
-            leap!(leap!(normal_hints.set(
+            let cookie = leap!(normal_hints.set(
                 xconn.xcb_connection(),
                 window.xwindow as xproto::Window,
                 xproto::AtomEnum::WM_NORMAL_HINTS,
-            ))
-            .check());
+            ));
+            leap!(util::reply::check_void(xconn.xcb_connection(), cookie, util::reply::deadline()));
 
             // Set window icons
             if let Some(icon) = window_attrs.window_icon {
@@ -544,17 +568,16 @@ impl UnownedWindow {
                 .ignore_error();
             }
 
-            // Attempt to make keyboard input repeat detectable
-            unsafe {
-                let mut supported_ptr = ffi::False;
-                (xconn.xlib.XkbSetDetectableAutoRepeat)(
-                    xconn.display,
-                    ffi::True,
-                    &mut supported_ptr,
-                );
-                if supported_ptr == ffi::False {
-                    return Err(os_error!(OsError::Misc("`XkbSetDetectableAutoRepeat` failed")));
-                }
+            use x11rb::protocol::xkb::{ConnectionExt as _, PerClientFlag, ID};
+            let repeat = PerClientFlag::DETECTABLE_AUTO_REPEAT;
+            let connection = xconn.xcb_connection();
+            let cookie = leap!(connection.xkb_per_client_flags(
+                ID::USE_CORE_KBD.into(), repeat, repeat,
+                Default::default(), Default::default(), Default::default(),
+            ));
+            let flags = leap!(util::reply::receive(connection, cookie, util::reply::deadline()));
+            if flags.value & repeat != repeat {
+                return Err(os_error!(OsError::Misc("Detectable keyboard auto-repeat unavailable")));
             }
 
             // Try to create input context for the window.
@@ -593,21 +616,21 @@ impl UnownedWindow {
 
         // We never want to give the user a broken window, since by then, it's too late to handle.
         let window = leap!(xconn.sync_with_server().map(|_| window));
-
+        pending_window.finish();
         Ok(window)
     }
 
     /// Embed this window into a parent window.
     pub(super) fn embed_window(&self) -> Result<(), RootOsError> {
         let atoms = self.xconn.atoms();
-        leap!(leap!(self.xconn.change_property(
+        let cookie = leap!(self.xconn.change_property(
             self.xwindow,
             atoms[_XEMBED],
             atoms[_XEMBED],
             xproto::PropMode::REPLACE,
             &[0u32, 1u32],
-        ))
-        .check());
+        ));
+        leap!(util::reply::check_void(self.xconn.xcb_connection(), cookie, util::reply::deadline()));
 
         Ok(())
     }
@@ -736,8 +759,6 @@ impl UnownedWindow {
         if old_fullscreen == fullscreen {
             return Ok(None);
         }
-        shared_state_lock.fullscreen.clone_from(&fullscreen);
-
         match (&old_fullscreen, &fullscreen) {
             // Store the desktop video mode before entering exclusive
             // fullscreen, so we can restore it upon exit, as XRandR does not
@@ -751,20 +772,21 @@ impl UnownedWindow {
                 let monitor = video_mode.monitor.as_ref().unwrap();
                 shared_state_lock.desktop_video_mode = Some((
                     monitor.id,
-                    self.xconn.get_crtc_mode(monitor.id).expect("Failed to get desktop video mode"),
+                    self.xconn.get_crtc_mode(monitor.id)?,
                 ));
             },
             // Restore desktop video mode upon exiting exclusive fullscreen
             (&Some(Fullscreen::Exclusive(_)), &None)
             | (&Some(Fullscreen::Exclusive(_)), &Some(Fullscreen::Borderless(_))) => {
-                let (monitor_id, mode_id) = shared_state_lock.desktop_video_mode.take().unwrap();
-                self.xconn
-                    .set_crtc_config(monitor_id, mode_id)
-                    .expect("failed to restore desktop video mode");
+                if let Some((monitor_id, mode_id)) = shared_state_lock.desktop_video_mode {
+                    self.xconn.set_crtc_config(monitor_id, mode_id)?;
+                    shared_state_lock.desktop_video_mode = None;
+                }
             },
             _ => (),
         }
 
+        shared_state_lock.fullscreen.clone_from(&fullscreen);
         drop(shared_state_lock);
 
         match fullscreen {
@@ -773,8 +795,7 @@ impl UnownedWindow {
                 let mut shared_state_lock = self.shared_state_lock();
                 if let Some(position) = shared_state_lock.restore_position.take() {
                     drop(shared_state_lock);
-                    self.set_position_inner(position.0, position.1)
-                        .expect_then_ignore_error("Failed to restore window position");
+                    self.set_position_inner(position.0, position.1)?.ignore_error();
                 }
                 flusher.map(Some)
             },
@@ -824,16 +845,13 @@ impl UnownedWindow {
                     // mode higher than the current desktop video mode (I'm sure
                     // this will make someone unhappy, but it's very unusual for
                     // games to want to do this anyway).
-                    self.xconn
-                        .set_crtc_config(monitor.id, video_mode.native_mode)
-                        .expect("failed to set video mode");
+                    self.xconn.set_crtc_config(monitor.id, video_mode.native_mode)?;
                 }
 
                 let window_position = self.outer_position_physical();
                 self.shared_state_lock().restore_position = Some(window_position);
                 let monitor_origin: (i32, i32) = monitor.position().into();
-                self.set_position_inner(monitor_origin.0, monitor_origin.1)
-                    .expect_then_ignore_error("Failed to set window position");
+                self.set_position_inner(monitor_origin.0, monitor_origin.1)?.ignore_error();
                 self.set_fullscreen_hint(true).map(Some)
             },
         }
@@ -848,11 +866,15 @@ impl UnownedWindow {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        if let Some(flusher) =
-            self.set_fullscreen_inner(fullscreen).expect("Failed to change window fullscreen state")
-        {
-            flusher.check().expect("Failed to change window fullscreen state");
-            self.invalidate_cached_frame_extents();
+        match self.set_fullscreen_inner(fullscreen) {
+            Ok(Some(cookie)) => {
+                if let Err(error) = util::reply::check_void(self.xconn.xcb_connection(), cookie, util::reply::deadline()) {
+                    warn!("Failed to confirm fullscreen change: {error}");
+                }
+                self.invalidate_cached_frame_extents();
+            },
+            Ok(None) => {},
+            Err(error) => warn!("Failed to change fullscreen state: {error}"),
         }
     }
 

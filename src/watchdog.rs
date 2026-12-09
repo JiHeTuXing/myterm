@@ -28,9 +28,9 @@
 //! that would lose the session for a stall that may finish on its own.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -104,13 +104,17 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 static MEMORY_RESTARTS: std::sync::Mutex<Vec<Instant>> = std::sync::Mutex::new(Vec::new());
 
 fn memory_loop_guard() -> bool {
-    let mut times = MEMORY_RESTARTS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut times = MEMORY_RESTARTS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     times.retain(|at| at.elapsed() <= recovery::RESTART_WINDOW);
     times.len() >= recovery::RESTART_LIMIT
 }
 
 fn memory_record_restart() {
-    let mut times = MEMORY_RESTARTS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut times = MEMORY_RESTARTS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     times.retain(|at| at.elapsed() <= recovery::RESTART_WINDOW);
     times.push(Instant::now());
 }
@@ -219,7 +223,10 @@ impl Heartbeat {
     }
 
     fn set_last_report(&self, path: Option<std::path::PathBuf>) {
-        *self.last_report.lock().unwrap_or_else(|err| err.into_inner()) = path;
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = path;
     }
 
     fn take_last_report(&self) -> Option<std::path::PathBuf> {
@@ -533,7 +540,13 @@ fn dump_if_requested(uptime: Duration) {
     }
     let sample = sample_main_thread();
     let class = sample.map(|sample| sample.class).unwrap_or(Class::Unknown);
-    let probe = if matches!(class, Class::WaitingOnX { confirmed: true, .. }) {
+    let probe = if matches!(
+        class,
+        Class::WaitingOnX {
+            confirmed: true,
+            ..
+        }
+    ) {
         Some(probe_x_server())
     } else {
         None
@@ -567,7 +580,9 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
             return;
         }
         dump_if_requested(started.elapsed());
-        let Some(beat) = watched.upgrade() else { return };
+        let Some(beat) = watched.upgrade() else {
+            return;
+        };
         let now = beat.frames();
         if now != seen {
             seen = now;
@@ -639,43 +654,51 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
         // is on the table: the first report must say whether the server is
         // serving anyone, and that answer is exactly what tells the reader
         // (and `decide`) a wedged client from a stalled server.
-        let wants_probe = matches!(
-            class,
-            Class::WaitingOnX { .. } | Class::Blocked { .. }
-        ) && stalled >= STALL;
-        if wants_probe
-            && last_probe.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL)
-        {
+        let wants_probe =
+            matches!(class, Class::WaitingOnX { .. } | Class::Blocked { .. }) && stalled >= STALL;
+        if wants_probe && last_probe.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL) {
             last_probe = Some(Instant::now());
             probe_result = Some(probe_x_server());
         }
         // An old "answered" must not authorise a restart minutes later: the
         // server can stall after answering. Only a probe taken while the
         // restart decision is being made counts.
-        let probe_is_current = last_probe
-            .is_some_and(|at| at.elapsed() <= Duration::from_secs(5));
+        let probe_is_current = last_probe.is_some_and(|at| at.elapsed() <= Duration::from_secs(5));
 
         let probe = probe_result.filter(|_| probe_is_current);
         let auto = recovery::auto_recover();
-        let confirmed_x = matches!(class, Class::WaitingOnX { confirmed: true, .. });
-        let unconfirmed_x = matches!(class, Class::WaitingOnX { confirmed: false, .. });
+        let confirmed_x = matches!(
+            class,
+            Class::WaitingOnX {
+                confirmed: true,
+                ..
+            }
+        );
+        let unconfirmed_x = matches!(
+            class,
+            Class::WaitingOnX {
+                confirmed: false,
+                ..
+            }
+        );
         let blocked_wait = class.can_restart_after_block();
-        let actionable = (confirmed_x
-            && stalled >= recovery::RESTART_AFTER
-            && probe == Some(true))
+        let actionable = (confirmed_x && stalled >= recovery::RESTART_AFTER && probe == Some(true))
             || ((unconfirmed_x || blocked_wait)
                 && stalled >= recovery::BLOCKED_RESTART_AFTER
                 && probe == Some(true));
         let refused = actionable
             && auto
-            && (bounded(IO_LIMIT, recovery::loop_guard).unwrap_or(false)
-                || memory_loop_guard());
-        let decision = recovery::decide(stalled, class, beat.modal_count() > 0, probe, auto, refused);
+            && (bounded(IO_LIMIT, recovery::loop_guard).unwrap_or(false) || memory_loop_guard());
+        let decision =
+            recovery::decide(stalled, class, beat.modal_count() > 0, probe, auto, refused);
 
         // Reports alone do not imply a fault the user can act on. Only alert
         // when the same wait persists and automatic recovery is unavailable.
-        if decision == Decision::Report && actionable && (!auto || refused)
-            && !notified && last_notice.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
+        if decision == Decision::Report
+            && actionable
+            && (!auto || refused)
+            && !notified
+            && last_notice.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
             && still_parked(&beat, now, class, sample_main_thread().map(|s| s.class))
         {
             notified = true;
@@ -740,9 +763,9 @@ fn watch(watched: std::sync::Weak<Heartbeat>) {
                     last_attempt = Some(Instant::now());
                     #[cfg(target_os = "linux")]
                     match class {
-                        Class::WaitingOnX { confirmed: true, .. } => {
-                            restart_if_still_waiting(&beat, now, class, started.elapsed(), probe)
-                        }
+                        Class::WaitingOnX {
+                            confirmed: true, ..
+                        } => restart_if_still_waiting(&beat, now, class, started.elapsed(), probe),
                         Class::WaitingOnX { .. } | Class::Blocked { .. } => {
                             restart_after_parked_wait(&beat, now, class, started.elapsed())
                         }
@@ -770,22 +793,37 @@ fn restart_if_still_waiting(
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
 
-    let Class::WaitingOnX { fd: Some(fd), confirmed: true } = expected else { return };
+    let Class::WaitingOnX {
+        fd: Some(fd),
+        confirmed: true,
+    } = expected
+    else {
+        return;
+    };
     // Pin the socket before the slow work. An integer descriptor can be
     // recycled while diagnostics or persistence are running.
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 { return; }
+    if duplicate < 0 {
+        return;
+    }
     let socket = unsafe { OwnedFd::from_raw_fd(duplicate) };
-    let identity = |fd| std::fs::metadata(format!("/proc/self/fd/{fd}"))
-        .ok().map(|metadata| (metadata.dev(), metadata.ino()));
+    let identity = |fd| {
+        std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
     let pinned = identity(socket.as_raw_fd());
-    if pinned.is_none() || !is_our_x_socket(socket.as_raw_fd()) { return; }
+    if pinned.is_none() || !is_our_x_socket(socket.as_raw_fd()) {
+        return;
+    }
     let valid = || {
         !exiting()
             && identity(fd) == pinned
             && still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class))
     };
-    if !valid() { return; }
+    if !valid() {
+        return;
+    }
 
     let report = match beat.take_last_report() {
         Some(path) => Some(path),
@@ -794,11 +832,15 @@ fn restart_if_still_waiting(
         })
         .flatten(),
     };
-    if !valid() || !probe_x_server() { return; }
+    if !valid() || !probe_x_server() {
+        return;
+    }
     // A server grab can end just as the probe completes. Let the old
     // connection make progress before committing to a restart.
     std::thread::sleep(POLL);
-    if !valid() { return; }
+    if !valid() {
+        return;
+    }
     // Reserve the restart last. Checking `valid()` after this used to leave a
     // restart in the history for a process that recovered during the write;
     // three such races disabled automatic recovery for ten minutes.
@@ -815,7 +857,9 @@ fn restart_if_still_waiting(
     // Doing it first left a recovery file behind when the budget refused the
     // restart, so the next ordinary launch tried to restore a layout that was
     // never going to be restarted.
-    let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
+    let layout = bounded(IO_LIMIT, move || {
+        recovery::write_recovery_file(report.as_deref())
+    });
     if !matches!(layout, Some(Ok(()))) {
         // The layout is a convenience. A read-only or hung settings directory
         // must not turn a recoverable freeze into a permanent one; the next
@@ -840,16 +884,12 @@ fn restart_if_still_waiting(
 /// layout are written first. The process is not killed; `execv` replaces it,
 /// so the recovery path is the same one the X case uses.
 #[cfg(target_os = "linux")]
-fn restart_after_parked_wait(
-    beat: &Heartbeat,
-    frame: u64,
-    expected: Class,
-    uptime: Duration,
-) {
-    let valid = || {
-        !exiting() && still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class))
-    };
-    if !valid() { return; }
+fn restart_after_parked_wait(beat: &Heartbeat, frame: u64, expected: Class, uptime: Duration) {
+    let valid =
+        || !exiting() && still_parked(beat, frame, expected, sample_main_thread().map(|s| s.class));
+    if !valid() {
+        return;
+    }
 
     let report = match beat.take_last_report() {
         Some(path) => Some(path),
@@ -858,11 +898,15 @@ fn restart_after_parked_wait(
         })
         .flatten(),
     };
-    let layout = bounded(IO_LIMIT, move || recovery::write_recovery_file(report.as_deref()));
+    let layout = bounded(IO_LIMIT, move || {
+        recovery::write_recovery_file(report.as_deref())
+    });
     if !matches!(layout, Some(Ok(()))) {
         log::warn!("could not save the recovery layout; restarting without it");
     }
-    if !valid() { return; }
+    if !valid() {
+        return;
+    }
     if !reserve_restart() {
         return;
     }
@@ -887,7 +931,9 @@ fn restart_after_parked_wait(
 /// number (it is in user space), so repeating `Busy` is what parks it.
 fn observe(previous: &mut Option<(Option<i64>, Class)>) -> Option<(Class, bool)> {
     let sample = sample_main_thread()?;
-    if sample.class == Class::Unknown { return None; }
+    if sample.class == Class::Unknown {
+        return None;
+    }
     let parked = previous
         .as_ref()
         .is_some_and(|(last, last_class)| *last == sample.number && *last_class == sample.class);
@@ -960,11 +1006,16 @@ fn classify_for_arch(table: &ArchTable, line: &str, is_x_socket: impl Fn(i32) ->
         // `poll(fds, nfds, timeout)` / `ppoll(fds, nfds, tmo_p, sigmask)`.
         // Only a single descriptor with no timeout is the libxcb / XIM shape:
         // a timeout or several descriptors means a loop with work to do.
-        let (fds, nfds, timeout) = (args.next().flatten(), args.next().flatten(), args.next().flatten());
+        let (fds, nfds, timeout) = (
+            args.next().flatten(),
+            args.next().flatten(),
+            args.next().flatten(),
+        );
         // The third argument is a `poll` timeout (`int`, -1 = forever) or a
         // `ppoll` `timespec` pointer (null = forever) depending on which call
         // glibc used, which in turn depends on the architecture.
-        let no_timeout = timeout.is_some_and(|value| poll_waits_forever(table.plain_poll == Some(number), value));
+        let no_timeout = timeout
+            .is_some_and(|value| poll_waits_forever(table.plain_poll == Some(number), value));
         if nfds == Some(1) && no_timeout {
             let fd = fds.and_then(|address| read_pollfd_fd(address as usize));
             return Sample {
@@ -1076,7 +1127,8 @@ fn peer_path(fd: i32) -> Option<String> {
         // starts with a NUL and the rest may have no terminator at all. A
         // pathname socket is NUL-terminated instead. Handle both: drop one
         // leading NUL if present, then read to the end of the name.
-        let usable = (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
+        let usable =
+            (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
         let name: Vec<u8> = addr
             .sun_path
             .iter()
@@ -1138,7 +1190,10 @@ struct ArchTable {
 
 /// x86_64: `poll`=7, `ppoll`=271, `epoll_wait`=232, `epoll_pwait`=281,
 /// `epoll_pwait2`=441.
-#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 const X86_64: ArchTable = ArchTable {
     event_loop: &[232, 281, 441],
     wait_on_x: &[7, 271],
@@ -1147,7 +1202,10 @@ const X86_64: ArchTable = ArchTable {
 
 /// aarch64: `epoll_pwait`=22, `ppoll`=73, `epoll_pwait2`=441. No plain `poll`:
 /// glibc maps it onto `ppoll`.
-#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 const AARCH64: ArchTable = ArchTable {
     event_loop: &[22, 441],
     wait_on_x: &[73],
@@ -1160,7 +1218,10 @@ const ARCH: &ArchTable = &X86_64;
 const ARCH: &ArchTable = &AARCH64;
 /// Everywhere else `/proc/<tid>/syscall` is not read, so an empty table keeps
 /// the module compiling without claiming anything.
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 const ARCH: &ArchTable = &ArchTable {
     event_loop: &[],
     wait_on_x: &[],
@@ -1197,11 +1258,40 @@ fn is_wait_on_x_in(table: &ArchTable, number: i64) -> bool {
     table.wait_on_x.contains(&number)
 }
 
-/// The one probe allowed to hold a connection.
-///
-/// The worker holds this gate until it has reaped its probe child.
 #[cfg(target_os = "linux")]
-static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+enum ProbeSlot {
+    Idle,
+    Running(Instant),
+    Retired(Instant, std::process::Child),
+}
+
+#[cfg(target_os = "linux")]
+type ProbeSlots = std::sync::Mutex<[ProbeSlot; 2]>;
+
+#[cfg(target_os = "linux")]
+fn reserve_probe(slots: &ProbeSlots, now: Instant, cooldown: Duration) -> Option<usize> {
+    let mut slots = slots.try_lock().ok()?;
+    for slot in slots.iter_mut() {
+        if let ProbeSlot::Retired(_, child) = slot {
+            if reaped(child) {
+                *slot = ProbeSlot::Idle;
+            }
+        }
+    }
+    if slots.iter().any(|slot| match slot {
+        ProbeSlot::Running(start) | ProbeSlot::Retired(start, _) => {
+            now.saturating_duration_since(*start) < cooldown
+        }
+        ProbeSlot::Idle => false,
+    }) {
+        return None;
+    }
+    let index = slots
+        .iter()
+        .position(|slot| matches!(slot, ProbeSlot::Idle))?;
+    slots[index] = ProbeSlot::Running(now);
+    Some(index)
+}
 
 /// Try a fresh X connection and one round trip.
 ///
@@ -1211,26 +1301,39 @@ static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// locked screen) and a restart would only lose the layout.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_x_server() -> bool {
-    if PROBE_RUNNING.swap(true, Ordering::AcqRel) {
+    static SLOTS: ProbeSlots = std::sync::Mutex::new([ProbeSlot::Idle, ProbeSlot::Idle]);
+    single_probe(&SLOTS, PROBE_LIMIT, || {
+        let mut command = std::process::Command::new("/proc/self/exe");
+        run_x_probe(command.arg("--probe-x-server"), PROBE_LIMIT)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn single_probe(
+    slots: &'static ProbeSlots,
+    limit: Duration,
+    probe: impl FnOnce() -> Result<bool, std::process::Child> + Send + std::panic::UnwindSafe + 'static,
+) -> bool {
+    let Some(index) = reserve_probe(slots, Instant::now(), Duration::from_secs(60)) else {
         return false;
-    }
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("myterm-x-probe".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(|| {
-                let mut command = std::process::Command::new("/proc/self/exe");
-                run_x_probe(command.arg("--probe-x-server"), PROBE_LIMIT)
-            })
-            .unwrap_or(false);
-            PROBE_RUNNING.store(false, Ordering::Release);
-            let _ = tx.send(result);
+            let result = std::panic::catch_unwind(probe).unwrap_or(Ok(false));
+            let answered = matches!(result, Ok(true));
+            slots.lock().unwrap_or_else(|err| err.into_inner())[index] = match result {
+                Ok(_) => ProbeSlot::Idle,
+                Err(child) => ProbeSlot::Retired(Instant::now(), child),
+            };
+            let _ = tx.send(answered);
         });
     if spawned.is_err() {
-        PROBE_RUNNING.store(false, Ordering::Release);
+        slots.lock().unwrap_or_else(|err| err.into_inner())[index] = ProbeSlot::Idle;
         return false;
     }
-    rx.recv_timeout(PROBE_LIMIT).unwrap_or(false)
+    rx.recv_timeout(limit).unwrap_or(false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1239,7 +1342,10 @@ pub(crate) fn probe_x_server() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn run_x_probe(command: &mut std::process::Command, limit: Duration) -> bool {
+fn run_x_probe(
+    command: &mut std::process::Command,
+    limit: Duration,
+) -> Result<bool, std::process::Child> {
     use std::process::Stdio;
     let deadline = Instant::now() + limit;
     let Ok(mut child) = command
@@ -1248,16 +1354,18 @@ fn run_x_probe(command: &mut std::process::Command, limit: Duration) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return Ok(false);
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
-                reap_bounded(&mut child, Duration::from_secs(1));
-                return false;
+                if !reap_bounded(&mut child, Duration::from_millis(500)) {
+                    return Err(child);
+                }
+                return Ok(false);
             }
         }
     }
@@ -1276,10 +1384,6 @@ pub fn probe_x_server_once() -> bool {
         .and_then(|cookie| cookie.reply().ok())
         .is_some()
 }
-
-
-
-
 
 /// Run file work that must finish before a restart, giving up after `limit`.
 ///
@@ -1393,9 +1497,7 @@ fn write_report_with(
             "The application has not drawn its first frame within {} seconds.",
             STARTUP_DEADLINE.as_secs()
         ),
-        ReportKind::Requested => {
-            "A state dump was requested with `myterm --dump-state`.".into()
-        }
+        ReportKind::Requested => "A state dump was requested with `myterm --dump-state`.".into(),
     };
     let _ = writeln!(
         file,
@@ -1552,7 +1654,11 @@ fn write_report_with(
         let _ = writeln!(file, "{label}: {value}");
     }
     #[cfg(target_os = "linux")]
-    let _ = writeln!(file, "last bounded X11 reply timeout (seq, type, wait): {:?}", winit::platform::x11::last_reply_timeout());
+    let _ = writeln!(
+        file,
+        "last bounded X11 reply timeout (seq, type, wait): {:?}",
+        winit::platform::x11::last_reply_timeout()
+    );
     match our_x_socket_fds() {
         fds if fds.is_empty() => {
             let _ = writeln!(file, "no X socket fd could be identified");
@@ -1568,12 +1674,18 @@ fn write_report_with(
                     .unwrap_or_else(|_| format!("socket:[?]"));
                 let _ = writeln!(file, "fd {fd}  peer {peer}  {local}");
                 #[cfg(target_os = "linux")]
-                if let Some(inode) = local.strip_prefix("socket:[").and_then(|value| value.strip_suffix(']')) {
+                if let Some(inode) = local
+                    .strip_prefix("socket:[")
+                    .and_then(|value| value.strip_suffix(']'))
+                {
                     use std::io::Read;
                     let mut rows = String::new();
                     if let Ok(sockets) = std::fs::File::open("/proc/net/unix") {
                         let _ = sockets.take(1024 * 1024).read_to_string(&mut rows);
-                        if let Some(row) = rows.lines().find(|row| row.split_whitespace().nth(6) == Some(inode)) {
+                        if let Some(row) = rows
+                            .lines()
+                            .find(|row| row.split_whitespace().nth(6) == Some(inode))
+                        {
                             let _ = writeln!(file, "unix: {row}");
                         }
                     }
@@ -1586,7 +1698,11 @@ fn write_report_with(
     let _ = writeln!(file, "\n== input method ==");
     #[cfg(target_os = "linux")]
     {
-        let helper = run_bounded("pgrep", &["-P", &pid.to_string(), "-f", "--", "--xim-helper"], Duration::from_secs(2));
+        let helper = run_bounded(
+            "pgrep",
+            &["-P", &pid.to_string(), "-f", "--", "--xim-helper"],
+            Duration::from_secs(2),
+        );
         if let Some(helper) = helper.ok().and_then(|out| out.trim().parse::<u32>().ok()) {
             let _ = writeln!(file, "xim helper pid {helper}");
             for field in ["syscall", "wchan", "status"] {
@@ -1864,7 +1980,13 @@ fn process_state(name: &str) -> Option<String> {
     for pid in pids.iter().take(4) {
         let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|line| line.rsplit_once(") ")?.1.split_whitespace().next().map(str::to_string))
+            .and_then(|line| {
+                line.rsplit_once(") ")?
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_string)
+            })
             .unwrap_or_default();
         let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan"))
             .unwrap_or_default()
@@ -1930,19 +2052,26 @@ fn run_bounded(command: &str, args: &[&str], limit: Duration) -> Result<String, 
     }
 }
 
-fn reap_bounded(child: &mut std::process::Child, limit: Duration) {
+fn reaped(child: &mut std::process::Child) -> bool {
+    match child.try_wait() {
+        Ok(status) => status.is_some(),
+        #[cfg(unix)]
+        Err(error) => error.raw_os_error() == Some(libc::ECHILD),
+        #[cfg(not(unix))]
+        Err(_) => false,
+    }
+}
+
+fn reap_bounded(child: &mut std::process::Child, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                // Still alive after SIGKILL: leave it rather than block.
-                return;
-            }
+        if reaped(child) {
+            return true;
         }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -2070,7 +2199,9 @@ mod tests {
     /// `MYTERM_HOME` is process-wide; the report tests must not interleave,
     /// and the recovery tests write through the same variable.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner())
+        crate::TEST_ENV
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
     /// The counter only ever moves forward, and the watcher sees every frame.
@@ -2088,8 +2219,14 @@ mod tests {
     /// or a big paste does not write a report.
     #[test]
     fn the_stall_threshold_is_not_a_frame_budget() {
-        assert!(STALL >= Duration::from_secs(5), "a false alarm writes a file");
-        assert!(STALL <= Duration::from_secs(30), "a real hang would take too long");
+        assert!(
+            STALL >= Duration::from_secs(5),
+            "a false alarm writes a file"
+        );
+        assert!(
+            STALL <= Duration::from_secs(30),
+            "a real hang would take too long"
+        );
         assert!(POLL < STALL);
     }
 
@@ -2119,9 +2256,10 @@ mod tests {
     /// happens to be affected.
     #[test]
     fn the_event_loop_table_is_right_on_every_architecture() {
-        for (name, table, poll, ppoll) in
-            [("x86_64", &X86_64, Some(7i64), Some(271i64)), ("aarch64", &AARCH64, None, Some(73))]
-        {
+        for (name, table, poll, ppoll) in [
+            ("x86_64", &X86_64, Some(7i64), Some(271i64)),
+            ("aarch64", &AARCH64, None, Some(73)),
+        ] {
             // The event loop is the epoll family only.
             assert!(
                 is_event_loop_in(table, 441),
@@ -2172,13 +2310,19 @@ mod tests {
             assert!(is_event_loop(libc::SYS_epoll_wait as i64));
             assert!(is_event_loop(libc::SYS_epoll_pwait as i64));
             // The field-freeze syscall, on x86_64.
-            assert!(!is_event_loop(libc::SYS_poll as i64), "poll is libxcb waiting for X");
+            assert!(
+                !is_event_loop(libc::SYS_poll as i64),
+                "poll is libxcb waiting for X"
+            );
         }
         #[cfg(target_arch = "aarch64")]
         {
             assert!(is_event_loop(libc::SYS_epoll_pwait as i64));
             // glibc maps `poll` onto `ppoll` here; both are libxcb's wait.
-            assert!(!is_event_loop(libc::SYS_ppoll as i64), "ppoll is libxcb waiting for X");
+            assert!(
+                !is_event_loop(libc::SYS_ppoll as i64),
+                "ppoll is libxcb waiting for X"
+            );
         }
         // `read`, `futex`, `clock_nanosleep`: healthy too, but not the loop.
         for number in [0i64, 1, 61, 63, 98, 115, 202] {
@@ -2226,7 +2370,9 @@ mod tests {
             unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) };
             fds[0].revents
         });
-        let tid = tid_rx.recv_timeout(Duration::from_secs(2)).expect("the worker tid");
+        let tid = tid_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker tid");
         // The thread is in `poll` as soon as it has sent the tid; poll until
         // `/proc` agrees, since the scheduler may not have entered the syscall
         // yet on a loaded machine.
@@ -2263,7 +2409,9 @@ mod tests {
             let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
             unsafe { libc::epoll_wait(epoll, events.as_mut_ptr(), 4, 500) };
         });
-        let tid = tid_rx.recv_timeout(Duration::from_secs(2)).expect("the worker tid");
+        let tid = tid_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker tid");
         let line = wait_for_syscall(tid, |line| {
             matches!(classify_syscall(line, |_| false).class, Class::EventLoop)
         });
@@ -2354,7 +2502,10 @@ mod tests {
             1u8
         });
         let took = started.elapsed();
-        assert!(outcome.is_none(), "a write that never finishes must give up");
+        assert!(
+            outcome.is_none(),
+            "a write that never finishes must give up"
+        );
         assert!(
             took < Duration::from_secs(3),
             "waited {took:?} for a write that never finishes"
@@ -2388,8 +2539,8 @@ mod tests {
     /// A command that does finish still returns its output.
     #[test]
     fn a_quick_diagnostic_command_returns_its_output() {
-        let out = run_bounded("printf", &["hello"], Duration::from_secs(2))
-            .expect("printf must run");
+        let out =
+            run_bounded("printf", &["hello"], Duration::from_secs(2)).expect("printf must run");
         assert_eq!(out, "hello");
     }
 
@@ -2401,10 +2552,33 @@ mod tests {
         command
             .args(["-c", "echo $$ >\"$1\"; exec sleep 60", "probe"])
             .arg(&pid_file);
-        assert!(!run_x_probe(&mut command, Duration::from_secs(1)));
+        assert!(!run_x_probe(&mut command, Duration::from_secs(1)).unwrap());
         let pid = std::fs::read_to_string(pid_file).unwrap();
         assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
-        assert!(run_x_probe(&mut std::process::Command::new("true"), PROBE_LIMIT));
+        assert!(run_x_probe(&mut std::process::Command::new("true"), PROBE_LIMIT).unwrap());
+    }
+
+    #[test]
+    fn a_stuck_probe_allows_only_one_spare_after_cooldown() {
+        let start = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let slots = std::sync::Mutex::new([ProbeSlot::Retired(start, child), ProbeSlot::Idle]);
+        assert_eq!(reserve_probe(&slots, start, cooldown), None);
+        assert_eq!(reserve_probe(&slots, start + cooldown, cooldown), Some(1));
+        assert_eq!(reserve_probe(&slots, start + 2 * cooldown, cooldown), None);
+        if let ProbeSlot::Retired(_, child) = &mut slots.lock().unwrap()[0] {
+            child.kill().unwrap();
+            assert!(reap_bounded(child, PROBE_LIMIT));
+        }
+        assert_eq!(
+            reserve_probe(&slots, start + 2 * cooldown, cooldown),
+            Some(0)
+        );
+        assert!(matches!(slots.lock().unwrap()[1], ProbeSlot::Running(_)));
     }
 
     /// The x86_64 encoding of "poll forever".
@@ -2431,8 +2605,14 @@ mod tests {
         assert!(!poll_waits_forever(true, 0xfa), "poll(250) has a timeout");
         assert!(!poll_waits_forever(true, 0), "poll(0) returns immediately");
         // `ppoll` passes a pointer: null means forever, anything else does not.
-        assert!(poll_waits_forever(false, 0), "ppoll(NULL) is an infinite wait");
-        assert!(!poll_waits_forever(false, 0x7ffd_1234), "ppoll(timespec) has a timeout");
+        assert!(
+            poll_waits_forever(false, 0),
+            "ppoll(NULL) is an infinite wait"
+        );
+        assert!(
+            !poll_waits_forever(false, 0x7ffd_1234),
+            "ppoll(timespec) has a timeout"
+        );
     }
 
     #[test]
@@ -2441,24 +2621,44 @@ mod tests {
             (&X86_64, "7 0x0 0x1 0xffffffff", "281"),
             (&AARCH64, "73 0x0 0x1 0x0", "22"),
         ] {
-            assert_eq!(classify_for_arch(arch, idle, |_| false).class, Class::EventLoop);
-            assert!(matches!(classify_for_arch(arch, line, |_| false).class,
-                Class::WaitingOnX { confirmed: false, .. }));
+            assert_eq!(
+                classify_for_arch(arch, idle, |_| false).class,
+                Class::EventLoop
+            );
+            assert!(matches!(
+                classify_for_arch(arch, line, |_| false).class,
+                Class::WaitingOnX {
+                    confirmed: false,
+                    ..
+                }
+            ));
         }
         for line in ["73 0x1000 0x1", "73 0x1000 0x1 broken"] {
-            assert_eq!(classify_for_arch(&AARCH64, line, |_| true).class,
-                Class::Blocked { syscall: 73 });
+            assert_eq!(
+                classify_for_arch(&AARCH64, line, |_| true).class,
+                Class::Blocked { syscall: 73 }
+            );
         }
     }
 
     #[test]
     fn restart_requires_the_same_wait_after_preparation() {
         let beat = Heartbeat::default();
-        let expected = Class::WaitingOnX { fd: Some(3), confirmed: true };
+        let expected = Class::WaitingOnX {
+            fd: Some(3),
+            confirmed: true,
+        };
         assert!(!still_parked(&beat, 0, expected, None));
         assert!(!still_parked(&beat, 0, expected, Some(Class::EventLoop)));
-        assert!(!still_parked(&beat, 0, expected,
-            Some(Class::WaitingOnX { fd: Some(4), confirmed: true })));
+        assert!(!still_parked(
+            &beat,
+            0,
+            expected,
+            Some(Class::WaitingOnX {
+                fd: Some(4),
+                confirmed: true
+            })
+        ));
         beat.beat();
         assert!(!still_parked(&beat, 0, expected, Some(expected)));
     }
@@ -2502,7 +2702,10 @@ mod tests {
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
         let report = write_report_with(
             Duration::from_secs(30),
-            Class::WaitingOnX { fd: Some(3), confirmed: true },
+            Class::WaitingOnX {
+                fd: Some(3),
+                confirmed: true,
+            },
             Some(true),
             true,
             ReportKind::Stall,
@@ -2529,7 +2732,10 @@ mod tests {
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
         let report = write_report_with(
             Duration::from_secs(11),
-            Class::WaitingOnX { fd: Some(3), confirmed: false },
+            Class::WaitingOnX {
+                fd: Some(3),
+                confirmed: false,
+            },
             Some(false),
             false,
             ReportKind::Stall,
@@ -2537,12 +2743,21 @@ mod tests {
         .expect("a report");
         unsafe { std::env::remove_var("MYTERM_HOME") };
 
-        assert!(report.starts_with(dir.path()), "wrote outside the sandbox: {report:?}");
+        assert!(
+            report.starts_with(dir.path()),
+            "wrote outside the sandbox: {report:?}"
+        );
         let text = std::fs::read_to_string(&report).unwrap();
         assert!(text.contains("myterm UI stall report"));
         assert!(text.contains(&format!("pid: {}", std::process::id())));
-        assert!(text.contains("== main thread =="), "no thread state in the report");
-        assert!(text.contains("== threads =="), "no thread table in the report");
+        assert!(
+            text.contains("== main thread =="),
+            "no thread state in the report"
+        );
+        assert!(
+            text.contains("== threads =="),
+            "no thread table in the report"
+        );
         assert!(text.contains("== main thread stack =="), "no stack section");
         assert!(text.contains("fresh X connection: did not answer"));
     }
@@ -2554,7 +2769,10 @@ mod tests {
         unsafe { std::env::set_var("MYTERM_HOME", dir.path()) };
         let report = write_report_with(
             Duration::from_secs(30),
-            Class::WaitingOnX { fd: Some(3), confirmed: false },
+            Class::WaitingOnX {
+                fd: Some(3),
+                confirmed: false,
+            },
             Some(false),
             false,
             ReportKind::Startup,

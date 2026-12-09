@@ -160,8 +160,11 @@ impl Delta {
             if fields.len() >= 5 {
                 // user nice system idle iowait irq softirq steal; the guest
                 // counters are already folded into user, so stop at eight.
-                let total: u64 = fields.iter().take(8).sum();
-                let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+                let total: u64 = fields
+                    .iter()
+                    .take(8)
+                    .fold(0u64, |sum, value| sum.saturating_add(*value));
+                let idle = fields[3].saturating_add(fields.get(4).copied().unwrap_or(0));
                 if let Some((before, idle_before)) = self.cpu {
                     if total > before {
                         let busy =
@@ -269,11 +272,17 @@ impl Monitor {
                         misses = 0;
                     }
                     Err(err) => {
+                        // A busy connection refuses execs fast ("too many
+                        // remote commands are still running"), so three
+                        // failures in a row say nothing about the transport.
+                        // Breaking here killed the status bar for the rest of
+                        // the session; the loop already ends when the
+                        // connection does, so back off instead.
                         log::debug!("host monitor probe failed: {err}");
-                        misses += 1;
-                        if misses >= 3 {
-                            break;
-                        }
+                        misses = misses.saturating_add(1);
+                        repaint();
+                        tokio::time::sleep(interval.saturating_mul(misses.min(8))).await;
+                        continue;
                     }
                 }
                 repaint();
@@ -356,7 +365,7 @@ fn meminfo<'a>(lines: &[&'a str]) -> BTreeMap<&'a str, u64> {
             "MB" => 1024 * 1024,
             _ => 1,
         };
-        out.insert(key.trim(), value * scale);
+        out.insert(key.trim(), value.saturating_mul(scale));
     }
     out
 }
@@ -376,8 +385,8 @@ fn parse_net(lines: &[&str]) -> Option<(u64, u64)> {
         if fields.len() < 9 {
             continue;
         }
-        rx += fields[0].parse::<u64>().unwrap_or(0);
-        tx += fields[8].parse::<u64>().unwrap_or(0);
+        rx = rx.saturating_add(fields[0].parse::<u64>().unwrap_or(0));
+        tx = tx.saturating_add(fields[8].parse::<u64>().unwrap_or(0));
         seen = true;
     }
     seen.then_some((rx, tx))

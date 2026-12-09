@@ -166,6 +166,11 @@ impl Job {
 /// The history is there to say what just happened, not to be an audit log.
 const KEEP_FINISHED_JOBS: usize = 200;
 
+/// How deep a recursive copy may go. On download the server decides both the
+/// path and the kind of every entry, so a directory that names its own parent
+/// would otherwise recurse until the disk filled.
+const MAX_TREE_DEPTH: usize = 64;
+
 /// The list of transfers shown in the "Transfers" dialog.
 #[derive(Clone, Default)]
 pub struct Queue {
@@ -258,18 +263,39 @@ impl Queue {
                     let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
                     if is_dir {
                         let name = crate::util::remote_file_name(&remote);
-                        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
+                        let target = crate::util::unique_local_path(
+                            &local_dir.join(sanitize_file_name(&name)),
+                        );
                         std::fs::create_dir_all(&target).ok();
-                        pull_tree(&sftp, &remote, &target, &worker_state, &worker_cancel).await
+                        pull_tree(&sftp, &remote, &target, &worker_state, &worker_cancel, 0).await
                     } else {
                         let name = crate::util::remote_file_name(&remote);
-                        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
-                        download_file(&sftp, &remote, &target, &worker_state, &worker_cancel, false).await
+                        let target = crate::util::unique_local_path(
+                            &local_dir.join(sanitize_file_name(&name)),
+                        );
+                        download_file(
+                            &sftp,
+                            &remote,
+                            &target,
+                            &worker_state,
+                            &worker_cancel,
+                            false,
+                        )
+                        .await
                     }
                 } else {
                     let name = crate::util::remote_file_name(&remote);
-                    let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
-                    download_file(&sftp, &remote, &target, &worker_state, &worker_cancel, false).await
+                    let target =
+                        crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&name)));
+                    download_file(
+                        &sftp,
+                        &remote,
+                        &target,
+                        &worker_state,
+                        &worker_cancel,
+                        false,
+                    )
+                    .await
                 }
             })
             .await;
@@ -572,7 +598,10 @@ async fn receive_download(
     cancel: &Arc<AtomicBool>,
     replace: bool,
 ) -> Result<()> {
-    let parent = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     tokio::fs::create_dir_all(parent).await?;
     // Keep an existing download intact on cancellation, disconnect or write failure.
     // Stage beside the destination so the final rename stays on one filesystem.
@@ -581,14 +610,23 @@ async fn receive_download(
     match tokio::fs::symlink_metadata(local).await {
         Ok(metadata) => {
             if !metadata.is_file() || metadata.permissions().readonly() {
-                bail!("cannot replace {}: expected a writable regular file", local.display());
+                bail!(
+                    "cannot replace {}: expected a writable regular file",
+                    local.display()
+                );
             }
             // Keep the original access check when replacement uses a rename.
-            tokio::fs::OpenOptions::new().write(true).open(local).await?;
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(local)
+                .await?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(metadata.permissions().mode() & 0o777)).await?;
+                file.set_permissions(std::fs::Permissions::from_mode(
+                    metadata.permissions().mode() & 0o777,
+                ))
+                .await?;
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -623,8 +661,7 @@ async fn receive_download(
     } else {
         // Automatic names must never overwrite a file another task created
         // after `unique_local_path` looked. The caller can choose a new name.
-        path.persist_noclobber(local)
-            .map_err(|err| err.error)?;
+        path.persist_noclobber(local).map_err(|err| err.error)?;
     }
     Ok(())
 }
@@ -737,13 +774,11 @@ async fn upload_file(
                 "could not move the old {remote} aside; the uploaded copy is at {temp}"
             )));
         }
-        if let Err(err) = tokio::time::timeout(
-            Duration::from_secs(30),
-            sftp::rename(sftp, &temp, remote),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
-        .and_then(|result| result)
+        if let Err(err) =
+            tokio::time::timeout(Duration::from_secs(30), sftp::rename(sftp, &temp, remote))
+                .await
+                .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
+                .and_then(|result| result)
         {
             let restored = sftp::rename(sftp, &backup, remote).await;
             return Err(err.context(format!(
@@ -753,13 +788,11 @@ async fn upload_file(
         if let Err(err) = sftp.remove_file(&backup).await {
             log::warn!("uploaded {remote} but could not remove backup {backup}: {err}");
         }
-    } else if let Err(err) = tokio::time::timeout(
-        Duration::from_secs(30),
-        sftp::rename(sftp, &temp, remote),
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
-    .and_then(|result| result)
+    } else if let Err(err) =
+        tokio::time::timeout(Duration::from_secs(30), sftp::rename(sftp, &temp, remote))
+            .await
+            .map_err(|err| anyhow::anyhow!("upload replace timed out: {err}"))
+            .and_then(|result| result)
     {
         return Err(err.context(format!(
             "could not commit {remote}; the uploaded copy is at {temp}"
@@ -789,27 +822,49 @@ async fn pull_tree(
     local_dir: &Path,
     state: &Arc<Mutex<Progress>>,
     cancel: &Arc<AtomicBool>,
+    depth: usize,
 ) -> Result<()> {
-    let (entries, truncated) = sftp::list_with_status_cancellable(
-        sftp,
-        remote,
-        Some(cancel.as_ref()),
-    )
-    .await?;
+    if depth > MAX_TREE_DEPTH {
+        bail!("remote folder is nested more than {MAX_TREE_DEPTH} levels deep");
+    }
+    let (entries, truncated) =
+        sftp::list_with_status_cancellable(sftp, remote, Some(cancel.as_ref())).await?;
     if truncated {
         bail!("remote folder has more than 10,000 entries; copy aborted");
     }
+    let mut skipped_links = 0usize;
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        let target = crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&entry.name)));
+        // A link can point at the directory being walked, or at `/`. The server
+        // decides both `path` and `kind` here, so following links is the one
+        // choice that cannot be made loop-safe.
+        if entry.kind == sftp::Kind::Symlink {
+            skipped_links += 1;
+            continue;
+        }
+        let target =
+            crate::util::unique_local_path(&local_dir.join(sanitize_file_name(&entry.name)));
         if entry.is_dir() {
             std::fs::create_dir_all(&target).ok();
-            Box::pin(pull_tree(sftp, &entry.path, &target, state, cancel)).await?;
+            Box::pin(pull_tree(
+                sftp,
+                &entry.path,
+                &target,
+                state,
+                cancel,
+                depth + 1,
+            ))
+            .await?;
         } else {
             download_file(sftp, &entry.path, &target, state, cancel, false).await?;
         }
+    }
+    if skipped_links != 0 {
+        log::warn!(
+            "skipped {skipped_links} symbolic link(s) while copying {remote}; following them is not loop-safe"
+        );
     }
     Ok(())
 }
@@ -826,8 +881,8 @@ async fn push_tree(
         .filter_map(|e| e.ok())
         .collect();
     entries.sort_by_key(|e| e.file_name());
-    if depth > 64 {
-        bail!("folder is nested more than 64 levels deep");
+    if depth > MAX_TREE_DEPTH {
+        bail!("folder is nested more than {MAX_TREE_DEPTH} levels deep");
     }
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
@@ -877,15 +932,25 @@ mod tests {
         let state = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let partial = (&b"incomplete"[..]).chain(Disconnect);
-        assert!(receive_download(partial, "/report", &dst, 20, &state, &cancel, true).await.is_err());
+        assert!(
+            receive_download(partial, "/report", &dst, 20, &state, &cancel, true)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         cancel.store(true, Ordering::Relaxed);
-        assert!(receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true).await.is_err());
+        assert!(
+            receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
         cancel.store(false, Ordering::Relaxed);
-        receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true).await.unwrap();
+        receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, true)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -897,17 +962,11 @@ mod tests {
         std::fs::write(&dst, b"previous").unwrap();
         let state = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
-        assert!(receive_download(
-            &b"new"[..],
-            "/report",
-            &dst,
-            3,
-            &state,
-            &cancel,
-            false
-        )
-        .await
-        .is_err());
+        assert!(
+            receive_download(&b"new"[..], "/report", &dst, 3, &state, &cancel, false)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
         assert_eq!(state.lock().unwrap().total, 3, "total was counted twice");
     }

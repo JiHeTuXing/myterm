@@ -281,7 +281,7 @@ pub struct TerminalHandle {
 }
 
 impl TerminalHandle {
-#[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::UnboundedReceiver<TermInput>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
@@ -480,6 +480,9 @@ enum Command {
         host: String,
         port: u16,
         socket: Box<TcpStream>,
+        /// Kept alive until the forwarding task ends. The semaphore is the
+        /// bound on active connections, not just on handshakes.
+        permit: tokio::sync::OwnedSemaphorePermit,
     },
     Close,
 }
@@ -564,6 +567,10 @@ pub struct Connection {
     error: Arc<Mutex<Option<String>>>,
     banner: Arc<Mutex<Option<String>>>,
     sftp: Arc<AsyncMutex<Option<Arc<SftpSession>>>>,
+    /// Serialises callers that are about to open the SFTP subsystem. The cache
+    /// lock above cannot do it: the actor takes that lock itself to store the
+    /// session it opened, so holding it across the round trip would deadlock.
+    sftp_opening: Arc<AsyncMutex<()>>,
     tunnels: Arc<Mutex<Vec<Tunnel>>>,
     workspace: Arc<Mutex<Option<WorkspaceInfo>>>,
     workspace_error: Arc<Mutex<Option<String>>>,
@@ -650,6 +657,7 @@ impl Connection {
             error,
             banner,
             sftp,
+            sftp_opening: Arc::new(AsyncMutex::new(())),
             tunnels,
             workspace,
             workspace_error,
@@ -694,6 +702,7 @@ impl Connection {
             error: Arc::new(Mutex::new(None)),
             banner: Arc::new(Mutex::new(None)),
             sftp: Arc::new(AsyncMutex::new(None)),
+            sftp_opening: Arc::new(AsyncMutex::new(())),
             tunnels: Arc::new(Mutex::new(Vec::new())),
             workspace: Arc::new(Mutex::new(None)),
             workspace_error: Arc::new(Mutex::new(None)),
@@ -788,6 +797,11 @@ impl Connection {
 
     /// The connection's SFTP subsystem, opened once and shared by every caller.
     pub async fn sftp(&self) -> Result<Arc<SftpSession>> {
+        // Two callers that both saw an empty cache used to each send
+        // `Command::Sftp`, open a subsystem, and have the second write overwrite
+        // the first - leaking a session per race. Serialising the openers makes
+        // the second caller wait and then find what the first stored.
+        let _opening = self.sftp_opening.lock().await;
         let cached = self.sftp.lock().await.clone();
         if let Some(existing) = cached {
             if !existing.is_closed() {
@@ -1177,7 +1191,7 @@ async fn actor(
                         };
                         let _ = reply.send(result);
                     }
-                    Some(Command::Pump { host, port, socket }) => {
+                    Some(Command::Pump { host, port, socket, permit }) => {
                         match tokio::time::timeout(
                             EXEC_OPEN_TIMEOUT,
                             handle.channel_open_direct_tcpip(
@@ -1190,7 +1204,10 @@ async fn actor(
                         .await
                         {
                             Ok(Ok(channel)) => {
-                                tokio::spawn(pump_socket(channel, *socket));
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    pump_socket(channel, *socket).await;
+                                });
                             }
                             Ok(Err(err)) => {
                                 log::warn!("cannot forward to {host}:{port}: {err}");
@@ -1346,6 +1363,19 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const EXEC_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_EXEC_OUTPUT: usize = 16 * 1024 * 1024;
+/// A SOCKS5 client that connects and then stops talking must not hold a tunnel
+/// slot for the rest of the session.
+const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent connections one local tunnel may carry. Anything that opens more
+/// than this is refused rather than allowed to spawn tasks without end.
+const MAX_TUNNEL_CONNECTIONS: usize = 16;
+/// The workspace helper is a local process this actor calls inline, so every
+/// step of the exchange needs a deadline of its own.
+const WORKSPACE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The workspace API bounds its own request bodies at 16 MiB; the response read
+/// needs the same ceiling or a helper that never closes its end grows `response`
+/// until the process dies.
+const MAX_WORKSPACE_RESPONSE: usize = 16 * 1024 * 1024;
 
 /// An exec channel whose owner has not installed a reader yet. Dropping it
 /// (a reply cancellation or the actor's open timeout) spawns a bounded CLOSE
@@ -1400,10 +1430,7 @@ impl Drop for ExecChannel {
     }
 }
 
-async fn disconnect_bounded(
-    handle: &mut client::Handle<Handler>,
-    reason: &'static str,
-) {
+async fn disconnect_bounded(handle: &mut client::Handle<Handler>, reason: &'static str) {
     if tokio::time::timeout(
         EXEC_CLOSE_TIMEOUT,
         handle.disconnect(Disconnect::ByApplication, reason, "en"),
@@ -1428,12 +1455,7 @@ async fn start_exec(
     abort: Option<&tokio::sync::watch::Sender<bool>>,
 ) -> Result<ExecChannel> {
     let mut channel = ExecChannel::new(channel);
-    match tokio::time::timeout(
-        EXEC_OPEN_TIMEOUT,
-        channel.get_mut().exec(true, command),
-    )
-    .await
-    {
+    match tokio::time::timeout(EXEC_OPEN_TIMEOUT, channel.get_mut().exec(true, command)).await {
         Ok(Ok(())) => Ok(channel),
         Ok(Err(err)) => {
             if !channel.close().await {
@@ -1569,12 +1591,7 @@ async fn read_exec(
 }
 
 async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result<ExecResult> {
-    let channel = match tokio::time::timeout(
-        EXEC_OPEN_TIMEOUT,
-        open_channel(handle),
-    )
-    .await
-    {
+    let channel = match tokio::time::timeout(EXEC_OPEN_TIMEOUT, open_channel(handle)).await {
         Ok(Ok(channel)) => channel,
         Ok(Err(err)) => return Err(err),
         Err(_) => {
@@ -1604,15 +1621,43 @@ async fn workspace_request(
     route: &str,
     body: Vec<u8>,
 ) -> Result<Value> {
-    let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
-    let request = format!(
+    // This runs inline in the connection actor's command loop, so an unbounded
+    // wait here parks every shell, SFTP operation and tunnel pump queued behind
+    // it. A helper that accepts and then stalls - or a half-dead process still
+    // holding the port - froze the whole connection.
+    let mut socket = tokio::time::timeout(
+        WORKSPACE_REQUEST_TIMEOUT,
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .context("connecting to the workspace service timed out")??;
+    let request = Zeroizing::new(format!(
         "{method} {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
-    socket.write_all(request.as_bytes()).await?;
-    socket.write_all(&body).await?;
+    ));
+    tokio::time::timeout(WORKSPACE_REQUEST_TIMEOUT, async {
+        socket.write_all(request.as_bytes()).await?;
+        socket.write_all(&body).await
+    })
+    .await
+    .context("sending the workspace request timed out")??;
+    // `read_to_end` on an unbounded reader is a second way to wait forever, and
+    // a third way to exhaust memory if the helper never closes its end.
     let mut response = Vec::new();
-    socket.read_to_end(&mut response).await?;
+    tokio::time::timeout(
+        WORKSPACE_REQUEST_TIMEOUT,
+        (&mut socket)
+            .take(MAX_WORKSPACE_RESPONSE as u64)
+            .read_to_end(&mut response),
+    )
+    .await
+    .context("reading the workspace response timed out")??;
+    if response.len() >= MAX_WORKSPACE_RESPONSE {
+        bail!(
+            "workspace response exceeds the {} byte limit",
+            MAX_WORKSPACE_RESPONSE
+        );
+    }
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1669,20 +1714,44 @@ async fn start_local_listener(
     let tx = self_tx.clone();
     let dynamic = tunnel.kind == TunnelKind::Dynamic;
     let (host, port) = (tunnel.remote_host.clone(), tunnel.remote_port);
+    let listen_port = tunnel.listen_port;
     let task = tokio::spawn(async move {
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_TUNNEL_CONNECTIONS));
         loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                break;
+            let (socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // One failed accept (ECONNABORTED, EMFILE) says nothing about
+                    // the listener itself. Breaking here ended the tunnel for the
+                    // rest of the session on a transient error.
+                    log::warn!("tunnel listener on port {listen_port} failed to accept: {err}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            // Without a bound, any local process could open unlimited sockets
+            // at the tunnel port and make the connection actor spawn without end.
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                log::warn!("tunnel on port {listen_port} refused a connection: too many open");
+                continue;
             };
             if dynamic {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let mut socket = socket;
-                    if let Ok((host, port)) = socks5_handshake(&mut socket).await {
+                    // A client that connects and then stops talking must not hold
+                    // a permit forever.
+                    let handshake = tokio::time::timeout(
+                        SOCKS5_HANDSHAKE_TIMEOUT,
+                        socks5_handshake(&mut socket),
+                    )
+                    .await;
+                    if let Ok(Ok((host, port))) = handshake {
                         let _ = tx.send(Command::Pump {
                             host,
                             port,
                             socket: Box::new(socket),
+                            permit,
                         });
                     }
                 });
@@ -1691,6 +1760,7 @@ async fn start_local_listener(
                     host: host.clone(),
                     port,
                     socket: Box::new(socket),
+                    permit,
                 });
             }
         }
@@ -1700,10 +1770,24 @@ async fn start_local_listener(
 
 /// Minimal SOCKS5 handshake (`CONNECT`, no authentication).
 async fn socks5_handshake(socket: &mut TcpStream) -> Result<(String, u16)> {
-    let mut len = [0u8; 1];
-    socket.read_exact(&mut len).await?;
-    let mut methods = vec![0u8; len[0] as usize];
+    // The greeting is VER, NMETHODS, METHODS. The first byte is the version,
+    // not a length: treating it as one asked a real client for bytes it had
+    // already stopped sending, so the handshake blocked until the socket died.
+    let mut greeting = [0u8; 2];
+    socket.read_exact(&mut greeting).await?;
+    if greeting[0] != 0x05 {
+        bail!(
+            "only SOCKS5 is supported, the client offered version {}",
+            greeting[0]
+        );
+    }
+    let mut methods = vec![0u8; usize::from(greeting[1])];
     socket.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        // 0xFF is "no acceptable authentication method".
+        let _ = socket.write_all(&[0x05, 0xFF]).await;
+        bail!("the SOCKS5 client requires authentication this tunnel does not offer");
+    }
     socket.write_all(&[0x05, 0x00]).await?;
 
     let mut head = [0u8; 4];
@@ -1979,12 +2063,20 @@ pub fn is_plain_password_prompt(prompts: &[SecretPrompt]) -> bool {
 /// saved password with a code that expires in thirty seconds.
 fn asks_for_password(text: &str) -> bool {
     let lower = text.to_lowercase();
-    let names_password = lower.contains("password")
-        || lower.contains("passphrase")
-        || lower.contains("密码");
+    let names_password =
+        lower.contains("password") || lower.contains("passphrase") || lower.contains("密码");
     let names_something_else = [
-        "one-time", "one time", "onetime", "otp", "verification code", "verify code",
-        "security code", "token", "pin:", "passcode", "challenge",
+        "one-time",
+        "one time",
+        "onetime",
+        "otp",
+        "verification code",
+        "verify code",
+        "security code",
+        "token",
+        "pin:",
+        "passcode",
+        "challenge",
     ]
     .iter()
     .any(|word| lower.contains(word));
@@ -2183,7 +2275,11 @@ mod tests {
             );
         }
 
-        for text in ["Verification code:", "Type YES to destroy the volume:", "MFA token:"] {
+        for text in [
+            "Verification code:",
+            "Type YES to destroy the volume:",
+            "MFA token:",
+        ] {
             assert!(
                 !is_plain_password_prompt(&[prompt(text, false)]),
                 "{text:?} must not be answered from the bookmark"
@@ -2237,11 +2333,8 @@ mod tests {
         let (sink, mut rx) = TermSink::bounded(1);
         assert!(sink.send(TermEvent::Data(b"one".to_vec())).await);
         let waiting = sink.clone();
-        let blocked = tokio::spawn(async move {
-            waiting
-                .send(TermEvent::Data(b"two".to_vec()))
-                .await
-        });
+        let blocked =
+            tokio::spawn(async move { waiting.send(TermEvent::Data(b"two".to_vec())).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!blocked.is_finished(), "the second send did not wait");
         rx.recv().await.expect("first chunk");

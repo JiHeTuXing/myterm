@@ -154,7 +154,9 @@ fn parse_cwd_osc(params: &[&[u8]]) -> Option<String> {
 
 /// Percent-decode a path, keeping it a valid UTF-8 string.
 fn percent_decode(path: &str) -> Option<String> {
-    let decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()?;
     if decoded.contains('\0') || !decoded.starts_with('/') {
         return None;
     }
@@ -591,7 +593,6 @@ impl Emulator {
             },
             colors: ServerColors::default(),
             stamps: std::collections::VecDeque::new(),
-
         }
     }
 
@@ -715,7 +716,6 @@ impl Emulator {
     /// Drop the stamps: a reset screen has no history to timestamp.
     fn clear_stamps(&mut self) {
         self.stamps.clear();
-
     }
     fn take_callbacks(&mut self) {
         let cb = self.parser.callbacks_mut();
@@ -869,21 +869,22 @@ impl Emulator {
         // the difference between a search over a 50 000 line scrollback costing
         // 50 000 reads and costing 50 000 x 40 of them, and it is also why no
         // row can be counted twice: every physical line is visited once.
-        let scan = |line: String, offset: usize, row: u16, absolute: usize, hits: &mut Vec<SearchHit>| {
-            if line.is_empty() {
-                return;
-            }
-            let lowered = line.to_lowercase();
-            for (col, _) in lowered.match_indices(&needle) {
-                hits.push(SearchHit {
-                    scrollback: offset,
-                    absolute,
-                    row,
-                    col: col.min(cols.saturating_sub(1) as usize) as u16,
-                    len: needle.chars().count().min(cols as usize) as u16,
-                });
-            }
-        };
+        let scan =
+            |line: String, offset: usize, row: u16, absolute: usize, hits: &mut Vec<SearchHit>| {
+                if line.is_empty() {
+                    return;
+                }
+                let lowered = line.to_lowercase();
+                for (col, _) in lowered.match_indices(&needle) {
+                    hits.push(SearchHit {
+                        scrollback: offset,
+                        absolute,
+                        row,
+                        col: col.min(cols.saturating_sub(1) as usize) as u16,
+                        len: needle.chars().count().min(cols as usize) as u16,
+                    });
+                }
+            };
         // Bounded: this runs on the UI thread whenever the find box's needle
         // changes, and a keystroke that walks 50 000 rows (the default
         // scrollback) costs visible time - the window looks frozen while a
@@ -1011,7 +1012,9 @@ impl Emulator {
                 let line = self.row_text(0, cursor.cols);
                 out.push_str(&stamped_line(
                     &line,
-                    self.stamps.get(cursor.oldest_stamp_row + cursor.index).copied(),
+                    self.stamps
+                        .get(cursor.oldest_stamp_row + cursor.index)
+                        .copied(),
                 ));
                 out.push('\n');
                 cursor.offset -= 1;
@@ -1022,7 +1025,9 @@ impl Emulator {
                 let line = self.row_text(cursor.live_row, cursor.cols);
                 out.push_str(&stamped_line(
                     &line,
-                    self.stamps.get(cursor.oldest_stamp_row + cursor.index).copied(),
+                    self.stamps
+                        .get(cursor.oldest_stamp_row + cursor.index)
+                        .copied(),
                 ));
                 cursor.index += 1;
                 cursor.live_row += 1;
@@ -1200,7 +1205,11 @@ impl Emulator {
         }
         let mut out = String::new();
         for current in origin.0..=row {
-            let from = if current == origin.0 { origin.1.min(cols) } else { 0 };
+            let from = if current == origin.0 {
+                origin.1.min(cols)
+            } else {
+                0
+            };
             let to = if current == row { col.min(cols) } else { cols };
             for column in from..to {
                 if let Some(cell) = self.parser.screen().cell(current, column) {
@@ -1304,7 +1313,6 @@ pub struct SearchHit {
     pub len: u16,
 }
 
-
 /// How much of the caret's row may hold the prompt before it stops looking
 /// like a prompt. A user@host:path prompt fits; a paragraph of output does not.
 const PROMPT_HEAD: usize = 64;
@@ -1320,7 +1328,6 @@ pub struct TermState {
     pub mouse_encoding: MouseProtocolEncoding,
     pub alternate_screen: bool,
 }
-
 
 /// How far back a find-box search looks, in rows.
 ///
@@ -1465,8 +1472,16 @@ impl InputEncoder {
                 Some(out)
             }
             KeyCode::Escape => Some(vec![0x1b]),
-            KeyCode::Insert => Some(if modified { tilde(2) } else { b"\x1b[2~".to_vec() }),
-            KeyCode::Delete => Some(if modified { tilde(3) } else { b"\x1b[3~".to_vec() }),
+            KeyCode::Insert => Some(if modified {
+                tilde(2)
+            } else {
+                b"\x1b[2~".to_vec()
+            }),
+            KeyCode::Delete => Some(if modified {
+                tilde(3)
+            } else {
+                b"\x1b[3~".to_vec()
+            }),
             KeyCode::Home => Some(if modified {
                 csi(b'H')
             } else if app {
@@ -1481,8 +1496,16 @@ impl InputEncoder {
             } else {
                 b"\x1b[F".to_vec()
             }),
-            KeyCode::PageUp => Some(if modified { tilde(5) } else { b"\x1b[5~".to_vec() }),
-            KeyCode::PageDown => Some(if modified { tilde(6) } else { b"\x1b[6~".to_vec() }),
+            KeyCode::PageUp => Some(if modified {
+                tilde(5)
+            } else {
+                b"\x1b[5~".to_vec()
+            }),
+            KeyCode::PageDown => Some(if modified {
+                tilde(6)
+            } else {
+                b"\x1b[6~".to_vec()
+            }),
             KeyCode::Up => Some(if modified {
                 csi(b'A')
             } else if app {
@@ -1535,7 +1558,16 @@ impl InputEncoder {
             if i > 0 {
                 out.push(b'\r');
             }
-            out.extend_from_slice(line.trim_end_matches('\r').as_bytes());
+            // A control byte in a paste is a keystroke, not data. With bracketed
+            // paste on, an `ESC[201~` in the clipboard ends the paste early and
+            // everything after it is read as typed input, so text copied from a
+            // web page or an SSH banner could run a command. `^C` interrupts the
+            // foreground program just as readily. Tab is the one control byte a
+            // paste legitimately carries.
+            out.extend(
+                line.bytes()
+                    .filter(|b| *b == b'\t' || (*b >= 0x20 && *b != 0x7f)),
+            );
         }
         if self.0.bracketed_paste {
             out.extend_from_slice(b"\x1b[201~");
@@ -1775,7 +1807,10 @@ mod tests {
             let written: Vec<String> = (0..12).map(|index| format!("line{index}")).collect();
             let stamps = lines
                 .iter()
-                .map(|line| line.rsplit_once("] ").map_or(line.as_str(), |(_, rest)| rest))
+                .map(|line| {
+                    line.rsplit_once("] ")
+                        .map_or(line.as_str(), |(_, rest)| rest)
+                })
                 .collect::<Vec<_>>();
             assert_eq!(
                 stamps,
@@ -1798,7 +1833,10 @@ mod tests {
         let mut emu = Emulator::new(4, 20, 100);
         emu.feed(b"alpha\r\nbeta\r\n\r\ngamma\r\n");
         let text = emu.all_text_stamped();
-        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
         assert!(lines.len() >= 3, "expected the three lines: {text:?}");
         for line in &lines {
             assert!(
@@ -1918,7 +1956,9 @@ mod tests {
             for row in 0..6 {
                 let mut line = String::new();
                 for col in 0..40 {
-                    if let Some(cell) = screen.cell(row, col) { line.push_str(cell.contents()); }
+                    if let Some(cell) = screen.cell(row, col) {
+                        line.push_str(cell.contents());
+                    }
                 }
                 eprintln!("row{row}={:?}", line.trim_end());
             }
@@ -1991,10 +2031,7 @@ mod tests {
     fn osc8_wide_characters_link_both_halves_and_a_repaint_clears_the_second() {
         let mut emu = Emulator::new(24, 80, 0);
         emu.feed(b"\x1b]8;;https://example.com\x1b\\\xe4\xb8\xad\x1b]8;;\x1b\\");
-        assert_eq!(
-            emu.screen().hyperlink_at(0, 0),
-            Some("https://example.com")
-        );
+        assert_eq!(emu.screen().hyperlink_at(0, 0), Some("https://example.com"));
         assert_eq!(
             emu.screen().hyperlink_at(0, 1),
             Some("https://example.com"),
@@ -2038,9 +2075,7 @@ mod tests {
     #[test]
     fn osc8_hyperlinks_follow_the_text_and_end_with_an_empty_uri() {
         let mut emu = Emulator::new(24, 80, 0);
-        emu.feed(
-            b"\x1b]8;;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\after",
-        );
+        emu.feed(b"\x1b]8;;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\after");
         assert_eq!(
             emu.screen().hyperlink_at(0, 0),
             Some("https://example.com/a;b")
@@ -2127,6 +2162,19 @@ mod tests {
     }
 
     #[test]
+    fn bracketed_paste_cannot_inject_terminal_controls() {
+        let encoder = InputEncoder(TermState {
+            bracketed_paste: true,
+            ..Default::default()
+        });
+        // ESC[201~ would end the paste early, and ^C would interrupt the
+        // foreground program. Both are removed, while tab and newlines are
+        // legitimate pasted content.
+        let pasted = encoder.paste("safe\x1b[201~\x03tail\nnext\tline\n");
+        assert_eq!(pasted, b"\x1b[200~safe[201~tail\rnext\tline\x1b[201~");
+    }
+
+    #[test]
     fn key_encoding_respects_application_cursor() {
         let normal = InputEncoder(TermState::default());
         assert_eq!(
@@ -2171,18 +2219,9 @@ mod tests {
             ctrl: true,
             ..Default::default()
         };
-        assert_eq!(
-            encoder.encode(KeyCode::Left, ctrl).unwrap(),
-            b"\x1b[1;5D"
-        );
-        assert_eq!(
-            encoder.encode(KeyCode::Delete, ctrl).unwrap(),
-            b"\x1b[3;5~"
-        );
-        assert_eq!(
-            encoder.encode(KeyCode::F(5), ctrl).unwrap(),
-            b"\x1b[15;5~"
-        );
+        assert_eq!(encoder.encode(KeyCode::Left, ctrl).unwrap(), b"\x1b[1;5D");
+        assert_eq!(encoder.encode(KeyCode::Delete, ctrl).unwrap(), b"\x1b[3;5~");
+        assert_eq!(encoder.encode(KeyCode::F(5), ctrl).unwrap(), b"\x1b[15;5~");
         assert_eq!(
             encoder
                 .encode(
@@ -2220,8 +2259,13 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        let drag = MouseReport::Drag { button: MOUSE_RIGHT };
-        assert_eq!(encode_mouse(state, drag, 2, 5, mods).unwrap(), b"\x1b[<38;6;3M");
+        let drag = MouseReport::Drag {
+            button: MOUSE_RIGHT,
+        };
+        assert_eq!(
+            encode_mouse(state, drag, 2, 5, mods).unwrap(),
+            b"\x1b[<38;6;3M"
+        );
     }
 
     #[test]

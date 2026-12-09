@@ -49,7 +49,18 @@ pub const RESTART_AFTER: Duration = Duration::from_secs(20);
 /// in the way, so cutting the socket cannot help; the only way out is to
 /// replace the process. Thirty seconds is well past a slow disk or a locked
 /// screen, and the restart is still bounded by [`RESTART_LIMIT`].
+///
+/// A `futex` gets [`FUTEX_RESTART_AFTER`] instead.
 pub const BLOCKED_RESTART_AFTER: Duration = Duration::from_secs(30);
+
+/// How long a `futex` wait is given before a restart.
+///
+/// Ordinary `std::sync::Mutex` contention is a futex wait, so from `/proc` a
+/// worker holding a lock across a slow call is indistinguishable from a real
+/// deadlock. At [`BLOCKED_RESTART_AFTER`] a lock convoy could cost the user
+/// every live session; a genuine deadlock is permanent, so waiting longer
+/// costs nothing but time.
+pub const FUTEX_RESTART_AFTER: Duration = Duration::from_secs(120);
 
 /// At most this many restarts in [`RESTART_WINDOW`]; the next one is refused.
 ///
@@ -70,18 +81,16 @@ pub enum Class {
     /// whether the polled descriptor was identified as this process's X
     /// connection; `false` means the wait is on something else and must not be
     /// cut.
-    WaitingOnX {
-        fd: Option<i32>,
-        confirmed: bool,
-    },
+    WaitingOnX { fd: Option<i32>, confirmed: bool },
     /// The thread is in user space (`running`): work that has not finished.
     /// Reports, never restarts - a long paste or a font rebuild looks the same
     /// from outside and killing it would lose the session for nothing.
     Busy,
     /// Parked in some other syscall (`futex`, `read`, `wait4`, ...). Report
-    /// first; after [`BLOCKED_RESTART_AFTER`] the process gets one restart,
-    /// because a Mesa fence or a lock is just as permanent as an X wait and
-    /// cutting the X socket cannot help it.
+    /// first; once the grace period for that wait has passed the process gets
+    /// one restart, because a Mesa fence or a lock is just as permanent as an X
+    /// wait and cutting the X socket cannot help it. A `futex` waits longer
+    /// than a driver wait - see [`FUTEX_RESTART_AFTER`].
     Blocked { syscall: i64 },
     /// `/proc` could not be read, or the thread is between syscalls. Nothing
     /// is concluded.
@@ -105,12 +114,25 @@ impl Class {
         };
         #[cfg(target_os = "linux")]
         {
-            syscall == libc::SYS_futex as i64
-                || syscall == libc::SYS_ioctl as i64
+            syscall == libc::SYS_futex as i64 || syscall == libc::SYS_ioctl as i64
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = syscall;
+            false
+        }
+    }
+
+    /// Whether this is a lock wait rather than a driver wait. Both can be
+    /// escaped by a fresh process, but only one of them is also what ordinary
+    /// mutex contention looks like, so they do not get the same deadline.
+    pub(crate) fn is_lock_wait(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Class::Blocked { syscall } if syscall == libc::SYS_futex as i64)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             false
         }
     }
@@ -167,11 +189,7 @@ pub fn decide(
         Class::WaitingOnX {
             confirmed: true, ..
         } => {
-            if auto
-                && stalled >= RESTART_AFTER
-                && probe == Some(true)
-                && !loop_guard
-            {
+            if auto && stalled >= RESTART_AFTER && probe == Some(true) && !loop_guard {
                 Decision::Restart
             } else {
                 Decision::Report
@@ -186,11 +204,7 @@ pub fn decide(
         Class::WaitingOnX {
             confirmed: false, ..
         } => {
-            if auto
-                && stalled >= BLOCKED_RESTART_AFTER
-                && probe == Some(true)
-                && !loop_guard
-            {
+            if auto && stalled >= BLOCKED_RESTART_AFTER && probe == Some(true) && !loop_guard {
                 Decision::Restart
             } else {
                 Decision::Report
@@ -198,10 +212,18 @@ pub fn decide(
         }
         // `Blocked` (futex, Mesa swap_buffers, a dead pipe) gets the same
         // treatment, also only when the X server still answers new clients.
+        // A futex wait is what ordinary mutex contention looks like, so it earns
+        // the longer [`FUTEX_RESTART_AFTER`] deadline; the driver waits it
+        // cannot be confused with keep the short one.
         Class::Blocked { .. } => {
+            let deadline = if class.is_lock_wait() {
+                FUTEX_RESTART_AFTER
+            } else {
+                BLOCKED_RESTART_AFTER
+            };
             if class.can_restart_after_block()
                 && auto
-                && stalled >= BLOCKED_RESTART_AFTER
+                && stalled >= deadline
                 && probe == Some(true)
                 && !loop_guard
             {
@@ -456,7 +478,10 @@ pub fn record_restart() -> std::io::Result<bool> {
 fn record_restart_at(path: &std::path::Path, now: u64) -> std::io::Result<bool> {
     std::fs::create_dir_all(path.parent().expect("restart history has a parent"))?;
     // Lock a separate file because the history is replaced atomically.
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(std::io::Error::other)?;
     let mut times = restart_times(path, now)?;
@@ -464,7 +489,11 @@ fn record_restart_at(path: &std::path::Path, now: u64) -> std::io::Result<bool> 
         return Ok(false);
     }
     times.push(now);
-    let text = times.iter().map(u64::to_string).collect::<Vec<_>>().join("\n");
+    let text = times
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     crate::config::atomic_write(path, text.as_bytes()).map_err(std::io::Error::other)?;
     Ok(true)
 }
@@ -536,7 +565,9 @@ fn install_panic_handler() {
 /// the restart has no use for `--password`. Keeping it copied the credential
 /// into a second process command line that `/proc` exposes to every local user.
 #[cfg(unix)]
-fn restart_args_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+fn restart_args_from(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
     let mut iter = args.into_iter().peekable();
     let mut out = Vec::new();
     while let Some(arg) = iter.next() {
@@ -688,7 +719,8 @@ pub fn notify(summary: &str, body: &str) {
 /// How long ago a restart last happened, for logging.
 pub fn last_restart_age() -> Option<Duration> {
     let now = now_secs();
-    restart_times(&history_path(), now).ok()?
+    restart_times(&history_path(), now)
+        .ok()?
         .into_iter()
         .max()
         .map(|at| Duration::from_secs(now.saturating_sub(at)))
@@ -737,7 +769,9 @@ mod tests {
     /// two sandboxes then interleave into one directory. The lock is shared
     /// with the watchdog tests, which write reports through the same variable.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::TEST_ENV.lock().unwrap_or_else(|err| err.into_inner())
+        crate::TEST_ENV
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
     /// A healthy event loop is never a stall, no matter how long the counter
@@ -745,7 +779,14 @@ mod tests {
     #[test]
     fn an_idle_event_loop_is_never_a_stall() {
         assert_eq!(
-            decide(Duration::from_secs(600), Class::EventLoop, false, None, true, false),
+            decide(
+                Duration::from_secs(600),
+                Class::EventLoop,
+                false,
+                None,
+                true,
+                false
+            ),
             Decision::Nothing
         );
     }
@@ -757,7 +798,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 true,
                 Some(true),
                 true,
@@ -774,7 +818,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(21),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 false,
                 Some(true),
                 true,
@@ -792,7 +839,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(60),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 false,
                 Some(false),
                 true,
@@ -809,7 +859,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(12),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 false,
                 Some(true),
                 true,
@@ -826,7 +879,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(20),
-                Class::WaitingOnX { fd: None, confirmed: false },
+                Class::WaitingOnX {
+                    fd: None,
+                    confirmed: false
+                },
                 false,
                 Some(true),
                 true,
@@ -838,7 +894,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(31),
-                Class::WaitingOnX { fd: None, confirmed: false },
+                Class::WaitingOnX {
+                    fd: None,
+                    confirmed: false
+                },
                 false,
                 Some(true),
                 true,
@@ -850,7 +909,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::WaitingOnX { fd: None, confirmed: false },
+                Class::WaitingOnX {
+                    fd: None,
+                    confirmed: false
+                },
                 false,
                 Some(false),
                 true,
@@ -863,7 +925,11 @@ mod tests {
 
     /// Busy user-space work is only reported: a long paste and a font rebuild
     /// look the same from outside. A short blocked syscall is also just a
-    /// report; one that outlasts the longer grace period gets a restart.
+    /// report; one that outlasts the grace period gets a restart.
+    ///
+    /// The two restartable waits get different grace periods: a DRM `ioctl` is
+    /// never ordinary contention, while a `futex` is exactly what a worker
+    /// holding a mutex across a slow call looks like.
     ///
     /// Linux-only: the syscall names mean nothing on Windows, where a blocked
     /// wait can never be restarted (`can_restart_after_block` is false).
@@ -871,13 +937,22 @@ mod tests {
     #[test]
     fn busy_is_report_only_and_blocked_gets_a_late_restart() {
         assert_eq!(
-            decide(Duration::from_secs(600), Class::Busy, false, None, true, false),
+            decide(
+                Duration::from_secs(600),
+                Class::Busy,
+                false,
+                None,
+                true,
+                false
+            ),
             Decision::Report
         );
         assert_eq!(
             decide(
                 Duration::from_secs(20),
-                Class::Blocked { syscall: libc::SYS_futex as i64 },
+                Class::Blocked {
+                    syscall: libc::SYS_futex as i64
+                },
                 false,
                 None,
                 true,
@@ -889,19 +964,51 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(31),
-                Class::Blocked { syscall: libc::SYS_futex as i64 },
+                Class::Blocked {
+                    syscall: libc::SYS_ioctl as i64
+                },
                 false,
                 Some(true),
                 true,
                 false
             ),
             Decision::Restart,
-            "a long futex/Mesa wait is just as permanent as an X wait"
+            "a driver wait is never ordinary contention, so it keeps the short grace period"
         );
         assert_eq!(
             decide(
                 Duration::from_secs(31),
-                Class::Blocked { syscall: libc::SYS_futex as i64 },
+                Class::Blocked {
+                    syscall: libc::SYS_futex as i64
+                },
+                false,
+                Some(true),
+                true,
+                false
+            ),
+            Decision::Report,
+            "mutex contention can outlast the short grace period without being a freeze"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(121),
+                Class::Blocked {
+                    syscall: libc::SYS_futex as i64
+                },
+                false,
+                Some(true),
+                true,
+                false
+            ),
+            Decision::Restart,
+            "a futex wait that long is a deadlock, and a fresh process escapes it"
+        );
+        assert_eq!(
+            decide(
+                Duration::from_secs(121),
+                Class::Blocked {
+                    syscall: libc::SYS_futex as i64
+                },
                 false,
                 Some(false),
                 true,
@@ -913,7 +1020,9 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::Blocked { syscall: libc::SYS_fsync as i64 },
+                Class::Blocked {
+                    syscall: libc::SYS_fsync as i64
+                },
                 false,
                 Some(true),
                 true,
@@ -931,7 +1040,9 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::Blocked { syscall: libc::SYS_futex as i64 },
+                Class::Blocked {
+                    syscall: libc::SYS_futex as i64
+                },
                 false,
                 Some(true),
                 true,
@@ -948,7 +1059,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(60),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 false,
                 Some(true),
                 true,
@@ -964,7 +1078,10 @@ mod tests {
         assert_eq!(
             decide(
                 Duration::from_secs(600),
-                Class::WaitingOnX { fd: Some(3), confirmed: true },
+                Class::WaitingOnX {
+                    fd: Some(3),
+                    confirmed: true
+                },
                 false,
                 Some(true),
                 false,
@@ -1006,7 +1123,10 @@ mod tests {
         assert!(file.tabs[0].live, "the connected tab must reconnect");
         assert_eq!(file.tabs[0].state.session.host, "example.test");
         assert_eq!(file.report.as_deref(), Some("/tmp/stall-1.txt"));
-        assert!(!file.safe_mode, "an automatic restart must let the startup probe decide");
+        assert!(
+            !file.safe_mode,
+            "an automatic restart must let the startup probe decide"
+        );
         assert!(!has_recover_file(), "consumed files must not replay");
 
         unsafe { std::env::remove_var("MYTERM_HOME") };
@@ -1100,7 +1220,10 @@ mod tests {
         // the history is advisory and must not block recovery.
         assert!(record_restart_at(&path, now_secs()).is_ok());
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.trim().parse::<u64>().is_ok(), "history not rewritten: {text:?}");
+        assert!(
+            text.trim().parse::<u64>().is_ok(),
+            "history not rewritten: {text:?}"
+        );
     }
 
     /// The guard forgets restarts older than its window, so a machine that

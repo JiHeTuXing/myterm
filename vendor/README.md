@@ -100,10 +100,17 @@ startup probe has a two-second budget. A separate `--xim-helper` owns the
 live XIM display, contexts, filters, focus and lookup calls. With no external
 XMODIFIERS (or `@im=local`), the helper runs Xlib's local input method and
 skips the external-server selection check. Cursor updates are coalesced per
-window at 50 ms intervals. The UI queues key events and keeps one helper request in flight. Its
-200 ms deadline starts when sent. The reply and associated composition events
-travel together. A failed request replays pending input to the focused window
-in order. Focus loss discards pending input for that window. The queue admits
+window at 50 ms intervals. The UI queues keys with a focus generation and keeps one
+helper request in flight. Its 200 ms deadline starts when sent. The helper sends
+the filter decision and immediate callbacks before it drains its X event queue.
+A filtered key without callbacks is provisional for an external XIM: Xlib can
+report it as filtered even when fcitx is stopped. A matching forward or composition
+event confirms it; if there is no such event after 16 ms, the helper probes the
+server selection. It also probes once a second when idle. Merely owning a selection
+does not prove that the input method is answering. Ordinary unfiltered keys do not
+pay for a selection round trip. On failure, the UI dismisses preedit before
+replaying unconfirmed keys in order. Keys invalidated by a focus change are not
+replayed into the new window, even on refocus to the same XID. The queue admits
 1024 press/release events before falling back to the local keyboard. The X event loop yields to redraws after 8 ms or 128
 events, checking the time between events. A stalled helper operation ends the helper after two seconds. The
 window then displays the input-method notice and handles keys through XKB.
@@ -111,6 +118,12 @@ window then displays the input-method notice and handles keys through XKB.
 **5. Property and geometry reply budgets.** The backend loads
 `xcb_poll_for_reply64` (or its 32-bit sequence counterpart) from `libxcb.so.1`. Each geometry lookup,
 window hierarchy walk and paged property read has a 250 ms reply budget.
+Window creation and fullscreen changes also use a bounded `GetInputFocus`
+barrier before polling a void request's sequence on the same connection. A
+successful void request sends no reply: without a later response, polling it
+alone need not make progress. Both waits share one deadline.
+Window creation releases its X window on failure and configures keyboard
+auto-repeat through a bounded XKB reply.
 Missing geometry falls back to border metrics. Other X calls, socket writes
 and Mesa buffer swaps retain the process-level watchdog and recovery path.
 `ci/x11-ime.sh` stops a dedicated fcitx on a private display and checks the

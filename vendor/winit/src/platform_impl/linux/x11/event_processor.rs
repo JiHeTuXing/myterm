@@ -1,4 +1,4 @@
-use super::ime_bridge::{Key, Message};
+use super::ime_bridge::{Key, KeyDecision, Message};
 use std::time::Instant;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -113,28 +113,57 @@ impl EventProcessor {
             let Some(message) = self.ime_event_receiver.as_mut().and_then(|rx| rx.try_recv().ok()) else { break };
             match message {
                 Message::Closed => super::ime_bridge::failed("helper exit"),
-                Message::Ime(window, event) => self.apply_ime(window, event, &mut callback),
-                Message::Reply { seq, filtered, events } => {
-                    let Ok(key) = self.pending_keys.reply(seq) else {
+                Message::Ime(epoch, window, event) => {
+                    if epoch == self.pending_keys.focus_epoch() || matches!(event, ImeEvent::Enabled | ImeEvent::Disabled) {
+                        self.apply_ime(window, event, &mut callback);
+                    }
+                },
+                Message::Confirmed(seq) => {
+                    if self.pending_keys.reply(seq).is_err() {
+                        super::ime_bridge::failed("unexpected key confirmation");
+                        break;
+                    }
+                    self.start_next_key();
+                },
+                Message::Reply { seq, decision, events } => {
+                    let provisional = matches!(decision, KeyDecision::AwaitServer);
+                    let result = if provisional { self.pending_keys.inflight(seq) } else { self.pending_keys.reply(seq) };
+                    let Ok(key) = result else {
                         super::ime_bridge::failed("unexpected key reply");
                         break;
                     };
-                    if let Some(key) = key.filter(|key| self.active_window == Some(key.window as u32)) {
-                        if filtered {
+                    if provisional
+                        && !self.pending_keys.await_server(
+                            seq,
+                            Instant::now(),
+                            super::ime_bridge::AWAIT_SERVER_LIMIT,
+                        )
+                    {
+                        super::ime_bridge::failed("unexpected await-server reply");
+                        break;
+                    }
+                    if let Some(key) = key {
+                        if matches!(decision, KeyDecision::Dispatch) {
+                            self.dispatch_key(key, &mut callback);
+                        } else {
                             let code = key.keycode();
                             if self.xmodmap.is_modifier(code) {
                                 self.xfiltered_modifiers.truncate(MAX_MOD_REPLAY_LEN - 1);
                                 self.xfiltered_modifiers.push_front(code);
                             }
                         }
-                        for (window, event) in events { self.apply_ime(window, event, &mut callback); }
-                        if !filtered { self.dispatch_key(key, &mut callback); }
                     }
-                    self.start_next_key();
+                    for (window, event) in events {
+                        if key.is_some() || matches!(event, ImeEvent::Enabled | ImeEvent::Disabled) {
+                            self.apply_ime(window, event, &mut callback);
+                        }
+                    }
+                    if !provisional { self.start_next_key(); }
                 }
             }
         }
-        if self.pending_keys.deadline().is_some_and(|until| Instant::now() >= until) {
+        let messages_pending = self.ime_event_receiver.as_mut().is_some_and(|rx| rx.has_incoming());
+        if self.pending_keys.timed_out(Instant::now(), messages_pending) {
             super::ime_bridge::failed("key reply timeout");
         }
         let wt = Self::window_target(&self.target);
@@ -144,6 +173,7 @@ impl EventProcessor {
             self.xfiltered_modifiers.clear();
             self.is_composing = false;
             for window in disabled {
+                callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Preedit(String::new(), None)) });
                 callback(&self.target, Event::WindowEvent { window_id: mkwid(window as u32), event: WindowEvent::Ime(Ime::Disabled) });
             }
             for key in self.pending_keys.drain() { self.dispatch_key(key, &mut callback); }
@@ -195,7 +225,7 @@ impl EventProcessor {
                     WindowEvent::Ime(Ime::Preedit(String::new(), None))
                 },
                 ImeEvent::Disabled => {
-                    self.is_composing = false;
+                    if self.active_window == Some(window as u32) { self.is_composing = false; }
                     WindowEvent::Ime(Ime::Disabled)
                 },
                 _ => return,
@@ -216,7 +246,12 @@ impl EventProcessor {
         // matter.
         if matches!(event_type, xlib::KeyPress | xlib::KeyRelease) {
             let key = Key::from(xev.as_ref());
+            if super::ime_bridge::unavailable() && self.ime_event_receiver.is_some() {
+                self.process_ime(&mut callback);
+            }
             let wt = Self::window_target(&self.target);
+            let active = self.active_window == Some(key.window as u32);
+            if !active { return; }
             if !self.pending_keys.is_empty() || wt.ime.as_ref().is_some_and(|ime| ime.borrow().is_ime_allowed(key.window)) {
                 if !self.pending_keys.push(key) {
                     super::ime_bridge::failed("key queue full");
@@ -877,6 +912,7 @@ impl EventProcessor {
         if self.active_window == Some(window) {
             self.active_window = None;
             self.is_composing = false;
+            self.xfiltered_modifiers.clear();
             self.pending_keys.lose_focus();
         }
 
@@ -1308,16 +1344,17 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
-        if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event, true);
-        }
-
         if self.active_window == Some(window) {
             return;
         }
 
         self.pending_keys.lose_focus();
         self.active_window = Some(window);
+        self.is_composing = false;
+        self.xfiltered_modifiers.clear();
+        if let Some(ime) = wt.ime.as_ref() {
+            ime.borrow_mut().focus(xev.event, true, self.pending_keys.focus_epoch());
+        }
 
         wt.update_listen_device_events(true);
 
@@ -1373,14 +1410,14 @@ impl EventProcessor {
             return;
         }
 
-        if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event, false);
-        }
-
         if self.active_window == Some(window) {
             self.active_window = None;
             self.pending_keys.lose_focus();
             self.is_composing = false;
+            self.xfiltered_modifiers.clear();
+            if let Some(ime) = wt.ime.as_ref() {
+                ime.borrow_mut().focus(xev.event, false, self.pending_keys.focus_epoch());
+            }
             let window_id = mkwid(window);
 
             wt.update_listen_device_events(false);

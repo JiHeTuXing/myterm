@@ -307,7 +307,7 @@ fn zh(key: &'static str) -> &'static str {
         "Behaviour" => "行为",
         "Listen" => "监听",
         "to" => "到",
-        "Modern is the default. Plain is neutral grey, Retro is amber on warm black, Paper is light." =>
+        "Paper is the default. Modern is deep navy, Plain is neutral grey, Retro is amber on warm black." =>
             "默认是「现代」。「朴素」为中性灰，「复古」是暖黑底琥珀字，「纸张」为浅色。",
         "Hide the file browser" => "隐藏文件浏览器",
         "Strip side" => "标签栏位置",

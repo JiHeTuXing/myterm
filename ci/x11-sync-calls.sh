@@ -28,6 +28,7 @@ if [ ! -d "$DIR" ]; then
 fi
 
 actual="$(mktemp)"
+PATTERN+='|\.check\(\)|XkbSetDetectableAutoRepeat'
 trap 'rm -f "$actual"' EXIT
 
 python3 - "$DIR" "$PATTERN" >"$actual" <<'PY'
@@ -37,10 +38,15 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 pattern = re.compile(sys.argv[2])
+forbidden = re.compile(r'\b(?:XIfEvent|XSync|XGetModifierMapping)\b|\.\s*(?:reply|check)\s*\(\s*\)')
 rows = []
 for path in sorted(root.rglob("*.rs")):
     rel = path.relative_to(root).as_posix()
-    for line in path.read_text(errors="replace").splitlines():
+    text = path.read_text(errors="replace")
+    code = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', text, flags=re.S)
+    if match := forbidden.search(code):
+        sys.exit(f"{rel}: unbounded X11 wait is not allowed: {match.group()}")
+    for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("//") or "UnexpectedNull" in line:
             continue

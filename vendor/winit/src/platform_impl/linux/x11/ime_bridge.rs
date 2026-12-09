@@ -21,7 +21,16 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static NOTICE: AtomicBool = AtomicBool::new(false);
 const SPOT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT: usize = 128 * 1024;
+/// How long the helper waits for a forwarded event after a filtered key
+/// before asking the server whether it consumed the key silently. The old
+/// 16 ms confirmed too early: a forwarded event arriving later was then
+/// applied to the next key, or to a new focus epoch.
+const FORWARD_GRACE: Duration = Duration::from_millis(300);
 pub(super) const KEY_WAIT_LIMIT: Duration = Duration::from_millis(200);
+/// The UI gives the helper a little longer than its own grace plus the server
+/// check, so a late `Confirmed` is not mistaken for a dead helper. It is still
+/// finite: after this the key is replayed through the local keyboard path.
+pub(super) const AWAIT_SERVER_LIMIT: Duration = Duration::from_millis(600);
 
 pub fn configure(requested: bool, available: bool) {
     ENABLED.store(requested && available, Ordering::Release);
@@ -109,15 +118,23 @@ enum Request {
     Create(Window),
     Remove(Window),
     Allow(Window, bool),
-    Focus(Window, bool),
+    Focus(Window, bool, u64),
     Spot(Window, i16, i16),
     Key(u64, Key),
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) enum KeyDecision {
+    Dispatch,
+    Consumed,
+    AwaitServer,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Message {
-    Ime(Window, ImeEvent),
-    Reply { seq: u64, filtered: bool, events: Vec<(Window, ImeEvent)> },
+    Ime(u64, Window, ImeEvent),
+    Reply { seq: u64, decision: KeyDecision, events: Vec<(Window, ImeEvent)> },
+    Confirmed(u64),
     Closed,
 }
 
@@ -258,8 +275,8 @@ impl Bridge {
                 .get(&window)
                 .is_some_and(|context| context.allowed)
     }
-    pub fn focus(&mut self, window: Window, focus: bool) {
-        self.send(Request::Focus(window, focus));
+    pub fn focus(&mut self, window: Window, focus: bool, epoch: u64) {
+        self.send(Request::Focus(window, focus, epoch));
     }
     pub fn send_xim_spot(&mut self, window: Window, x: i16, y: i16) {
         if let Some(context) = self.windows.get_mut(&window) {
@@ -405,6 +422,15 @@ impl ServerSelection {
     }
 }
 
+fn write_message(output: &mut impl Write, message: Message) -> io::Result<()> {
+    let line = serde_json::to_vec(&message)?;
+    if line.len() >= MAX_EVENT {
+        return Err(io::Error::other("oversize input method event"));
+    }
+    output.write_all(&line)?;
+    output.write_all(b"\n")
+}
+
 pub fn run_helper() -> io::Result<()> {
     let socket = UnixDatagram::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     socket.peer_addr()?;
@@ -434,6 +460,8 @@ pub fn run_helper() -> io::Result<()> {
         err => io::Error::other(format!("{err:?}")),
     })?;
     let mut focused = None;
+    let mut focus_epoch = 0;
+    let mut unconfirmed: Option<(u64, Key, Instant, u64)> = None;
     let mut output = io::stdout().lock();
     let mut buffer = [0; 1024];
     let mut descriptors = [
@@ -450,7 +478,6 @@ pub fn run_helper() -> io::Result<()> {
     ];
     let mut next_check = Instant::now() + Duration::from_secs(1);
     loop {
-        let mut reply = None;
         unsafe {
             libc::alarm(2);
         }
@@ -476,7 +503,8 @@ pub fn run_helper() -> io::Result<()> {
                         let _ = ime.focus(window);
                     }
                 }
-                Request::Focus(window, focus) => {
+                Request::Focus(window, focus, epoch) => {
+                    focus_epoch = epoch;
                     if focus {
                         focused = Some(window);
                         let _ = ime.focus(window);
@@ -489,17 +517,25 @@ pub fn run_helper() -> io::Result<()> {
                 }
                 Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
                 Request::Key(seq, key) => {
-                    if key.pressed {
-                        if let Some(server) = &server {
-                            server.check(&xconn)?;
-                        }
+                    for (window, event) in events.try_iter() {
+                        write_message(&mut output, Message::Ime(focus_epoch, window, event))?;
                     }
                     let mut event = XEvent {
                         key: key.event(xconn.display),
                     };
                     let filtered =
                         unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
-                    reply = Some((seq, filtered));
+                    let events: Vec<_> = events.try_iter().collect();
+                    let decision = if !filtered {
+                        KeyDecision::Dispatch
+                    } else if server.is_some() && events.is_empty() {
+                        unconfirmed = Some((seq, key, Instant::now() + FORWARD_GRACE, focus_epoch));
+                        KeyDecision::AwaitServer
+                    } else {
+                        KeyDecision::Consumed
+                    };
+                    write_message(&mut output, Message::Reply { seq, decision, events })?;
+                    output.flush()?;
                 }
             }
         }
@@ -529,33 +565,41 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
         }
-        let mut write_message = |message: Message| -> io::Result<()> {
-            let line = serde_json::to_vec(&message)?;
-            if line.len() >= MAX_EVENT {
-                return Err(io::Error::other("oversize input method event"));
+        for (window, event) in events.try_iter() {
+            let mut event_epoch = focus_epoch;
+            if let Some((seq, key, _, key_epoch)) = unconfirmed {
+                let confirmed = window == key.window && match &event {
+                    ImeEvent::Forward(forward) => forward.code == key.code && forward.pressed == key.pressed && forward.time == key.time,
+                    ImeEvent::Start | ImeEvent::Update(..) | ImeEvent::End | ImeEvent::Commit(_) => true,
+                    _ => false,
+                };
+                if confirmed {
+                    event_epoch = key_epoch;
+                    write_message(&mut output, Message::Confirmed(seq))?;
+                    unconfirmed = None;
+                }
             }
-            output.write_all(&line)?;
-            output.write_all(b"\n")
-        };
-        if let Some((seq, filtered)) = reply {
-            write_message(Message::Reply { seq, filtered, events: events.try_iter().collect() })?;
-        } else {
-            for (window, event) in events.try_iter() {
-                write_message(Message::Ime(window, event))?;
-            }
+            write_message(&mut output, Message::Ime(event_epoch, window, event))?;
         }
         output.flush()?;
-        let queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
         let mut timeout = -1;
         if let Some(server) = &server {
-            if Instant::now() >= next_check {
+            let check_at = unconfirmed.map_or(next_check, |(_, _, at, _)| next_check.min(at));
+            if Instant::now() >= check_at {
                 if unsafe { (xconn.xlib.XGetSelectionOwner)(xconn.display, server.selection) } != server.owner {
                     return Err(io::Error::other("XIM server owner changed"));
                 }
+                server.check(&xconn)?;
+                if let Some((seq, _, _, _)) = unconfirmed.take() {
+                    write_message(&mut output, Message::Confirmed(seq))?;
+                    output.flush()?;
+                }
                 next_check = Instant::now() + Duration::from_secs(1);
             }
-            timeout = next_check.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
+            let wake = unconfirmed.map_or(next_check, |(_, _, at, _)| next_check.min(at));
+            timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
         }
+        let queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
         unsafe {
             libc::alarm(0);
         }

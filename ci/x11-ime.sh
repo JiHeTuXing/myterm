@@ -48,6 +48,10 @@ until_ready() {
 }
 server_ready() { xprop -root XIM_SERVERS | grep -q '@server=fcitx'; }
 until_ready server_ready
+if [[ ${IME_CASE:-} == chinese && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
+    echo 'Private fcitx did not load the pinyin addon; install fcitx-pinyin and check its profile' >&2
+    exit 1
+fi
 find_window() {
     window=$(xwininfo -root -tree | awk '/"myterm [0-9]/{print $1; exit}')
     [[ -n $window ]] && LC_ALL=C xwininfo -id "$window" | grep -q 'Map State: IsViewable'
@@ -77,8 +81,12 @@ if [[ ${IME_CASE:-} == chinese ]]; then
     until_ready test -f "$work/chinese"
     fcitx-remote -s pinyin
     fcitx-remote -o
-    active_pinyin() { [[ $(fcitx-remote) == 2 ]]; }
-    until_ready active_pinyin
+    active_pinyin() {
+        [[ $(fcitx-remote) == 2 ]] &&
+            dbus-send --print-reply --dest="org.fcitx.Fcitx-${DISPLAY#:}" /inputmethod \
+                org.fcitx.Fcitx.InputMethod.GetCurrentIM | grep -q 'string "pinyin"'
+    }
+    until_ready active_pinyin || { echo 'Private fcitx did not activate pinyin' >&2; exit 1; }
     xdotool type --delay 100 nihao
     xdotool key space
     sleep .3
@@ -87,6 +95,14 @@ if [[ ${IME_CASE:-} == chinese ]]; then
     printf '你好\n' | cmp - "$work/chinese"
     pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
     echo 'PASS: pinyin composition committed the expected UTF-8 bytes'
+    xdotool type --delay 100 nihao
+    sleep .25
+    kill -STOP "$ime_pid"
+    xdotool type --delay 35 firstkey
+    xdotool key Return
+    exact_fallback() { printf '你好\nfirstkey\n' | cmp -s - "$work/chinese"; }
+    until_ready exact_fallback
+    echo 'PASS: fallback kept the first key after fcitx stopped during preedit'
     exit
 fi
 if [[ ${IME_CASE:-} == soak ]]; then
@@ -143,6 +159,23 @@ if [[ ${IME_CASE:-} == soak ]]; then
 fi
 type_marker healthy
 pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+xmessage -title myterm-focus-peer -buttons OK:0 -geometry 200x80+900+0 focus >/dev/null 2>&1 &
+focus_pid=$!
+find_peer() { focus_peer=$(xdotool search --onlyvisible --name '^myterm-focus-peer$'); }
+until_ready find_peer
+xdotool windowfocus --sync "$window"
+xdotool type --delay 45 "cat >$work/refocused"
+xdotool key Return
+until_ready test -f "$work/refocused"
+for _ in {1..3}; do
+    xdotool windowfocus --sync "$focus_peer" key x windowfocus --sync "$window" key b
+    sleep .1
+done
+xdotool key Return ctrl+d
+expected_focus_input() { printf 'bbb\n' | cmp -s - "$work/refocused"; }
+until_ready expected_focus_input
+kill "$focus_pid"
+echo 'PASS: focus transitions preserved the first key without cross-window input'
 kill -STOP "$ime_pid"
 printf 'touch %s/first_paste' "$work" | xclip -selection clipboard -i >/dev/null 2>&1
 xdotool key ctrl+shift+v

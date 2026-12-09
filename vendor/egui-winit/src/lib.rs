@@ -766,7 +766,18 @@ impl State {
             // [`winit::event::Ime::Enabled`] means different things in X11 and
             // Wayland, but it doesn't matter to us.
             // See <https://github.com/rust-windowing/winit/issues/2498>
-            winit::event::Ime::Enabled | winit::event::Ime::Disabled => {}
+            winit::event::Ime::Enabled => {}
+            // `Disabled` is the one signal that composition ended without a
+            // commit. The X11 bridge emits it when the input method goes away
+            // mid-composition, and a widget that keeps its preedit across that
+            // would swallow every keystroke afterwards. Dropping it here is
+            // what made a dead input method look like a dead keyboard.
+            #[allow(deprecated)] // The X11 bridge uses this as an internal fallback signal.
+            winit::event::Ime::Disabled => {
+                self.egui_input
+                    .events
+                    .push(egui::Event::Ime(egui::ImeEvent::Disabled));
+            }
             winit::event::Ime::Preedit(text, active_range_bytes) => {
                 let active_range_chars = match *active_range_bytes {
                     Some((start_bytes, end_bytes)) => {

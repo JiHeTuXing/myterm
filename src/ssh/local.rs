@@ -30,6 +30,11 @@ pub struct PtyHandle {
     tx: mpsc::UnboundedSender<TermInput>,
     /// The child's pid, kept so `close` can hang up on it.
     pid: Arc<AtomicI32>,
+    /// Whether a hang-up has already been sent. `close` takes `&self` and the
+    /// handle is cloneable, so without this a second call - or a call after the
+    /// shell already exited and its pid was recycled - would signal a process
+    /// group that is no longer ours.
+    signalled: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
 
@@ -67,6 +72,38 @@ fn parse_shell(shell: &str) -> (String, Vec<String>) {
         }
         None => (default_shell(), Vec::new()),
     }
+}
+
+/// Resolve a program name to a path `execve` can run.
+///
+/// `execve` does not search `$PATH`, so a session whose shell field is the bare
+/// name `bash` - which `parse_shell` accepts, and which its own test covers -
+/// would fail with `ENOENT` and leave a tab on a pty that closed immediately.
+/// Resolving here keeps the explicit `envp` the child is given.
+fn resolve_program(program: &str) -> String {
+    if program.contains('/') {
+        return program.to_string();
+    }
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        // An empty entry means the current directory to a shell; not honouring
+        // it here keeps the cwd out of what a saved session can execute.
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = std::path::Path::new(dir).join(program);
+        if is_executable(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    program.to_string()
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 impl PtyHandle {
@@ -126,7 +163,7 @@ impl PtyHandle {
 
         // The program and its arguments are copied into C strings before the
         // fork, so the child allocates nothing.
-        let c_program = match std::ffi::CString::new(program.clone()) {
+        let c_program = match std::ffi::CString::new(resolve_program(&program)) {
             Ok(s) => s,
             Err(_) => {
                 // A NUL in the path cannot be exec'd; clean up and report.
@@ -209,7 +246,7 @@ impl PtyHandle {
 
         if pid == 0 {
             // --- child ---
-            // SAFETY: this branch ends in `execvp` or `_exit`, never returns.
+            // SAFETY: this branch ends in `execve` or `_exit`, never returns.
             unsafe {
                 libc::close(master);
                 libc::setsid();
@@ -274,14 +311,16 @@ impl PtyHandle {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if !sink.blocking_send(crate::ssh::client::TermEvent::Data(buf[..n].to_vec())) {
+                        if !sink
+                            .blocking_send(crate::ssh::client::TermEvent::Data(buf[..n].to_vec()))
+                        {
                             break;
                         }
                     }
                 }
             }
             alive_out.store(false, Ordering::SeqCst);
-            let exit = reap(pid_out.load(Ordering::SeqCst));
+            let exit = reap(pid_out.swap(0, Ordering::SeqCst));
             let _ = sink.blocking_send(crate::ssh::client::TermEvent::Closed { exit });
         });
 
@@ -318,6 +357,7 @@ impl PtyHandle {
         Ok(Self {
             tx,
             pid: pid_slot,
+            signalled: Arc::new(AtomicBool::new(false)),
             alive,
         })
     }
@@ -342,6 +382,13 @@ impl PtyHandle {
     #[cfg(unix)]
     pub fn close(&self) {
         let _ = self.tx.send(TermInput::Eof);
+        // Signalling twice is not idempotent here: the reader thread reaps the
+        // child and clears the slot, but a clone of this handle - or a close
+        // after the shell exited on its own - would otherwise signal a pid the
+        // kernel has since handed to an unrelated process group.
+        if self.signalled.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let pid = self.pid.load(Ordering::SeqCst);
         if pid > 0 {
             // SAFETY: the pid came from our own fork. The child called `setsid`,
@@ -423,7 +470,10 @@ mod tests {
         for empty in ["", "   "] {
             let (program, args) = parse_shell(empty);
             assert!(!program.trim().is_empty());
-            assert!(std::path::Path::new(&program).exists(), "{program} must exist");
+            assert!(
+                std::path::Path::new(&program).exists(),
+                "{program} must exist"
+            );
             assert!(args.is_empty());
         }
     }
