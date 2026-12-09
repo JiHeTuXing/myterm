@@ -1085,7 +1085,15 @@ impl State {
                     return;
                 } else if is_paste_command(self.modifiers, active_key) {
                     if let Some(contents) = self.clipboard.get() {
-                        let contents = contents.replace("\r\n", "\n");
+                        // `replace` allocates a second full copy even when there
+                        // is no CRLF to replace, which for a large clipboard is
+                        // the larger of the two allocations on this path. Only
+                        // pay for it when there is something to normalise.
+                        let contents = if contents.contains('\r') {
+                            contents.replace("\r\n", "\n")
+                        } else {
+                            contents
+                        };
                         if !contents.is_empty() {
                             self.egui_input.events.push(egui::Event::Paste(contents));
                         }

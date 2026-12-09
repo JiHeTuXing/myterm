@@ -359,6 +359,7 @@ fn zh(key: &'static str) -> &'static str {
         "Broadcast input" => "同步输入到所有视图",
         "Find" => "查找",
         "{0} of {1}" => "第 {0} / {1} 个",
+        "{0} of {1}+" => "第 {0} / {1}+ 个",
         "No matches" => "无匹配",
         // --- restoring the window ------------------------------------------
         "not connected" => "未连接",
@@ -660,6 +661,8 @@ fn zh(key: &'static str) -> &'static str {
         "Apply" => "应用",
         "Loading" => "读取中",
         "Permissions updated" => "权限已更新",
+        "Remote servers receive only rwx bits; setuid, setgid and sticky are dropped." =>
+            "远程服务器只接收 rwx 位；setuid、setgid 和 sticky 位会被丢弃。",
         "Use one to four octal digits." => "请输入 1-4 位八进制数字。",
         "This file system has no permission bits." => "此文件系统没有权限位。",
         "On the server it is {0} ({1})" => "服务器上的权限为 {0}（{1}）",

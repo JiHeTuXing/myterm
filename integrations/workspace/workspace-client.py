@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -40,9 +41,24 @@ def main():
     cancel = sub.add_parser("cancel")
     cancel.add_argument("id", type=int)
     args = parser.parse_args()
-    token = os.environ.get("MYTERM_WORKSPACE_TOKEN")
+    token = None
+    token_file = os.environ.get("MYTERM_WORKSPACE_TOKEN_FILE")
+    if token_file:
+        try:
+            config = Path(token_file).read_text(encoding="utf-8")
+        except OSError as err:
+            parser.error(f"cannot read MYTERM_WORKSPACE_TOKEN_FILE: {err}")
+        match = re.search(r'Authorization:\s*Bearer\s+([^"\s]+)', config)
+        if match:
+            token = match.group(1)
+    # An old shell may still export the token from the previous setup. The
+    # fresh token file wins, so re-running setup cannot be defeated by it.
+    token = token or os.environ.get("MYTERM_WORKSPACE_TOKEN")
     if not args.url or not token:
-        parser.error("set MYTERM_WORKSPACE_URL and MYTERM_WORKSPACE_TOKEN using the client setup command")
+        parser.error(
+            "set MYTERM_WORKSPACE_URL and MYTERM_WORKSPACE_TOKEN_FILE "
+            "using the client setup command"
+        )
     # Always bypass HTTP proxies: this endpoint is on the SSH server's loopback.
     opener = build_opener(ProxyHandler({}))
 

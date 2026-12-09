@@ -65,8 +65,17 @@ typed character. The rectangle only has to be right when it changes.
 deadline loses the backend handle; since the clipboard fix it is collected on
 the next call instead. The comment now says what the code does.
 
+**5. `Clipboard::get` caps what it returns.** The read already had a two-second
+deadline, but no size limit. `get()` runs on the event-loop thread and
+`on_keyboard_input` builds `Event::Paste` from its result, so a selection owner
+offering hundreds of megabytes turned one `Ctrl+V` into two full copies of that
+string — one here, one in the `replace("\r\n", "\n")` — before myterm's own
+8 MiB check ever ran. All five return paths now go through `capped()`, which
+refuses rather than truncates: half a command is worse than no command. The
+`replace` is also skipped when the text holds no `\r`, which is the common case.
+
 **Scope:** the `PhysicalSize` cache and the IME changes are `x11` behaviour but
-compile everywhere; the clipboard text change is a comment.
+compile everywhere; the clipboard changes apply to every backend.
 
 ## `winit` 0.30.13
 

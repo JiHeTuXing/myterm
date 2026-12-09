@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -118,6 +118,9 @@ pub enum Trust {
 pub struct Request {
     pub challenge: Challenge,
     pub reply: oneshot::Sender<Reply>,
+    /// Resolved when the UI actually displays the dialog. The answer deadline
+    /// starts then, not while the request is queued behind another prompt.
+    pub displayed: Option<oneshot::Sender<()>>,
 }
 
 /// Callback bridge: the engine pushes [`Request`]s, the UI answers them.
@@ -142,17 +145,71 @@ impl Prompter {
     /// Ask a question and wait for the answer.
     pub async fn ask(&self, challenge: Challenge) -> Reply {
         let (tx, rx) = oneshot::channel();
+        let (displayed_tx, displayed_rx) = oneshot::channel();
         if self
             .tx
             .send(Request {
                 challenge,
                 reply: tx,
+                displayed: Some(displayed_tx),
             })
             .is_err()
         {
             return Reply::Cancel;
         }
-        rx.await.unwrap_or(Reply::Cancel)
+        // The UI shows one prompt at a time. Do not start the answer deadline
+        // until this one is actually on screen, or a prompt queued behind a
+        // slow dialog would expire unseen. A non-UI prompter (the test harness,
+        // or a caller that answers immediately) may never send the display
+        // acknowledgement; its reply is accepted first.
+        let mut rx = rx;
+        let mut displayed_rx = displayed_rx;
+        enum First {
+            Replied(Reply),
+            Displayed,
+            Gone,
+        }
+        let first = tokio::time::timeout(PROMPT_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                reply = &mut rx => First::Replied(reply.unwrap_or(Reply::Cancel)),
+                shown = &mut displayed_rx => {
+                    if matches!(shown, Ok(())) {
+                        First::Displayed
+                    } else {
+                        First::Gone
+                    }
+                }
+            }
+        })
+        .await;
+        match first {
+            Ok(First::Replied(reply)) => return reply,
+            Ok(First::Displayed) => {}
+            Ok(First::Gone) => return Reply::Cancel,
+            Err(_) => {
+                log::warn!(
+                    "the UI did not display a prompt within {}s; cancelling",
+                    PROMPT_TIMEOUT.as_secs()
+                );
+                return Reply::Cancel;
+            }
+        }
+        // An unanswered dialog is a cancellation, not an indefinite wait. The
+        // UI stops taking new prompts while one is already open, and stops
+        // taking any when the window is not painting, so without this a dialog
+        // the user walked away from parked the handshake for ever.
+        match tokio::time::timeout(PROMPT_TIMEOUT, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Reply::Cancel,
+            Err(_) => {
+                log::warn!(
+                    "a prompt went unanswered for {}s; cancelling",
+                    PROMPT_TIMEOUT.as_secs()
+                );
+                Reply::Cancel
+            }
+        }
     }
 }
 
@@ -287,23 +344,106 @@ pub enum TermInput {
     Eof,
 }
 
+/// Reserve `len` bytes in a bounded input queue.
+///
+/// Returns the count before the reservation, or the current count when the
+/// chunk would exceed [`MAX_PENDING_INPUT`]. A CAS loop keeps concurrent
+/// senders from both seeing the same free slot.
+pub(crate) fn reserve_bytes(
+    pending: &AtomicUsize,
+    len: usize,
+    max: usize,
+) -> Result<usize, usize> {
+    let mut queued = pending.load(Ordering::SeqCst);
+    loop {
+        let next = queued.saturating_add(len);
+        if next > max {
+            return Err(queued);
+        }
+        match pending.compare_exchange_weak(queued, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(queued),
+            Err(actual) => queued = actual,
+        }
+    }
+}
+
+pub(crate) fn reserve_input(pending: &AtomicUsize, len: usize) -> Result<usize, usize> {
+    reserve_bytes(pending, len, MAX_PENDING_INPUT)
+}
+
+/// Run a filesystem operation off the async worker and bound it.
+///
+/// `known_hosts` and private keys live in the home directory, which can be a
+/// hung NFS/FUSE mount. A blocking `read_to_string` inside a timed future is
+/// not cancelled by `tokio::time::timeout`; `spawn_blocking` at least lets the
+/// connection fail instead of staying on "Connecting" for ever.
+async fn bounded_blocking<T, F>(work: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    bounded_blocking_with(FILE_IO_TIMEOUT, work).await
+}
+
+async fn bounded_blocking_with<T, F>(limit: Duration, work: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(work)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(anyhow!("a filesystem helper failed: {err}")),
+        Err(_) => Err(anyhow!(
+            "a filesystem operation timed out after {}s",
+            limit.as_secs()
+        )),
+    }
+}
+
 /// Handle used to drive an interactive shell / command channel.
 pub struct TerminalHandle {
     tx: mpsc::UnboundedSender<TermInput>,
+    /// Bytes queued and not yet handed to the channel task.
+    ///
+    /// The queue is unbounded, so without a budget a program that stops reading
+    /// its stdin (`Ctrl+S`, a full-screen app, a stuck `read`) turned every
+    /// paste into unbounded growth. The daemon path has carried the same
+    /// ceiling since it was written; this is the direct-connection half.
+    pending: Arc<AtomicUsize>,
 }
 
 impl TerminalHandle {
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::UnboundedReceiver<TermInput>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        (
+            Self {
+                tx,
+                pending: Arc::new(AtomicUsize::new(0)),
+            },
+            rx,
+        )
     }
 
     /// Write raw bytes to the remote PTY.
+    ///
+    /// Input past [`MAX_PENDING_INPUT`] is dropped rather than queued: the UI
+    /// thread calls this, so it must never wait for a shell that is not
+    /// reading, and dropping a whole chunk keeps a command from being cut in
+    /// half.
     pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
-        self.tx
-            .send(TermInput::Data(bytes))
-            .map_err(|_| anyhow!("channel is closed"))
+        let len = bytes.len();
+        if let Err(queued) = reserve_input(&self.pending, len) {
+            log::warn!(
+                "terminal input backlog is full ({queued} bytes queued); dropping {len} bytes"
+            );
+            return Ok(());
+        }
+        if self.tx.send(TermInput::Data(bytes)).is_err() {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+            return Err(anyhow!("channel is closed"));
+        }
+        Ok(())
     }
 
     /// Propagate a window resize (`SIGWINCH` on the server).
@@ -359,9 +499,31 @@ impl client::Handler for Handler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let key = server_public_key.public_key();
-        let recorded = hostkeys::check(&self.host, self.port, &key);
+        let host = self.host.clone();
+        let port = self.port;
+        let check_key = key.clone();
+        let recorded = match bounded_blocking(move || hostkeys::check(&host, port, &check_key)).await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                log::warn!("could not read known_hosts: {err}");
+                return Ok(false);
+            }
+        };
         let previous = match &recorded {
             hostkeys::Status::Trusted => return Ok(true),
+            // The operator revoked this key. There is nothing to ask: offering
+            // a "trust it anyway" prompt for a key that was explicitly
+            // withdrawn would make the revocation advisory.
+            hostkeys::Status::Revoked => {
+                log::error!(
+                    "{}:{} presented a revoked host key ({}); refusing the connection",
+                    self.host,
+                    self.port,
+                    hostkeys::fingerprint(&key)
+                );
+                return Ok(false);
+            }
             hostkeys::Status::Changed { recorded } => Some(hostkeys::fingerprint(recorded)),
             hostkeys::Status::Unknown => None,
         };
@@ -375,9 +537,20 @@ impl client::Handler for Handler {
         };
         match self.prompter.ask(Challenge::HostKey(info)).await {
             Reply::TrustKey(Trust::Always) => {
+                let trust_host = self.host.clone();
+                let trust_port = self.port;
+                let trust_key = key.clone();
                 let stored = self.persist_host_keys
-                    && match hostkeys::trust(&self.host, self.port, &key) {
-                        Ok(()) => true,
+                    && match bounded_blocking(move || {
+                        hostkeys::trust(&trust_host, trust_port, &trust_key)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => true,
+                        Ok(Err(err)) => {
+                            log::warn!("could not update known_hosts: {err}");
+                            false
+                        }
                         Err(err) => {
                             log::warn!("could not update known_hosts: {err}");
                             false
@@ -619,9 +792,18 @@ impl Connection {
             persist_host_keys,
         };
 
-        let mut handle = client::connect(config, (host.as_str(), port), handler)
-            .await
-            .with_context(|| format!("connecting to {host}:{port}"))?;
+        let mut handle = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client::connect(config, (host.as_str(), port), handler),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "connecting to {host}:{port} timed out after {}s",
+                CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .with_context(|| format!("connecting to {host}:{port}"))?;
 
         let auth = AuthContext {
             username: username.clone(),
@@ -632,10 +814,22 @@ impl Connection {
             use_agent,
             prompter,
         };
-        if let Err(err) = auth.run(&mut handle).await {
-            let _ = handle
-                .disconnect(Disconnect::ByApplication, "authentication failed", "en")
-                .await;
+        // Authentication is a series of "wait for the server's next packet"
+        // round trips, and keepalive does not run until it succeeds, so a
+        // server that stalls mid-handshake has nothing else to time it out.
+        let auth_result = tokio::time::timeout(AUTH_TIMEOUT, auth.run(&mut handle)).await;
+        let auth_error = match auth_result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(anyhow!(
+                "authenticating to {host}:{port} timed out after {}s",
+                AUTH_TIMEOUT.as_secs()
+            )),
+        };
+        if let Some(err) = auth_error {
+            // A stalled server must not also stall the disconnect that reports
+            // the failure.
+            disconnect_bounded(&mut handle, "authentication failed").await;
             return Err(err);
         }
 
@@ -1059,9 +1253,9 @@ async fn actor(
                                 } else {
                                     remote_targets.lock().unwrap().insert(tunnel.listen_port,
                                         (tunnel.remote_host.clone(), tunnel.remote_port));
-                                    let result = handle.tcpip_forward("127.0.0.1", u32::from(tunnel.listen_port)).await;
+                                    let result = tcpip_forward_bounded(&mut handle, u32::from(tunnel.listen_port)).await;
                                     if result.is_err() { remote_targets.lock().unwrap().remove(&tunnel.listen_port); }
-                                    result.map(|_| ()).map_err(anyhow::Error::from)
+                                    result.map(|_| ())
                                 }
                             },
                             _ => {
@@ -1093,7 +1287,7 @@ async fn actor(
                             // server shell, including when real sshfs mounts are
                             // enabled.
                             {
-                                let port = handle.tcpip_forward("127.0.0.1", u32::from(config.remote_port))
+                                let port = tcpip_forward_bounded(&mut handle, u32::from(config.remote_port))
                                     .await.context("sshd must allow remote TCP forwarding for workspace sharing")?;
                                 let port = if config.remote_port == 0 { u16::try_from(port)? } else { config.remote_port };
                                 if port == 0 { bail!("sshd did not allocate a workspace port") }
@@ -1108,13 +1302,23 @@ async fn actor(
                                         .with_context(|| format!("opening local mount {}", mapping.local_path))?,
                                     config.writable,
                                 ).await?;
-                                let mount_port = handle.tcpip_forward("127.0.0.1", 0).await
+                                let mount_port = tcpip_forward_bounded(&mut handle, 0).await
                                     .context("sshd must allow remote forwarding for the SFTP mount")?;
                                 remote_targets.lock().unwrap().insert(
                                     u16::try_from(mount_port)?,
                                     ("127.0.0.1".into(), sftp.port),
                                 );
-                                let result = run_exec(&mut handle, &mount_command(mount_port, &mapping.remote_path, &sftp.token)).await?;
+                                let mut token =
+                                    Zeroizing::new(sftp.token.as_bytes().to_vec());
+                                // `read` treats EOF before a newline as failure; the
+                                // remote command uses `read || exit 1`.
+                                token.push(b'\n');
+                                let result = run_exec_with_input(
+                                    &mut handle,
+                                    &mount_command(mount_port, &mapping.remote_path),
+                                    Some(token),
+                                )
+                                .await?;
                                 if !result.ok() {
                                     // A missing sshfs (or another per-directory mount
                                     // error) must not turn a usable SSH connection into
@@ -1122,9 +1326,7 @@ async fn actor(
                                     // the diagnostic in the workspace status instead.
                                     let mount_port = u16::try_from(mount_port)?;
                                     remote_targets.lock().unwrap().remove(&mount_port);
-                                    let _ = handle
-                                        .cancel_tcpip_forward("127.0.0.1", u32::from(mount_port))
-                                        .await;
+                                    cancel_forward_bounded(&mut handle, u32::from(mount_port)).await;
                                     let detail = result.stderr_text().trim().to_string();
                                     let detail = if detail.is_empty() {
                                         format!("sshfs mount exited with status {:?}", result.exit)
@@ -1153,9 +1355,7 @@ async fn actor(
                             *workspace_error.lock().unwrap() = result.as_ref().err().map(|err| format!("{err:#}"));
                             if let Some(port) = control_forward {
                                 remote_targets.lock().unwrap().remove(&port);
-                                let _ = handle
-                                    .cancel_tcpip_forward("127.0.0.1", u32::from(port))
-                                    .await;
+                                cancel_forward_bounded(&mut handle, u32::from(port)).await;
                             }
                             for path in mounted_paths.drain(..).rev() {
                                 let _ = run_exec(&mut handle, &unmount_command(&path)).await;
@@ -1329,6 +1529,8 @@ async fn open_shell(
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let task_pending = pending.clone();
     tokio::spawn(async move {
         let mut channel = channel;
         let mut exit = None;
@@ -1350,6 +1552,9 @@ async fn open_shell(
                 input = rx.recv() => {
                     match input {
                         Some(TermInput::Data(bytes)) => {
+                            // Release the budget once the chunk has left the
+                            // queue, whether or not the channel accepted it.
+                            task_pending.fetch_sub(bytes.len(), Ordering::SeqCst);
                             if channel.data_bytes(bytes).await.is_err() { break }
                         }
                         Some(TermInput::Resize { rows, cols }) => {
@@ -1366,7 +1571,7 @@ async fn open_shell(
         let _ = sink.send(TermEvent::Closed { exit }).await;
     });
 
-    Ok(TerminalHandle { tx })
+    Ok(TerminalHandle { tx, pending })
 }
 
 /// A server-side command that never closes its channel used to park the
@@ -1375,6 +1580,52 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 const EXEC_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const EXEC_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_EXEC_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// How much keyboard and paste input may sit unread in a shell's queue.
+///
+/// The consumer is the channel task, which awaits `data_bytes` and therefore
+/// stops draining while the far side is not reading. Without a budget a
+/// program that stops reading stdin turned every paste into unbounded growth.
+/// This matches the daemon's `MAX_CLIENT_INPUT`, so both paths behave alike.
+pub const MAX_PENDING_INPUT: usize = 16 * 1024 * 1024;
+
+/// A remote-forward request is the same kind of "wait for the server to
+/// confirm" round trip as a channel open, and parks the actor just as hard: it
+/// runs inside the command loop, so a server that never answers
+/// `SSH_MSG_GLOBAL_REQUEST` froze every shell, SFTP transfer and tunnel on the
+/// connection while `is_alive()` still reported true.
+const FORWARD_REQUEST_TIMEOUT: Duration = EXEC_OPEN_TIMEOUT;
+
+/// The whole connect and host-key check, from the first SYN through the
+/// version exchange and key exchange. `client::connect` waits inside those
+/// exchanges, where russh applies no timeout of its own (keepalive only starts
+/// after authentication), so a host that accepts TCP and then stops talking
+/// left a tab on "Connecting" for ever. This also has to leave room for the
+/// host-key prompt, which runs inside `client::connect`; a 60 s network
+/// deadline would cut that dialog off.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// A question the user never answers must not park a handshake. A host-key
+/// prompt in particular needs time for someone to check the fingerprint on
+/// another machine, so this is deliberately generous; what matters is that the
+/// wait ends.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A filesystem read of `known_hosts` or a private key must not outlive this.
+/// A hung network home would otherwise defeat the surrounding connect/auth
+/// deadlines because a blocking poll cannot be cancelled.
+const FILE_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The whole authentication sequence, including the time a person spends in
+/// prompts. It leaves room for two full dialogs (password plus a second
+/// factor) before a server that stalls ends the attempt, and it is separate
+/// from `CONNECT_TIMEOUT` so a prompt is not cut short by the network limit.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(660);
+
+/// A server that keeps asking keyboard-interactive questions is not going to
+/// stop, and every round costs the user a dialog. A real PAM stack needs a
+/// handful.
+const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 8;
 /// A SOCKS5 client that connects and then stops talking must not hold a tunnel
 /// slot for the rest of the session.
 const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1451,6 +1702,52 @@ async fn disconnect_bounded(handle: &mut client::Handle<Handler>, reason: &'stat
     .is_err()
     {
         log::warn!("ssh disconnect timed out: {reason}");
+    }
+}
+
+/// Ask the server to forward a remote port, with a deadline.
+///
+/// Runs inside the actor's command loop, so an unanswered request would stop
+/// the loop from polling `handle` at all — taking every shell, SFTP transfer
+/// and tunnel on this connection with it.
+async fn tcpip_forward_bounded(handle: &mut client::Handle<Handler>, port: u32) -> Result<u32> {
+    match tokio::time::timeout(
+        FORWARD_REQUEST_TIMEOUT,
+        handle.tcpip_forward("127.0.0.1", port),
+    )
+    .await
+    {
+        Ok(Ok(port)) => Ok(port),
+        Ok(Err(err)) => Err(err)
+            .context("sshd did not grant remote TCP forwarding"),
+        Err(_) => {
+            // The server may still allocate the forward after this timeout;
+            // port 0 makes the result unknowable. Treat the connection as
+            // unhealthy so the orphan cannot outlive it.
+            disconnect_bounded(handle, "remote forward request timed out").await;
+            bail!(
+                "the server did not answer the remote-forward request within {}s",
+                FORWARD_REQUEST_TIMEOUT.as_secs()
+            )
+        }
+    }
+}
+
+/// Withdraw a remote forward on a best-effort basis.
+///
+/// The callers are rollback paths that already report the failure that got
+/// them here, so a timeout here is logged rather than propagated: turning a
+/// failed cleanup into a second error would hide the first one.
+async fn cancel_forward_bounded(handle: &mut client::Handle<Handler>, port: u32) {
+    match tokio::time::timeout(
+        FORWARD_REQUEST_TIMEOUT,
+        handle.cancel_tcpip_forward("127.0.0.1", port),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => log::warn!("cancelling the remote forward on port {port} failed: {err}"),
+        Err(_) => log::warn!("cancelling the remote forward on port {port} timed out"),
     }
 }
 
@@ -1603,6 +1900,20 @@ async fn read_exec(
 }
 
 async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result<ExecResult> {
+    run_exec_with_input(handle, command, None).await
+}
+
+/// Run a remote command, optionally feeding a secret to its stdin.
+///
+/// The mount token must not appear in the server shell's argv: that is
+/// world-readable in `/proc/<pid>/cmdline`. The command reads it with `read`
+/// from the exec channel instead, which keeps it out of both the shell's and
+/// sshfs's argument lists.
+async fn run_exec_with_input(
+    handle: &mut client::Handle<Handler>,
+    command: &str,
+    input: Option<Zeroizing<Vec<u8>>>,
+) -> Result<ExecResult> {
     let channel = match tokio::time::timeout(EXEC_OPEN_TIMEOUT, open_channel(handle)).await {
         Ok(Ok(channel)) => channel,
         Ok(Err(err)) => return Err(err),
@@ -1614,7 +1925,28 @@ async fn run_exec(handle: &mut client::Handle<Handler>, command: &str) -> Result
             )
         }
     };
-    let channel = start_exec(channel, command, None).await?;
+    let mut channel = start_exec(channel, command, None).await?;
+    if let Some(mut input) = input {
+        // Move the vector out instead of cloning it: `to_vec` would leave a
+        // second, non-zeroizing copy of the mount token behind.
+        let bytes = std::mem::take(&mut *input);
+        match tokio::time::timeout(
+            EXEC_OPEN_TIMEOUT,
+            channel.get_mut().data_bytes(bytes),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => bail!(
+                "sending the remote command's input timed out after {}s",
+                EXEC_OPEN_TIMEOUT.as_secs()
+            ),
+        }
+        // `read` only needs the line, but EOF tells any command that reads
+        // again that there is nothing more coming.
+        let _ = tokio::time::timeout(EXEC_CLOSE_TIMEOUT, channel.get_mut().eof()).await;
+    }
     let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     read_exec(
         channel,
@@ -1930,12 +2262,21 @@ impl AuthContext {
     }
 
     async fn with_key(&self, handle: &mut client::Handle<Handler>, path: &Path) -> Result<bool> {
-        if !path.exists() {
-            bail!("private key {} does not exist", path.display());
+        let exists_path = path.to_path_buf();
+        match bounded_blocking(move || exists_path.exists()).await {
+            Ok(true) => {}
+            Ok(false) => bail!("private key {} does not exist", path.display()),
+            Err(err) => bail!("cannot check {}: {err}", path.display()),
         }
+        let unencrypted_path = path.to_path_buf();
+        // A timeout here means we cannot tell; treat it as encrypted and let
+        // the passphrase prompt / bounded key load decide.
+        let unencrypted = bounded_blocking(move || looks_unencrypted(&unencrypted_path))
+            .await
+            .unwrap_or(false);
         let mut prompted = false;
         let key = loop {
-            let passphrase = if looks_unencrypted(path) && !prompted {
+            let passphrase = if unencrypted && !prompted {
                 None
             } else {
                 match self
@@ -1950,12 +2291,15 @@ impl AuthContext {
                     _ => return Ok(false),
                 }
             };
-            match load_secret_key(path, passphrase.as_deref()) {
-                Ok(key) => break key,
-                Err(err) if !prompted => {
+            let load_path = path.to_path_buf();
+            match bounded_blocking(move || load_secret_key(&load_path, passphrase.as_deref())).await
+            {
+                Ok(Ok(key)) => break key,
+                Ok(Err(err)) if !prompted => {
                     prompted = true;
                     log::debug!("loading {}: {err}", path.display());
                 }
+                Ok(Err(err)) => bail!("cannot load {}: {err}", path.display()),
                 Err(err) => bail!("cannot load {}: {err}", path.display()),
             }
         };
@@ -2007,6 +2351,10 @@ impl AuthContext {
         // would otherwise pop the dialog on every connect even when the password
         // is already in the session.
         let mut auto = self.password.clone().filter(|p| !p.is_empty());
+        // A server that keeps sending InfoRequest would otherwise open a new
+        // dialog for every round, with no way for the user to stop it short of
+        // closing the tab.
+        let mut rounds = 0usize;
         loop {
             response = match response {
                 client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
@@ -2018,6 +2366,13 @@ impl AuthContext {
                     instructions,
                     prompts,
                 } => {
+                    rounds += 1;
+                    if rounds > MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+                        bail!(
+                            "the server asked more than {MAX_KEYBOARD_INTERACTIVE_ROUNDS} \
+                             keyboard-interactive questions"
+                        );
+                    }
                     let prompts: Vec<SecretPrompt> = prompts
                         .into_iter()
                         .map(|p| SecretPrompt {
@@ -2352,5 +2707,69 @@ mod tests {
         rx.recv().await.expect("first chunk");
         assert!(blocked.await.unwrap());
         assert!(matches!(rx.recv().await, Some(TermEvent::Data(bytes)) if bytes == b"two"));
+    }
+
+    /// Input past the budget is dropped, not queued.
+    ///
+    /// The channel is unbounded, so a shell that stops reading stdin (Ctrl+S,
+    /// a full-screen app, a stuck `read`) used to turn every paste into
+    /// unbounded growth. `test_channel` hands back a receiver nobody drains,
+    /// which is exactly the wedged-consumer shape.
+    #[test]
+    fn input_past_the_budget_is_dropped_not_queued() {
+        let (handle, mut rx) = TerminalHandle::test_channel();
+        let chunk = vec![b'x'; MAX_PENDING_INPUT / 2];
+        handle.send(chunk.clone()).unwrap();
+        handle.send(chunk.clone()).unwrap();
+        assert!(
+            rx.try_recv().is_ok(),
+            "input inside the budget must reach the shell"
+        );
+        // One more chunk now exceeds the ceiling and must be refused.
+        handle.send(vec![b'y'; MAX_PENDING_INPUT / 2 + 1]).unwrap();
+        let mut queued = 0usize;
+        while let Ok(TermInput::Data(bytes)) = rx.try_recv() {
+            queued += bytes.len();
+        }
+        assert!(
+            queued <= MAX_PENDING_INPUT,
+            "the queue held {queued} bytes, past the {MAX_PENDING_INPUT} budget"
+        );
+    }
+
+    /// The budget has to be released when a chunk is consumed, or one large
+    /// paste would permanently consume the whole ceiling.
+    #[test]
+    fn the_budget_is_released_when_a_chunk_is_consumed() {
+        let (handle, mut rx) = TerminalHandle::test_channel();
+        let chunk = vec![b'x'; MAX_PENDING_INPUT];
+        // Fill to the ceiling, drain it the way the channel task does, then
+        // send again: the second send must be accepted.
+        handle.send(chunk.clone()).unwrap();
+        while let Ok(TermInput::Data(bytes)) = rx.try_recv() {
+            handle.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
+        }
+        handle.send(b"after".to_vec()).unwrap();
+        assert!(
+            rx.try_recv().is_ok(),
+            "the budget was not released after the queue drained"
+        );
+    }
+
+    /// A blocking filesystem read must not defeat the surrounding connect
+    /// deadline just because the async runtime cannot cancel a blocked poll.
+    #[tokio::test]
+    async fn a_blocked_filesystem_helper_times_out() {
+        let started = std::time::Instant::now();
+        let result = bounded_blocking_with(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(1));
+            7u8
+        })
+        .await;
+        assert!(result.is_err(), "a blocked helper returned success");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the timeout did not return promptly"
+        );
     }
 }

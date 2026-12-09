@@ -613,13 +613,25 @@ async fn downloaded_python_helper_reads_writes_and_runs() {
         script: &std::path::Path,
         args: &[&str],
     ) -> std::process::Output {
+        let token_file = script.parent().unwrap().join("python-token");
+        std::fs::write(
+            &token_file,
+            format!("header = \"Authorization: Bearer {}\"\n", info.token),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         tokio::process::Command::new(
             std::env::var("MYTERM_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
         )
         .arg(script)
         .args(args)
         .env("MYTERM_WORKSPACE_URL", &info.url)
-        .env("MYTERM_WORKSPACE_TOKEN", &info.token)
+        .env("MYTERM_WORKSPACE_TOKEN_FILE", &token_file)
+        .env_remove("MYTERM_WORKSPACE_TOKEN")
         .env("PYTHONIOENCODING", "utf-8")
         .output()
         .await
@@ -723,6 +735,22 @@ impl ShellServer {
     ) -> std::process::Output {
         // Pass opaque arguments via the environment: MSYS shells parse native
         // Windows command lines differently from Rust's Windows argv quoting.
+        //
+        // The token travels as a 0600 file the same way `setup_command` writes
+        // it, not as an environment variable: the helper reads it through
+        // `curl --config`, so exporting it would make the test exercise a path
+        // production no longer has.
+        let token_file = cwd.join("workspace-token");
+        std::fs::write(
+            &token_file,
+            format!("header = \"Authorization: Bearer {}\"\n", info.token),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut source = String::from("if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || command -v jq >/dev/null 2>&1; then exit 99; fi\nexport TMPDIR=.\nset --\n");
         let mut command = tokio::process::Command::new(&self.shell);
         for (index, arg) in args.iter().enumerate() {
@@ -737,7 +765,7 @@ impl ShellServer {
             .current_dir(cwd)
             .env("PATH", &self.path)
             .env("MYTERM_WORKSPACE_URL", &info.url)
-            .env("MYTERM_WORKSPACE_TOKEN", &info.token)
+            .env("MYTERM_WORKSPACE_TOKEN_FILE", &token_file)
             // Git's native curl needs POSIX output paths converted to Windows
             // paths, but the client's command and mapping are opaque data.
             .env_remove("MSYS_NO_PATHCONV")

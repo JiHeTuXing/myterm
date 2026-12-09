@@ -101,6 +101,30 @@ impl Clipboard {
         }
     }
 
+    /// The largest clipboard read handed to the application.
+    ///
+    /// `get()` runs on the event-loop thread and `Event::Paste` is built from
+    /// its result, so an unbounded selection owner turned one `Ctrl+V` into two
+    /// full copies of an arbitrarily large string (one read here, one
+    /// `replace` in `on_keyboard_input`) before the application ever saw it.
+    /// The application caps what it accepts, but that check runs after this
+    /// allocation has already happened.
+    pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Refuse an oversized read rather than truncating it: half a command is
+    /// worse than no command.
+    fn capped(text: String) -> Option<String> {
+        if text.len() > Self::MAX_CLIPBOARD_BYTES {
+            log::warn!(
+                "refusing a {}-byte clipboard read; the limit is {}",
+                text.len(),
+                Self::MAX_CLIPBOARD_BYTES
+            );
+            return None;
+        }
+        Some(text)
+    }
+
     /// What the clipboard holds, or `None` if it did not answer in time.
     ///
     /// The read has a deadline, and it runs off the calling thread.
@@ -143,7 +167,7 @@ impl Clipboard {
                     Ok((back, loaded)) => {
                         self.smithay = Some(back);
                         match loaded {
-                            Ok(text) => return Some(text),
+                            Ok(text) => return Self::capped(text),
                             Err(err) => log::error!("smithay paste error: {err}"),
                         }
                     }
@@ -171,7 +195,7 @@ impl Clipboard {
                         Ok((back, loaded)) => {
                             self.smithay = Some(back);
                             match loaded {
-                                Ok(text) => return Some(text),
+                                Ok(text) => return Self::capped(text),
                                 Err(err) => log::error!("smithay paste error: {err}"),
                             }
                         }
@@ -197,7 +221,7 @@ impl Clipboard {
                     Ok((back, text)) => {
                         self.arboard = Some(back);
                         match text {
-                            Ok(text) => return Some(text),
+                            Ok(text) => return Self::capped(text),
                             Err(err) => log::error!("arboard paste error: {err}"),
                         }
                     }
@@ -222,7 +246,7 @@ impl Clipboard {
                         Ok((back, text)) => {
                             self.arboard = Some(back);
                             match text {
-                                Ok(text) => return Some(text),
+                                Ok(text) => return Self::capped(text),
                                 Err(err) => log::error!("arboard paste error: {err}"),
                             }
                         }
@@ -238,7 +262,7 @@ impl Clipboard {
             }
         }
 
-        Some(fallback)
+        Self::capped(fallback)
     }
 
     pub fn set_text(&mut self, text: String) {
@@ -341,5 +365,50 @@ fn init_smithay_clipboard(
             "Cannot init smithay clipboard: the 'wayland' feature of 'egui-winit' is not enabled"
         );
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `get()` runs on the event-loop thread, so the size cap has to apply
+    /// before the string is handed on. Without it a selection owner that
+    /// offers hundreds of megabytes turns one `Ctrl+V` into two full copies
+    /// before the application's own limit is ever consulted.
+    #[test]
+    fn an_oversized_clipboard_read_is_refused() {
+        let oversized = "x".repeat(Clipboard::MAX_CLIPBOARD_BYTES + 1);
+        assert!(
+            Clipboard::capped(oversized).is_none(),
+            "an oversized read was handed to the application"
+        );
+    }
+
+    #[test]
+    fn a_read_at_the_limit_is_kept() {
+        let at_limit = "x".repeat(Clipboard::MAX_CLIPBOARD_BYTES);
+        assert_eq!(
+            Clipboard::capped(at_limit.clone()).as_deref(),
+            Some(at_limit.as_str()),
+            "a read exactly at the limit was refused"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_read_is_kept() {
+        assert_eq!(
+            Clipboard::capped("hello".to_owned()).as_deref(),
+            Some("hello")
+        );
+    }
+
+    /// The cap is a size limit, not a content filter: multi-byte text under
+    /// the limit must survive intact, because `len()` counts bytes.
+    #[test]
+    fn multibyte_text_under_the_limit_survives() {
+        let text = "中".repeat(100);
+        assert!(text.len() < Clipboard::MAX_CLIPBOARD_BYTES);
+        assert_eq!(Clipboard::capped(text.clone()).as_deref(), Some(text.as_str()));
     }
 }

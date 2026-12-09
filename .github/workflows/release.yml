@@ -31,6 +31,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test
         run: cargo test --workspace --locked -j 2
+      - name: Vendored clipboard tests
+        # `vendor/egui-winit` is a path dependency, not a workspace member;
+        # `--workspace` compiles it without `cfg(test)`, so its size-cap tests
+        # would otherwise never run.
+        run: cargo test --locked -p egui-winit --lib
       - name: No new synchronous XIM/Xlib waits
         # The second field freeze was a family of calls that wait for another
         # process with no deadline. This catches a new one before it ships.

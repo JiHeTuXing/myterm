@@ -35,6 +35,23 @@ use russh_sftp::protocol::{
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_LOG: usize = 1024 * 1024;
+
+/// The mode bits a remote peer may set on a file in the shared workspace.
+///
+/// A workspace is reachable from the server side, so every attribute in an
+/// SFTP request is attacker-controlled input that lands on this machine. The
+/// setuid (04000), setgid (02000) and sticky (01000) bits are therefore
+/// stripped: without this a server could `chmod 4755` a file it just wrote and
+/// every local user who runs it would execute with myterm's owner rights.
+/// 0o777 keeps the whole rwx contract an sshfs client legitimately needs. The
+/// SFTP client side uses the same mask in `sftp.rs`; only the mode bits shown
+/// in a listing keep their privileged bits.
+const REMOTE_SETTABLE_MODE: u32 = 0o777;
+
+/// Mask a peer-supplied mode down to the bits a workspace may set.
+fn remote_mode(mode: u32) -> u32 {
+    mode & REMOTE_SETTABLE_MODE
+}
 /// A directory listing is collected before the first READDIR reply. Keep one
 /// authenticated client from turning a huge directory into unbounded server
 /// memory; the client's browser caps at 10,000 visible entries anyway.
@@ -147,13 +164,16 @@ pub(crate) async fn start_sftp_service(root: PathBuf, writable: bool) -> Result<
 
 /// Start one sshfs mount on the Linux server. The SSH connection on the
 /// server goes to a loopback port that is forwarded back to this client.
-pub(crate) fn mount_command(remote_port: u32, remote_path: &str, token: &str) -> String {
+///
+/// The mount token arrives on the exec channel's stdin and is read into a
+/// shell variable before sshfs sees it. It is therefore absent from both the
+/// server shell's argv and sshfs's argv.
+pub(crate) fn mount_command(remote_port: u32, remote_path: &str) -> String {
     let path = crate::util::shell_quote(remote_path);
-    let token = crate::util::shell_quote(token);
     let log = format!("/tmp/myterm-sshfs-{remote_port}.log");
     let log = crate::util::shell_quote(&log);
     format!(
-        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; printf '%s\\n' {token} | nohup sshfs -f -o password_stdin -o PreferredAuthentications=password -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo MYTERM_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
+        "command -v sshfs >/dev/null 2>&1 || {{ echo 'myterm: sshfs is not installed on the server' >&2; exit 127; }}; command -v mountpoint >/dev/null 2>&1 || {{ echo 'myterm: mountpoint is not installed on the server' >&2; exit 127; }}; mkdir -p {path} || exit 1; IFS= read -r myterm_token || exit 1; printf '%s\\n' \"$myterm_token\" | nohup sshfs -f -o password_stdin -o PreferredAuthentications=password -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -p {remote_port} workspace-mount@127.0.0.1:/ {path} >{log} 2>&1 & pid=$!; for i in $(seq 1 100); do mountpoint -q {path} && {{ echo MYTERM_MOUNT_OK; exit 0; }}; kill -0 $pid 2>/dev/null || {{ cat {log}; exit 1; }}; sleep 0.1; done; cat {log}; kill $pid 2>/dev/null; exit 1",
         path = path,
         log = log,
         remote_port = remote_port,
@@ -658,7 +678,7 @@ impl LocalSftp {
         #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+            file.set_permissions(fs::Permissions::from_mode(remote_mode(mode)))
                 .map_err(|err| Self::status(&err))?;
         }
         Ok(())
@@ -823,7 +843,7 @@ fn apply_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusCode> {
     #[cfg(unix)]
     if let Some(mode) = attrs.permissions {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+        fs::set_permissions(path, fs::Permissions::from_mode(remote_mode(mode)))
             .map_err(|err| io_status(&err))?;
     }
     Ok(())
@@ -872,7 +892,7 @@ impl russh_sftp::server::Handler for LocalSftp {
         }
         #[cfg(target_os = "linux")]
         let file: LocalFile = {
-            let mode = attrs.permissions.map(|mode| mode & 0o7777).unwrap_or(0o666);
+            let mode = attrs.permissions.map(remote_mode).unwrap_or(0o666);
             self.open_safe(&filename, flags, mode)?
         };
         #[cfg(not(target_os = "linux"))]
@@ -884,7 +904,7 @@ impl russh_sftp::server::Handler for LocalSftp {
                 use std::os::unix::fs::OpenOptionsExt;
                 // Apply the creation mode in the same open(2), not a later chmod
                 // that leaves a wider default-umask window.
-                options.mode(mode & 0o7777);
+                options.mode(remote_mode(mode));
             }
             options.open(path).map_err(|err| Self::status(&err))?
         };
@@ -1212,15 +1232,21 @@ impl russh_sftp::server::Handler for LocalSftp {
 
 impl WorkspaceInfo {
     /// Paste into a POSIX shell on the server to define the shell helper.
+    ///
+    /// The token is written to a 0600 file and handed to curl through
+    /// `--config`, never exported and never passed as an argument. Both of
+    /// those published it: `export` put it in the environment of every child
+    /// process, and `--header` put it in curl's argv, which `/proc/<pid>/cmdline`
+    /// exposes to every other user on the server. `shell_quote` stops a quote
+    /// from becoming shell syntax; it does nothing about either of those.
+    ///
+    /// It still lands in the server's shell history, because the user pastes
+    /// this string there - that part is inherent to a copy-and-paste setup.
     pub fn setup_command(&self) -> String {
-        // The command is copied into a shell, so neither the URL nor the
-        // token may escape its assignment. This does not make the token safe
-        // to share, but it stops a quote in either value from becoming shell
-        // syntax.
         let url = crate::util::shell_quote(&self.url);
         let token = crate::util::shell_quote(&self.token);
         format!(
-            "export MYTERM_WORKSPACE_URL={url} MYTERM_WORKSPACE_TOKEN={token}; export MYTERM_WORKSPACE_HELPER; MYTERM_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error -H \"Authorization: Bearer $MYTERM_WORKSPACE_TOKEN\" \"$MYTERM_WORKSPACE_URL/client.sh\" -o \"$MYTERM_WORKSPACE_HELPER\" && myterm_workspace() {{ sh \"$MYTERM_WORKSPACE_HELPER\" \"$@\"; }}",
+            "export MYTERM_WORKSPACE_URL={url}; export MYTERM_WORKSPACE_TOKEN_FILE; MYTERM_WORKSPACE_TOKEN_FILE=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace-token.XXXXXXXX\") && printf 'header = \"Authorization: Bearer %s\"\\n' {token} > \"$MYTERM_WORKSPACE_TOKEN_FILE\" && export MYTERM_WORKSPACE_HELPER; MYTERM_WORKSPACE_HELPER=$(mktemp \"${{TMPDIR:-/tmp}}/myterm-workspace.XXXXXXXX\") && curl --noproxy '*' --connect-timeout 10 --max-time 35 --fail --silent --show-error --config \"$MYTERM_WORKSPACE_TOKEN_FILE\" \"$MYTERM_WORKSPACE_URL/client.sh\" -o \"$MYTERM_WORKSPACE_HELPER\" && myterm_workspace() {{ sh \"$MYTERM_WORKSPACE_HELPER\" \"$@\"; }}",
             url = url,
             token = token
         )
@@ -2060,6 +2086,198 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    /// A peer may not plant a setuid binary through the shared workspace.
+    ///
+    /// `remote_mode` strips 0o7000, so the three paths that can carry a mode -
+    /// OPEN at creation, SETSTAT on a handle, and the `apply_attrs` fallback -
+    /// all have to land without it. Reverting any one of them to 0o7777 turns
+    /// this red.
+    #[tokio::test]
+    async fn a_peer_cannot_plant_a_setuid_file() {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        let setuid = FileAttributes {
+            permissions: Some(0o6755),
+            ..Default::default()
+        };
+
+        // 1. The creation mode in OPEN.
+        sftp.open(
+            0,
+            "/planted".into(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            setuid.clone(),
+        )
+        .await
+        .unwrap();
+        let created = std::fs::metadata(root.path().join("planted"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            created & 0o7000,
+            0,
+            "OPEN planted a setuid/setgid file: {created:o}"
+        );
+        assert_eq!(created & 0o777, 0o755, "the rwx bits must survive");
+
+        // 2. SETSTAT on an existing file. Which of the two branches runs depends
+        //    on whether the kernel has `openat2` (5.6+): `set_attrs_safe` opens
+        //    a descriptor and `fchmod`s it, the fallback `chmod`s a path. Both
+        //    are asserted so a regression in either one is caught on any kernel.
+        std::fs::write(root.path().join("chmod"), b"x").unwrap();
+        sftp.setstat(0, "/chmod".into(), setuid.clone())
+            .await
+            .unwrap();
+        let changed = std::fs::metadata(root.path().join("chmod"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            changed & 0o7000,
+            0,
+            "SETSTAT set a setuid/setgid bit: {changed:o}"
+        );
+
+        // 3. The `apply_attrs` fallback used when `openat2` is unavailable.
+        let target = root.path().join("fallback");
+        std::fs::write(&target, b"x").unwrap();
+        apply_attrs(&target, &setuid).unwrap();
+        let fallback = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(
+            fallback & 0o7000,
+            0,
+            "apply_attrs set a setuid/setgid bit: {fallback:o}"
+        );
+    }
+
+    /// `set_attrs_safe` is the branch a 5.6+ kernel takes, and the tests above
+    /// only reach it there. Call it directly so a regression in it cannot hide
+    /// on an older kernel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_attrs_safe_strips_the_privileged_bits() {
+        use russh_sftp::protocol::FileAttributes;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        let sftp = LocalSftp::new(root.path().to_path_buf(), true);
+        if !sftp.use_beneath {
+            // `set_attrs_safe` delegates to `apply_attrs`, asserted above.
+            return;
+        }
+        sftp.set_attrs_safe(
+            "/file",
+            &FileAttributes {
+                permissions: Some(0o6755),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mode = std::fs::metadata(root.path().join("file"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o7000,
+            0,
+            "set_attrs_safe set a setuid/setgid bit: {mode:o}"
+        );
+        assert_eq!(mode & 0o777, 0o755, "the rwx bits must survive");
+    }
+
+    /// The mask has to leave the ordinary bits alone, or every mount would lose
+    /// the permissions its owner chose.
+    #[test]
+    fn remote_mode_keeps_rwx_and_drops_the_privileged_bits() {
+        assert_eq!(remote_mode(0o7777), 0o777);
+        assert_eq!(remote_mode(0o6755), 0o755);
+        assert_eq!(remote_mode(0o2755), 0o755);
+        assert_eq!(remote_mode(0o1755), 0o755);
+        assert_eq!(remote_mode(0o600), 0o600);
+        assert_eq!(remote_mode(0), 0);
+    }
+
+    /// The mount command must read the token from stdin, not embed it in the
+    /// shell command line that `/proc/<pid>/cmdline` exposes.
+    #[test]
+    fn the_mount_command_reads_the_token_from_stdin() {
+        let command = mount_command(2222, "/tmp/workspace");
+        assert!(
+            command.contains("IFS= read -r myterm_token"),
+            "the mount command does not consume the exec channel's stdin"
+        );
+        assert!(
+            command.contains("password_stdin"),
+            "sshfs must be told to read its password from stdin"
+        );
+    }
+
+    /// The setup command must not put the token where other local users can
+    /// read it.
+    ///
+    /// `export` put it in the environment of every child process and
+    /// `--header` put it in curl's argv, which `/proc/<pid>/cmdline` exposes to
+    /// every user on the server. Both are gone: the token is written to a file
+    /// `mktemp` creates 0600 and curl reads it through `--config`.
+    #[test]
+    fn the_setup_command_does_not_publish_the_token() {
+        let info = WorkspaceInfo {
+            url: "http://127.0.0.1:9000".into(),
+            token: "s3cr3t-token-value".into(),
+            root: "/tmp".into(),
+            writable: false,
+            allow_exec: false,
+            mounts: Vec::new(),
+        };
+        let command = info.setup_command();
+        assert!(
+            !command.contains("MYTERM_WORKSPACE_TOKEN="),
+            "the token is exported into every child environment"
+        );
+        assert!(
+            !command.contains("--header") && !command.contains("-H "),
+            "the token is passed as an argument visible in /proc/<pid>/cmdline"
+        );
+        assert!(
+            command.contains("--config"),
+            "curl must read the token from the file, not from argv"
+        );
+        // The token itself still has to reach the file; only its route changed.
+        assert!(
+            command.contains(&crate::util::shell_quote(&info.token)),
+            "the token no longer reaches the file at all"
+        );
+    }
+
+    /// The `printf` format must expand the token, not emit a literal `%s`.
+    ///
+    /// `%%s` survives Rust's `format!` as `%%s`, which `printf` then turns into
+    /// a literal percent-s: the file ended up holding `Bearer %s` and every
+    /// request came back 401.
+    #[test]
+    fn the_token_file_format_expands_the_token() {
+        let info = WorkspaceInfo {
+            url: "http://127.0.0.1:9000".into(),
+            token: "tok3n".into(),
+            root: "/tmp".into(),
+            writable: false,
+            allow_exec: false,
+            mounts: Vec::new(),
+        };
+        let command = info.setup_command();
+        assert!(
+            command.contains("Bearer %s"),
+            "the format string must be a single %s so printf expands the token"
+        );
+        assert!(
+            !command.contains("Bearer %%s"),
+            "a doubled percent makes printf emit a literal %s instead of the token"
         );
     }
 

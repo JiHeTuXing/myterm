@@ -21,6 +21,9 @@ pub enum Status {
     Trusted,
     /// The host is known but the key changed (possible man-in-the-middle).
     Changed { recorded: PublicKey },
+    /// The operator revoked this key with `@revoked`. Never trusted, and the
+    /// user is not offered the chance to trust it.
+    Revoked,
 }
 
 /// Every file we consult, most trusted first.
@@ -41,39 +44,83 @@ pub fn pattern(host: &str, port: u16) -> String {
     }
 }
 
-/// Keys recorded for `host:port` (any algorithm).
-pub fn lookup(host: &str, port: u16) -> Vec<PublicKey> {
+/// Keys recorded for `host:port`, split by what the database says about them.
+///
+/// A `@revoked` line is an explicit "never trust this key again" from the
+/// operator; a `@cert-authority` line is a CA, not a host key, and myterm
+/// does not verify certificate chains so it cannot be used as one. Plain
+/// lines are the host keys themselves.
+fn lookup_all(host: &str, port: u16) -> (Vec<PublicKey>, Vec<PublicKey>) {
     let target = pattern(host, port);
     let mut keys = Vec::new();
+    let mut revoked = Vec::new();
     for path in files() {
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        collect_entries(&text, &target, &mut keys, &mut revoked);
+    }
+    (keys, revoked)
+}
+
+/// Parse one `known_hosts` file's text, appending to `keys` and `revoked`.
+///
+/// Split out from [`lookup_all`] so the marker handling can be tested against
+/// exact text without a settings directory or an environment override.
+fn collect_entries(
+    text: &str,
+    target: &str,
+    keys: &mut Vec<PublicKey>,
+    revoked: &mut Vec<PublicKey>,
+) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // OpenSSH marks a line with a leading `@marker`. Without peeling it
+        // off, `@revoked` was read as a host name that matches nothing, so a
+        // key the operator revoked stayed trusted.
+        let (marker, rest) = match line.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => (first, rest),
+            _ => ("", line),
+        };
+        let mut parts = rest.split_whitespace();
+        let (Some(hosts), Some(algo), Some(blob)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if hosts.starts_with('|') {
+            if !hashed_matches(hosts, target) {
                 continue;
             }
-            let mut parts = line.split_whitespace();
-            let (Some(hosts), Some(algo), Some(blob)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            if hosts.starts_with('|') {
-                if !hashed_matches(hosts, &target) {
-                    continue;
-                }
-            } else if !matches_pattern(hosts, &target) {
-                continue;
-            }
-            if let Ok(key) = parse_public_key_base64(blob) {
-                if key.algorithm().as_str() == algo {
-                    keys.push(key);
-                }
-            }
+        } else if !matches_pattern(hosts, target) {
+            continue;
+        }
+        let Ok(key) = parse_public_key_base64(blob) else {
+            continue;
+        };
+        if key.algorithm().as_str() != algo {
+            continue;
+        }
+        match marker {
+            "@revoked" => revoked.push(key),
+            // A CA key is not a host key. Accepting it as one would trust
+            // every certificate that CA signed without verifying any of
+            // them, so it is skipped rather than compared.
+            "@cert-authority" => {}
+            // An unrecognised marker is not a host key. Treating the rest of
+            // the line as one would let a typo (or a future OpenSSH marker)
+            // silently become trust.
+            "" => keys.push(key),
+            _ => {}
         }
     }
-    keys
+}
+
+/// Keys recorded for `host:port` (any algorithm), excluding revoked ones.
+pub fn lookup(host: &str, port: u16) -> Vec<PublicKey> {
+    lookup_all(host, port).0
 }
 
 /// Match an OpenSSH hashed host entry (`|1|salt|hash`).
@@ -160,14 +207,34 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// Compare a presented key with the database.
 pub fn check(host: &str, port: u16, key: &PublicKey) -> Status {
-    let recorded = lookup(host, port);
+    let (recorded, revoked) = lookup_all(host, port);
+    classify(&recorded, &revoked, key)
+}
+
+/// Decide a presented key's status against what the database already holds.
+///
+/// Split out from [`check`] so every branch is reachable from a test without
+/// a settings directory: `check` reads the real files, which a unit test
+/// cannot point at a fixture.
+fn classify(recorded: &[PublicKey], revoked: &[PublicKey], key: &PublicKey) -> Status {
+    if revoked.iter().any(|k| k == key) {
+        return Status::Revoked;
+    }
     let same_algo = recorded
         .iter()
         .filter(|k| k.algorithm() == key.algorithm())
         .collect::<Vec<_>>();
     if same_algo.is_empty() {
-        // A different algorithm may still be known; treat the new one as unknown.
-        return Status::Unknown;
+        // The host may still be known under other algorithms. Reporting that
+        // as `Unknown` let a server that switched algorithms (or an attacker
+        // who offers one the user never approved) look like a first visit and
+        // earn a plain "unknown host" prompt instead of the warning it is.
+        return match recorded.first() {
+            Some(previous) => Status::Changed {
+                recorded: previous.clone(),
+            },
+            None => Status::Unknown,
+        };
     }
     if same_algo.iter().any(|k| *k == key) {
         Status::Trusted
@@ -318,5 +385,121 @@ mod tests {
         assert!(glob_match("*", "anything"));
         assert!(glob_match("a*c", "abc"));
         assert!(!glob_match("a?c", "ac"));
+    }
+
+    // Two real public keys of *different* algorithms, in `known_hosts` blob
+    // form, so the tests exercise the same parse path production uses and can
+    // tell an algorithm switch from a first visit.
+    const ED25519: &str = "AAAAC3NzaC1lZDI1NTE5AAAAICBQgHAMYqDM1Rh2/VVln5gmfcixRSTEXL0i0+4fL/nI";
+    const ED25519_OTHER: &str =
+        "AAAAC3NzaC1lZDI1NTE5AAAAIHIsoShneyRbNsndNC19Dnw+tDCyVJmT78xsVc6o4ZNl";
+    const RSA: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQCf2aej51Rmj5BXPOBX+WsCOvqEFEuiCdPdfYtZitor2iYM7Sp4p4EYH0TmE++BednIQyelZ+F+CJVqyt1r7pr/ViFJ7SslVSn6wkh4Od5JA4BmUNNAGZcTeZ3tB/+xfmZmv++d9ejGV1rfk3Bv0xJxCNjWcrXuejLUEk3qtY/+SdYILN6I5N9v7cRivicQiyS8uCv1SIxbKDyzGqdSqZw2DKv46zVUsJ+28mhZjpyvtar2tcCGvp/D3JNmCHvtfMxKAPeJqnBu7iXBDzEZyI5iZUddclTAVoI970//+Ha5wP5XALJcbqeqJa3OnAao1AQ5HaOil6H5ExAz49uSovdZ";
+
+    fn parse(text: &str, target: &str) -> (Vec<PublicKey>, Vec<PublicKey>) {
+        let (mut keys, mut revoked) = (Vec::new(), Vec::new());
+        collect_entries(text, target, &mut keys, &mut revoked);
+        (keys, revoked)
+    }
+
+    #[test]
+    fn a_revoked_marker_is_not_read_as_a_host_name() {
+        // Before the marker was peeled off, `@revoked` was taken as the host
+        // pattern, matched nothing, and the key stayed trusted.
+        let text = format!("@revoked example.com ssh-ed25519 {ED25519}\n");
+        let (keys, revoked) = parse(&text, "example.com");
+        assert!(keys.is_empty(), "a revoked key was offered as a host key");
+        assert_eq!(revoked.len(), 1, "the revocation was not collected");
+    }
+
+    #[test]
+    fn a_cert_authority_line_is_not_a_host_key() {
+        // A CA entry names a CA, not this host's key. Comparing against it
+        // would trust any certificate the CA signed, none of them verified.
+        let text = format!("@cert-authority example.com ssh-ed25519 {ED25519}\n");
+        let (keys, revoked) = parse(&text, "example.com");
+        assert!(keys.is_empty(), "a CA key was accepted as a host key");
+        assert!(revoked.is_empty(), "a CA key was treated as revoked");
+    }
+
+    #[test]
+    fn an_unknown_marker_is_not_a_host_key() {
+        let text = format!("@future-marker example.com ssh-ed25519 {ED25519}\n");
+        let (keys, revoked) = parse(&text, "example.com");
+        assert!(keys.is_empty(), "an unknown marker became host trust");
+        assert!(revoked.is_empty());
+    }
+
+    #[test]
+    fn a_plain_line_is_still_a_host_key() {
+        let text = format!("example.com ssh-ed25519 {ED25519}\n");
+        let (keys, revoked) = parse(&text, "example.com");
+        assert_eq!(keys.len(), 1, "an ordinary entry was dropped");
+        assert!(revoked.is_empty());
+    }
+
+    /// The downgrade this closes: a host already known under one algorithm
+    /// must not present a *different* algorithm as a first visit. `Changed`
+    /// makes the dialog show the red man-in-the-middle warning; `Unknown`
+    /// would show the harmless-looking "Unknown host key".
+    #[test]
+    fn a_known_host_offering_a_new_algorithm_is_a_change() {
+        let recorded = parse_public_key_base64(RSA).unwrap();
+        let presented = parse_public_key_base64(ED25519).unwrap();
+        assert_ne!(
+            recorded.algorithm(),
+            presented.algorithm(),
+            "the fixture must offer an algorithm the database lacks"
+        );
+        match classify(&[recorded], &[], &presented) {
+            Status::Changed { .. } => {}
+            other => panic!("an algorithm switch on a known host reported {other:?}"),
+        }
+    }
+
+    /// The other half: a genuinely new host is still `Unknown`, or every
+    /// first connection would raise a false man-in-the-middle warning.
+    #[test]
+    fn an_unrecorded_host_is_still_unknown() {
+        let presented = parse_public_key_base64(ED25519).unwrap();
+        assert_eq!(classify(&[], &[], &presented), Status::Unknown);
+    }
+
+    #[test]
+    fn a_matching_key_is_trusted() {
+        let key = parse_public_key_base64(ED25519).unwrap();
+        assert_eq!(classify(&[key.clone()], &[], &key), Status::Trusted);
+    }
+
+    #[test]
+    fn a_same_algorithm_mismatch_is_a_change() {
+        let recorded = parse_public_key_base64(ED25519).unwrap();
+        let presented = parse_public_key_base64(ED25519_OTHER).unwrap();
+        assert_eq!(recorded.algorithm(), presented.algorithm());
+        assert_ne!(recorded, presented);
+        assert_eq!(
+            classify(&[recorded.clone()], &[], &presented),
+            Status::Changed { recorded }
+        );
+    }
+
+    #[test]
+    fn a_revoked_key_is_revoked_even_if_also_recorded() {
+        let key = parse_public_key_base64(ED25519).unwrap();
+        // A revocation must win over an ordinary entry naming the same key.
+        assert_eq!(
+            classify(&[key.clone()], &[key.clone()], &key),
+            Status::Revoked
+        );
+    }
+
+    #[test]
+    fn a_revoked_key_is_reported_as_revoked() {
+        let text = format!("@revoked example.com ssh-ed25519 {ED25519}\n");
+        let (_, revoked) = parse(&text, "example.com");
+        let key = parse_public_key_base64(ED25519).unwrap();
+        assert!(
+            revoked.iter().any(|k| *k == key),
+            "check() would not see the revocation"
+        );
     }
 }

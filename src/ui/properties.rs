@@ -496,6 +496,15 @@ impl Properties {
                     .size(11.0)
                     .color(muted),
                 );
+                if self.remote.is_some() && self.mode() & 0o7000 != 0 {
+                    ui.label(
+                        RichText::new(tl!(
+                            "Remote servers receive only rwx bits; setuid, setgid and sticky are dropped."
+                        ))
+                        .size(11.0)
+                        .color(muted),
+                    );
+                }
             }
         }
         if let Some(read_only) = &mut self.read_only {

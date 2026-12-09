@@ -13,13 +13,13 @@
 //! Unix only. Windows would need ConPTY; there `spawn` reports that plainly
 //! instead of failing inside a fork that does not exist.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
 
-use crate::ssh::client::{TermInput, TermSink};
+use crate::ssh::client::{reserve_input, TermInput, TermSink};
 
 /// A handle to a running local shell.
 ///
@@ -28,6 +28,12 @@ use crate::ssh::client::{TermInput, TermSink};
 #[derive(Clone)]
 pub struct PtyHandle {
     tx: mpsc::UnboundedSender<TermInput>,
+    /// Bytes queued and not yet written to the pty.
+    ///
+    /// The queue is unbounded, so without a budget a shell that stops reading
+    /// its stdin turned every paste into unbounded growth. Same ceiling as the
+    /// daemon and the SSH path.
+    pending: Arc<AtomicUsize>,
     /// The child's pid, kept so `close` can hang up on it.
     pid: Arc<AtomicI32>,
     /// Whether a hang-up has already been sent. `close` takes `&self` and the
@@ -342,6 +348,7 @@ impl PtyHandle {
         let alive = Arc::new(AtomicBool::new(true));
         let pid_slot = Arc::new(AtomicI32::new(pid));
         let (tx, mut rx) = mpsc::unbounded_channel::<TermInput>();
+        let pending = Arc::new(AtomicUsize::new(0));
 
         // Output: the reader blocks, so it gets its own thread and pushes into
         // the sink the UI polls - the same shape SSH uses.
@@ -401,10 +408,14 @@ impl PtyHandle {
         // Input and resize. One thread so the writes and the window size stay
         // in order with each other.
         let alive_in = alive.clone();
+        let thread_pending = pending.clone();
         std::thread::spawn(move || {
             while let Some(input) = rx.blocking_recv() {
                 match input {
                     TermInput::Data(bytes) => {
+                        // Release the budget once the chunk has left the
+                        // queue, whether or not the pty accepted it.
+                        thread_pending.fetch_sub(bytes.len(), Ordering::SeqCst);
                         if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                             break;
                         }
@@ -430,6 +441,7 @@ impl PtyHandle {
 
         Ok(Self {
             tx,
+            pending,
             pid: pid_slot,
             signalled: Arc::new(AtomicBool::new(false)),
             alive,
@@ -442,8 +454,23 @@ impl PtyHandle {
         anyhow::bail!("a local terminal is not available in this build")
     }
 
+    /// Type into the shell.
+    ///
+    /// Input past the shared input budget is dropped rather than queued: the UI
+    /// thread calls this, so it must never wait for a shell that is not reading
+    /// (`Ctrl+S`, a full-screen app, a stuck `read`), and dropping a whole
+    /// chunk keeps a command from being cut in half.
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.tx.send(TermInput::Data(bytes));
+        let len = bytes.len();
+        if let Err(queued) = reserve_input(&self.pending, len) {
+            log::warn!(
+                "terminal input backlog is full ({queued} bytes queued); dropping {len} bytes"
+            );
+            return;
+        }
+        if self.tx.send(TermInput::Data(bytes)).is_err() {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+        }
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {

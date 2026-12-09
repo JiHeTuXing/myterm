@@ -19,7 +19,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 number() { case $1 in ''|*[!0-9]*) fail "Expected a numeric value: $1" ;; esac; }
 
 case ${1:-help} in help|-h|--help) usage; exit 0 ;; esac
-[ -n "${MYTERM_WORKSPACE_URL:-}" ] && [ -n "${MYTERM_WORKSPACE_TOKEN:-}" ] ||
+[ -n "${MYTERM_WORKSPACE_URL:-}" ] && [ -r "${MYTERM_WORKSPACE_TOKEN_FILE:-}" ] ||
     fail 'Run the server setup command copied from myterm first.'
 command -v curl >/dev/null 2>&1 || fail 'curl is required on the SSH server.'
 
@@ -36,9 +36,13 @@ trap 'exit 143' TERM
 api() {
     method=$1 route=$2 destination=$3
     shift 3
+    # The token is read from a 0600 file through `--config` rather than passed
+    # as `--header`: an argument appears in `/proc/<pid>/cmdline`, which is
+    # world-readable on Linux, so every `myterm_workspace` call published the
+    # token to every other user on the server.
     http_status=$(curl --noproxy '*' --connect-timeout 10 --max-time 35 \
         --silent --show-error --request "$method" \
-        --header "Authorization: Bearer $MYTERM_WORKSPACE_TOKEN" \
+        --config "$MYTERM_WORKSPACE_TOKEN_FILE" \
         --output "$temp/response" --write-out '%{http_code}' \
         "$@" "${MYTERM_WORKSPACE_URL%/}$route") || return 1
     if [ "$http_status" != 200 ]; then

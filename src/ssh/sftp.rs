@@ -240,10 +240,18 @@ fn named(name: Option<String>, id: Option<u32>) -> String {
     }
 }
 
+/// The mode bits a client may send to a remote server.
+///
+/// `0o7777` would carry setuid, setgid and sticky across a trust boundary. A
+/// file that happens to have privileged bits locally must not plant them on a
+/// machine the user does not control, and the rwx contract is all a transfer
+/// needs. Display still uses the full bits from `stat`.
+const REMOTE_MODE: u32 = 0o777;
+
 /// chmod a remote path. Only the permission bits are sent.
 pub async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) -> Result<()> {
     let attrs = FileAttributes {
-        permissions: Some(mode & 0o7777),
+        permissions: Some(mode & REMOTE_MODE),
         ..Default::default()
     };
     sftp.set_metadata(path, attrs)
@@ -358,7 +366,7 @@ pub async fn open_new(
     // leaves the already-open handle readable/writable under the server's
     // default umask for a short window.
     let attrs = FileAttributes {
-        permissions: Some(mode & 0o7777),
+        permissions: Some(mode & REMOTE_MODE),
         ..Default::default()
     };
     sftp.open_with_flags_and_attributes(
@@ -397,4 +405,17 @@ pub async fn write_all(sftp: &SftpSession, path: &str, data: &[u8]) -> Result<()
     file.flush().await?;
     file.shutdown().await.ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::REMOTE_MODE;
+
+    /// A transfer must not carry setuid/setgid/sticky to a remote server.
+    #[test]
+    fn remote_modes_drop_the_privileged_bits() {
+        assert_eq!(0o7777 & REMOTE_MODE, 0o777);
+        assert_eq!(0o6755 & REMOTE_MODE, 0o755);
+        assert_eq!(0o600 & REMOTE_MODE, 0o600);
+    }
 }

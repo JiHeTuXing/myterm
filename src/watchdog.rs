@@ -127,7 +127,7 @@ fn reserve_restart() -> bool {
         log::warn!("restart ceiling reached in this process; not restarting");
         return false;
     }
-    match bounded(IO_LIMIT, recovery::record_restart) {
+    match bounded_critical(IO_LIMIT, recovery::record_restart) {
         Some(Ok(true)) => {
             memory_record_restart();
             true
@@ -499,14 +499,21 @@ pub fn arm_dump_watcher() {
 }
 
 /// Read and claim a `dump.request` for this pid.
+///
+/// The read goes through `bounded`: the request lives in the settings
+/// directory, which is exactly the mount that can be hung, and this runs on the
+/// dump-watcher thread - the one that has to stay free to notice a request at
+/// all.
 fn read_dump_request() {
     let request = recovery::dump_request_path();
-    let Ok(text) = std::fs::read_to_string(&request) else {
+    let path = request.clone();
+    let Some(text) = bounded_dump(IO_LIMIT, move || std::fs::read_to_string(&path).ok()).flatten()
+    else {
         return;
     };
     let mut lines = text.lines();
     let Ok(pid) = lines.next().unwrap_or_default().trim().parse::<u32>() else {
-        let _ = std::fs::remove_file(&request);
+        remove_dump_request(&request);
         return;
     };
     let sent = lines
@@ -520,7 +527,7 @@ fn read_dump_request() {
     if sent == 0 || now.saturating_sub(sent) > 60 {
         // A request from a process that died before it was handled. Remove it
         // even when its pid is not ours, so a stale file does not linger.
-        let _ = std::fs::remove_file(&request);
+        remove_dump_request(&request);
         return;
     }
     if pid != std::process::id() {
@@ -528,8 +535,15 @@ fn read_dump_request() {
         // directory. Leave it for that process.
         return;
     }
-    let _ = std::fs::remove_file(&request);
+    remove_dump_request(&request);
     DUMP_PID.store(pid, Ordering::SeqCst);
+}
+
+/// Remove a request without letting a wedged settings mount park the dump
+/// watcher; a failed removal simply leaves it for the next poll.
+fn remove_dump_request(path: &std::path::Path) {
+    let path = path.to_path_buf();
+    let _ = bounded_dump(IO_LIMIT, move || std::fs::remove_file(path));
 }
 
 /// Write the same report the watcher would, for an explicit `--dump-state`.
@@ -551,7 +565,7 @@ fn dump_if_requested(uptime: Duration) {
     } else {
         None
     };
-    let path = bounded(IO_LIMIT, move || {
+    let path = bounded_dump(IO_LIMIT, move || {
         write_report_with(uptime, class, probe, false, ReportKind::Requested)
     })
     .flatten();
@@ -898,12 +912,6 @@ fn restart_after_parked_wait(beat: &Heartbeat, frame: u64, expected: Class, upti
         })
         .flatten(),
     };
-    let layout = bounded(IO_LIMIT, move || {
-        recovery::write_recovery_file(report.as_deref())
-    });
-    if !matches!(layout, Some(Ok(()))) {
-        log::warn!("could not save the recovery layout; restarting without it");
-    }
     if !valid() {
         return;
     }
@@ -914,6 +922,15 @@ fn restart_after_parked_wait(beat: &Heartbeat, frame: u64, expected: Class, upti
     // replace a working window; one budget entry may be left behind.
     if !valid() {
         return;
+    }
+    // Write the layout only after the restart is actually reserved, for the
+    // same reason the X path does: otherwise a refused restart leaves a
+    // recovery file for a window that never restarted.
+    let layout = bounded(IO_LIMIT, move || {
+        recovery::write_recovery_file(report.as_deref())
+    });
+    if !matches!(layout, Some(Ok(()))) {
+        log::warn!("could not save the recovery layout; restarting without it");
     }
 
     recovery::mark_recovering();
@@ -1385,6 +1402,41 @@ pub fn probe_x_server_once() -> bool {
         .is_some()
 }
 
+/// How many abandoned I/O helpers may be outstanding at once per ledger.
+///
+/// Each one is a thread parked in a `read`/`sync_all` on the disk that wedged
+/// the UI in the first place, so they cannot be cancelled - only waited out.
+/// Without a ceiling a hung settings directory added one thread per watchdog
+/// tick, and this is the layer whose whole job is to recover from that state.
+const MAX_ABANDONED_IO: usize = 4;
+
+/// The dump watcher has its own ledger: a request read that hangs must not
+/// consume the slots the restart path needs to write its cross-process budget.
+const MAX_DUMP_IO: usize = 2;
+
+/// Restart-history writes get their own single slot. A hung report or layout
+/// write must not make the on-disk restart ceiling unreachable.
+const MAX_CRITICAL_IO: usize = 1;
+
+/// One pool's abandoned helpers and how many reservations are in use.
+struct Ledger {
+    abandoned: Vec<std::thread::JoinHandle<()>>,
+    active: usize,
+}
+
+impl Ledger {
+    const fn new() -> Self {
+        Self {
+            abandoned: Vec::new(),
+            active: 0,
+        }
+    }
+}
+
+static ABANDONED: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger::new());
+static DUMP_ABANDONED: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger::new());
+static CRITICAL_ABANDONED: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger::new());
+
 /// Run file work that must finish before a restart, giving up after `limit`.
 ///
 /// The restart path writes two files and then `execv`s. On the disk that made
@@ -1397,16 +1449,94 @@ fn bounded<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
     limit: Duration,
     work: F,
 ) -> Option<T> {
+    bounded_with(limit, work, &ABANDONED, MAX_ABANDONED_IO)
+}
+
+/// Bounded work for the dump watcher, with a separate ledger.
+fn bounded_dump<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+    limit: Duration,
+    work: F,
+) -> Option<T> {
+    bounded_with(limit, work, &DUMP_ABANDONED, MAX_DUMP_IO)
+}
+
+/// Bounded work for the restart-history write, with a separate ledger.
+fn bounded_critical<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+    limit: Duration,
+    work: F,
+) -> Option<T> {
+    bounded_with(limit, work, &CRITICAL_ABANDONED, MAX_CRITICAL_IO)
+}
+
+/// [`bounded`] with an explicit ledger, so tests can exercise the ceiling
+/// without a parallel test's work being refused by a global one.
+fn bounded_with<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+    limit: Duration,
+    work: F,
+    ledger: &std::sync::Mutex<Ledger>,
+    max: usize,
+) -> Option<T> {
+    // Reap finished helpers and reserve a slot in one critical section. The
+    // check-then-spawn was not atomic: concurrent callers could all observe a
+    // free slot and exceed the ceiling.
+    {
+        let mut ledger = ledger.lock().unwrap_or_else(|err| err.into_inner());
+        let before = ledger.abandoned.len();
+        ledger
+            .abandoned
+            .retain(|handle| !handle.is_finished());
+        let finished = before.saturating_sub(ledger.abandoned.len());
+        ledger.active = ledger.active.saturating_sub(finished);
+        if ledger.active >= max {
+            let active = ledger.active;
+            // Do not log while holding the ledger: a blocked stderr pipe would
+            // then freeze the recovery path that is trying to get past it.
+            drop(ledger);
+            log::warn!(
+                "{active} recovery I/O helpers are still stuck; not starting another"
+            );
+            return None;
+        }
+        ledger.active += 1;
+    }
+
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("myterm-recover-io".into())
         .spawn(move || {
             let _ = tx.send(work());
         });
-    if spawned.is_err() {
-        return None;
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(_) => {
+            release_io_slot(ledger);
+            return None;
+        }
+    };
+    match rx.recv_timeout(limit) {
+        Ok(value) => {
+            // The helper is done; join it so it does not linger as a zombie.
+            let _ = handle.join();
+            release_io_slot(ledger);
+            Some(value)
+        }
+        Err(_) => {
+            // A thread cannot be killed, so this one is abandoned - but it is
+            // remembered, so the next call can reap it or refuse to add more.
+            log::warn!("a recovery I/O helper outlived its {limit:?} deadline");
+            ledger
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .abandoned
+                .push(handle);
+            None
+        }
     }
-    rx.recv_timeout(limit).ok()
+}
+
+fn release_io_slot(ledger: &std::sync::Mutex<Ledger>) {
+    let mut ledger = ledger.lock().unwrap_or_else(|err| err.into_inner());
+    ledger.active = ledger.active.saturating_sub(1);
 }
 
 /// Whether a stall that automatic recovery cannot fix should leave a core.
@@ -2509,6 +2639,71 @@ mod tests {
         assert!(
             took < Duration::from_secs(3),
             "waited {took:?} for a write that never finishes"
+        );
+    }
+
+    /// Abandoned helpers are remembered, so a hung disk cannot add one thread
+    /// per watchdog tick for ever.
+    ///
+    /// A thread cannot be killed, so the only bound available is refusing to
+    /// start more. This drives the ceiling and checks both halves: it stops
+    /// accepting work once the limit is reached, and it accepts again as soon
+    /// as the stuck helpers finish.
+    #[test]
+    fn stuck_helpers_do_not_accumulate_without_bound() {
+        // A private ledger: filling the global one would make every other test
+        // that calls `bounded` fail whenever cargo runs them in parallel.
+        let abandoned = std::sync::Mutex::new(Ledger::new());
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Fill the ceiling with helpers that cannot finish until released.
+        for _ in 0..MAX_ABANDONED_IO {
+            let release = release.clone();
+            let outcome = bounded_with(
+                Duration::from_millis(20),
+                move || {
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    1u8
+                },
+                &abandoned,
+                MAX_ABANDONED_IO,
+            );
+            assert!(outcome.is_none(), "a stuck helper must give up");
+        }
+        // The next call must refuse rather than spawn a fifth thread.
+        let refused = bounded_with(
+            Duration::from_millis(20),
+            || 1u8,
+            &abandoned,
+            MAX_ABANDONED_IO,
+        );
+        assert!(
+            refused.is_none(),
+            "a fifth helper was started while {MAX_ABANDONED_IO} were still stuck"
+        );
+
+        // Once they finish, the ceiling frees itself - no manual reset.
+        release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut accepted = false;
+        while Instant::now() < deadline {
+            if bounded_with(
+                Duration::from_millis(50),
+                || 1u8,
+                &abandoned,
+                MAX_ABANDONED_IO,
+            )
+            .is_some()
+            {
+                accepted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            accepted,
+            "finished helpers were never reaped, so the ceiling stayed reached"
         );
     }
 

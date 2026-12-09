@@ -52,7 +52,7 @@ myterm-workspace cancel 3
 未挂载时仍可使用 HTTP 文件 API。原 Python 辅助工具保持兼容，但属于可选工具，默认初始化流程不会调用它。服务器安装 Python 3 后可手动下载：
 
 ```bash
-curl --noproxy '*' --fail -H "Authorization: Bearer $MYTERM_WORKSPACE_TOKEN" \
+curl --noproxy '*' --fail --config "$MYTERM_WORKSPACE_TOKEN_FILE" \
   "$MYTERM_WORKSPACE_URL/client.py" -o ./myterm-workspace.py
 python3 ./myterm-workspace.py ls
 python3 ./myterm-workspace.py get src/main.py ./main.py
@@ -72,7 +72,10 @@ python3 ./myterm-workspace.py put ./main.py src/main.py
 
 ## HTTP API
 
-所有请求使用 `Authorization: Bearer $MYTERM_WORKSPACE_TOKEN`。URL 为服务器回环地址；路径使用 UTF-8 URL 编码。
+初始化命令把凭证写入 `$MYTERM_WORKSPACE_TOKEN_FILE`（0600），所有请求通过
+`curl --config "$MYTERM_WORKSPACE_TOKEN_FILE"` 发送 `Authorization: Bearer ...`。
+旧版环境变量 `$MYTERM_WORKSPACE_TOKEN` 不再由初始化命令设置。URL 为服务器回环地址；
+路径使用 UTF-8 URL 编码。
 
 | 请求 | 用途 |
 | --- | --- |

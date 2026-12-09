@@ -346,7 +346,8 @@ pub struct Tab {
 /// What the find bar is looking for, and which match it is standing on.
 pub struct Find {
     pub needle: String,
-    /// Where every match was last found, newest first.
+    /// Where the most recent matches were found, newest first, capped by the
+    /// terminal's `MAX_SEARCH_HITS`.
     hits: Vec<crate::terminal::SearchHit>,
     /// Index into `hits`, or `None` before anything was searched for.
     current: Option<usize>,
@@ -444,6 +445,11 @@ impl Find {
             }
         }
         (self.hits.len(), self.current)
+    }
+
+    /// Whether the hit list stopped at the terminal's per-search cap.
+    fn hit_limit_reached(&self) -> bool {
+        self.hits.len() >= crate::terminal::MAX_SEARCH_HITS
     }
 
     /// Walk to the next (or previous) match, wrapping around.
@@ -4502,10 +4508,31 @@ impl App {
     }
 
     fn poll_prompts(&mut self) {
-        if self.pending.is_some() {
-            return;
+        if let Some(pending) = &self.pending {
+            // The engine stopped waiting for this answer (auth timeout or a
+            // cancelled connection). Keep the dialog from outliving it.
+            if pending.request.reply.is_closed() {
+                self.pending = None;
+            } else {
+                return;
+            }
         }
-        if let Ok(request) = self.prompts.try_recv() {
+        while self.pending.is_none() {
+            let Ok(request) = self.prompts.try_recv() else {
+                break;
+            };
+            // The engine may have given up between queueing the request and
+            // this frame; do not draw a dialog whose answer has nowhere to go.
+            if request.reply.is_closed() {
+                continue;
+            }
+            let mut request = request;
+            if let Some(displayed) = request.displayed.take() {
+                // The engine gave up between the closed check above and here.
+                if displayed.send(()).is_err() {
+                    continue;
+                }
+            }
             self.pending = Some(Pending {
                 request,
                 buffer: ChallengeBuffer::default(),
@@ -4513,6 +4540,7 @@ impl App {
             if let Some(ctx) = self.ctx.clone() {
                 ctx.request_repaint();
             }
+            break;
         }
     }
 
@@ -7278,7 +7306,11 @@ impl App {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(250));
                     let (total, current) = find.refresh(&mut emu.lock().unwrap());
+                    let capped = find.hit_limit_reached();
                     let label = match current {
+                        Some(index) if total > 0 && capped => {
+                            t!("{0} of {1}+", index + 1, total)
+                        }
                         Some(index) if total > 0 => t!("{0} of {1}", index + 1, total),
                         _ => t!("No matches").to_string(),
                     };
@@ -9865,6 +9897,31 @@ fn terminal_context_menu(response: &egui::Response, split: bool) -> Option<Termi
 
 #[cfg(test)]
 mod tests {
+    /// A connection that times out while its dialog is open must not leave the
+    /// dialog (and every later prompt behind it) on screen for ever.
+    #[test]
+    fn a_prompt_cancelled_by_the_engine_is_dropped() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        app.pending = Some(Pending {
+            request: Request {
+                challenge: Challenge::Password {
+                    host: "example.com".into(),
+                    username: "user".into(),
+                    port: 22,
+                    incorrect: false,
+                },
+                reply,
+                displayed: None,
+            },
+            buffer: ChallengeBuffer::default(),
+        });
+        app.poll_prompts();
+        assert!(app.pending.is_none(), "a cancelled prompt stayed on screen");
+    }
+
     #[cfg(windows)]
     #[test]
     fn jumpserver_handoff_adds_selected_tabs_and_restores_existing_window() {

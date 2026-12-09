@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ssh::client::{TermEvent, TermSink};
+use crate::ssh::client::{reserve_bytes, TermEvent, TermSink};
 use crate::ssh::local::{spawn_raw, RawPty};
 
 const SOCKET_NAME: &str = "mytermd.sock";
@@ -1209,10 +1209,10 @@ impl DaemonHandle {
             log::warn!("terminal input is too large for the daemon; dropping it");
             return;
         }
-        let pending = self.pending.fetch_add(len, Ordering::SeqCst);
-        if pending.saturating_add(len) > MAX_CLIENT_INPUT {
-            self.pending.fetch_sub(len, Ordering::SeqCst);
-            log::warn!("terminal input backlog is full; dropping input");
+        if let Err(queued) = reserve_bytes(&self.pending, len, MAX_CLIENT_INPUT) {
+            log::warn!(
+                "terminal input backlog is full ({queued} bytes queued); dropping {len} bytes"
+            );
             return;
         }
         if self.tx.send((CLIENT_INPUT, bytes)).is_err() {

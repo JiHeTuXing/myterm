@@ -882,10 +882,12 @@ impl Emulator {
 
     /// Find `needle` in the visible screen and scrollback, case-insensitively.
     ///
-    /// Returns every match as `(scrollback offset, (row, col), length)` where
-    /// the offset is how far back the screen has to be scrolled for that row to
-    /// be on it. Results are ordered newest first, which is how a search walks
-    /// upwards from the prompt.
+    /// Returns up to [`MAX_SEARCH_HITS`] matches as `(scrollback offset,
+    /// (row, col), length)` where the offset is how far back the screen has to
+    /// be scrolled for that row to be on it. Results are ordered newest first,
+    /// which is how a search walks upwards from the prompt; when a common
+    /// needle has more matches, the cap therefore keeps the ones nearest the
+    /// prompt rather than the oldest history.
     pub fn search(&mut self, needle: &str) -> Vec<SearchHit> {
         if needle.is_empty() {
             return Vec::new();
@@ -907,11 +909,21 @@ impl Emulator {
         // row can be counted twice: every physical line is visited once.
         let scan =
             |line: String, offset: usize, row: u16, absolute: usize, hits: &mut Vec<SearchHit>| {
-                if line.is_empty() {
+                if line.is_empty() || hits.len() >= MAX_SEARCH_HITS {
                     return;
                 }
                 let lowered = line.to_lowercase();
-                for (col, _) in lowered.match_indices(&needle) {
+                // Newest first inside a row too: the rightmost match is the
+                // one nearest the caret. A row is at most `cols` cells, so
+                // collecting its matches before pushing them is bounded.
+                let mut found: Vec<usize> = lowered
+                    .match_indices(&needle)
+                    .map(|(col, _)| col)
+                    .collect();
+                for col in found.drain(..).rev() {
+                    if hits.len() >= MAX_SEARCH_HITS {
+                        break;
+                    }
                     hits.push(SearchHit {
                         scrollback: offset,
                         absolute,
@@ -928,21 +940,27 @@ impl Emulator {
         // already more than a person walks through; the newest ones are the
         // ones being looked for.
         let max = depth.min(SEARCH_DEPTH);
-        // Deepest first, so the hits come out oldest first and get reversed
-        // below; the newest match is where the user's eye already is.
-        for offset in (1..=max).rev() {
+        // Newest first: the live screen from its bottom row upwards, then
+        // scrollback from the nearest row backwards. Stopping at the cap then
+        // keeps the matches nearest the prompt, not the oldest history.
+        self.parser.screen_mut().set_scrollback(0);
+        for row in (0..rows).rev() {
+            if hits.len() >= MAX_SEARCH_HITS {
+                break;
+            }
+            let line = self.row_text(row, cols);
+            scan(line, 0, row, depth + usize::from(row), &mut hits);
+        }
+        for offset in 1..=max {
+            if hits.len() >= MAX_SEARCH_HITS {
+                break;
+            }
             self.parser.screen_mut().set_scrollback(offset);
             let line = self.row_text(0, cols);
             scan(line, offset, 0, depth.saturating_sub(offset), &mut hits);
         }
-        self.parser.screen_mut().set_scrollback(0);
-        for row in 0..rows {
-            let line = self.row_text(row, cols);
-            scan(line, 0, row, depth + usize::from(row), &mut hits);
-        }
         // Leave the screen where the user had it.
         self.parser.screen_mut().set_scrollback(saved);
-        hits.reverse();
         hits
     }
 
@@ -1372,6 +1390,16 @@ pub struct TermState {
 /// are the ones a user is walking to, and a hit list longer than this is not
 /// something anyone reads.
 const SEARCH_DEPTH: usize = 2_000;
+
+/// How many matches a search reports.
+///
+/// `SEARCH_DEPTH` bounds the rows walked, not the matches found: a row is one
+/// line of text, and `match_indices` yields a hit for every occurrence in it,
+/// so a screen full of `0` searched for `0` produced `rows x cols` hits - tens
+/// of thousands of `SearchHit`s allocated on the UI thread per keystroke. The
+/// rows are still walked newest-first, so capping the total keeps the end a
+/// reader is actually looking at.
+pub const MAX_SEARCH_HITS: usize = 2_000;
 
 /// One line of an export, with a clock time in front of it when there is one.
 fn stamped_line(line: &str, at: Option<std::time::SystemTime>) -> String {
@@ -1803,6 +1831,57 @@ mod tests {
         );
         // The newest matches still come first, which is what a search is for.
         assert!(!hits.is_empty(), "the newest matches must still be found");
+    }
+
+    /// A row can hold many matches, and the row cap does not bound them.
+    ///
+    /// `SEARCH_DEPTH` limits how many rows are walked; `match_indices` yields a
+    /// hit for every occurrence inside each one. A screen of `0`s searched for
+    /// `0` therefore returned `rows x cols` hits - tens of thousands of
+    /// `SearchHit`s allocated on the UI thread for a single keystroke.
+    #[test]
+    fn a_row_full_of_matches_does_not_multiply_the_hit_list() {
+        // 40 rows x 100 columns of the searched character, far past the cap.
+        let mut emu = Emulator::new(40, 100, 5_000);
+        let line = "0".repeat(100);
+        for _ in 0..200 {
+            emu.feed(format!("{line}\r\n").as_bytes());
+        }
+        let hits = emu.search("0");
+        assert!(
+            hits.len() <= MAX_SEARCH_HITS,
+            "the search returned {} hits from a cap of {MAX_SEARCH_HITS}",
+            hits.len()
+        );
+        assert!(!hits.is_empty(), "the newest matches must still be found");
+        assert_eq!(
+            hits[0].scrollback, 0,
+            "the cap kept old scrollback instead of the current screen"
+        );
+    }
+
+    /// The cap must not cost the newest matches, which is what a search is for.
+    #[test]
+    fn a_capped_search_still_reports_the_newest_match() {
+        let mut emu = Emulator::new(4, 20, 5_000);
+        let mut lines = String::new();
+        for index in 0..5_000 {
+            lines.push_str(&format!("needle {index}\r\n"));
+        }
+        lines.push_str("needle NEWEST\r\n");
+        emu.feed(lines.as_bytes());
+        let hits = emu.search("needle");
+        assert!(hits.len() <= MAX_SEARCH_HITS, "the cap was not applied");
+        // The first hit must be on the live screen, not in the old history the
+        // cap walked first before this was fixed.
+        assert_eq!(
+            hits[0].scrollback, 0,
+            "the capped search returned old history instead of the newest screen"
+        );
+        assert_eq!(
+            hits[0].absolute,
+            hits.iter().map(|h| h.absolute).max().unwrap()
+        );
     }
 
     /// The export walks the scrollback and then the screen, so a session that
