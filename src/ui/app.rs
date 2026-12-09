@@ -225,8 +225,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        self.alive
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
         // A worker may have installed a backend after the tab's close loop
         // looked at this pane. Close whatever is here; the calls are
         // idempotent, so a backend the loop already closed is not signalled
@@ -1633,15 +1632,21 @@ impl App {
         const MAX_HIDDEN_CHUNKS: usize = 64;
         let active = self.active;
         let now = std::time::Instant::now();
+        let window_visible = self.lock.is_none()
+            && self
+                .ctx
+                .as_ref()
+                .is_none_or(|ctx| ctx.input(|input| input.viewport().visible().unwrap_or(true)));
         let pump_hidden = now.saturating_duration_since(self.last_hidden_pump)
             >= std::time::Duration::from_millis(100);
         let mut pumped_hidden = false;
         let mut wake = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
+                let visible = window_visible && index == active;
                 pane.visible
-                    .store(index == active, std::sync::atomic::Ordering::Relaxed);
-                if index != active {
+                    .store(visible, std::sync::atomic::Ordering::Relaxed);
+                if !visible {
                     if !pump_hidden {
                         continue;
                     }
@@ -1658,7 +1663,7 @@ impl App {
                     let Some(rx) = pane.term_rx.as_mut() else {
                         continue;
                     };
-                    let limit = if index == active {
+                    let limit = if visible {
                         MAX_CHUNKS_PER_PANE
                     } else {
                         MAX_HIDDEN_CHUNKS
@@ -1667,7 +1672,7 @@ impl App {
                         match rx.try_recv() {
                             Ok(TermEvent::ReplayData(bytes)) => {
                                 let mut emu = pane.emu.lock().unwrap();
-                                if index != active && visible_before.is_none() {
+                                if !visible && visible_before.is_none() {
                                     visible_before = Some(emu.visible_text());
                                 }
                                 emu.feed_replay(&bytes);
@@ -1676,7 +1681,7 @@ impl App {
                             }
                             Ok(TermEvent::Replay { data, truncated }) => {
                                 let mut emu = pane.emu.lock().unwrap();
-                                if index != active && visible_before.is_none() {
+                                if !visible && visible_before.is_none() {
                                     visible_before = Some(emu.visible_text());
                                 }
                                 if truncated {
@@ -1690,7 +1695,7 @@ impl App {
                             }
                             Ok(TermEvent::Data(bytes)) => {
                                 let mut emu = pane.emu.lock().unwrap();
-                                if index != active && visible_before.is_none() {
+                                if !visible && visible_before.is_none() {
                                     visible_before = Some(emu.visible_text());
                                 }
                                 let responses = emu.feed_untracked(&bytes);

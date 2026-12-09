@@ -1130,7 +1130,12 @@ pub fn socket_path() -> PathBuf {
         let dir = PathBuf::from(runtime).join("myterm");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let candidate = dir.join(SOCKET_NAME);
+        // Two long settings paths must not share one daemon just because they
+        // both fell back to the runtime directory.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        crate::config::store_dir().hash(&mut hasher);
+        let candidate = dir.join(format!("mytermd-{:016x}.sock", hasher.finish()));
         if candidate.as_os_str().len() < 100 {
             return candidate;
         }

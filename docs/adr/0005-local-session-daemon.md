@@ -19,7 +19,7 @@ Tauri：把本地 PTY 的所有权移到一个独立进程，就能得到同样�
 
 同一个可执行文件增加隐藏模式 `--mytermd`。UI 在第一次打开本地终端时自动启动它，
 通过 `store_dir()/mytermd.sock`（0600）连接；配置路径过长时改用
-`XDG_RUNTIME_DIR/myterm/mytermd.sock`，没有私有短路径则不启用 daemon。
+`XDG_RUNTIME_DIR/myterm/mytermd-<hash>.sock`（按配置目录区分），没有私有短路径则不启用 daemon。
 
 - 守护进程拥有本地 PTY 的 master fd、子进程和输出历史；
 - UI 只持有 attach 连接、输入 channel 和终端模拟器；
