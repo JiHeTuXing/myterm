@@ -24,10 +24,10 @@ use crate::ssh::client::{TermEvent, TermSink};
 use crate::ssh::local::{spawn_raw, RawPty};
 
 const SOCKET_NAME: &str = "mytermd.sock";
-const MAX_FRAME: usize = 8 * 1024 * 1024;
-/// Input chunks stay smaller than a frame: a paste at the UI's 8 MiB limit
-/// must not be lost because bracketed-paste markers push it over the limit.
-const MAX_INPUT_FRAME: usize = 256 * 1024;
+const MAX_FRAME: usize = 9 * 1024 * 1024;
+/// Client-side input waiting to be written. Mirrors the daemon budget so a
+/// stopped daemon cannot grow the UI process without bound.
+const MAX_CLIENT_INPUT: usize = 16 * 1024 * 1024;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
 /// Input waiting for a shell that is not reading. A single paste can be
 /// several megabytes, so this is a byte budget, not just a message count.
@@ -70,18 +70,6 @@ fn write_frame(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<
     writer.write_all(&head)?;
     writer.write_all(payload)?;
     writer.flush()
-}
-
-/// Write one input event, splitting an oversized paste into frames the daemon
-/// can read. The pty still receives the same bytes in the same order.
-fn write_client_input(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_INPUT_FRAME {
-        payload
-            .chunks(MAX_INPUT_FRAME)
-            .try_for_each(|chunk| write_frame(writer, CLIENT_INPUT, chunk))
-    } else {
-        write_frame(writer, CLIENT_INPUT, payload)
-    }
 }
 
 fn read_frame(reader: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
@@ -149,10 +137,10 @@ struct Session {
     /// Input and resize requests. A separate thread owns the pty's write side:
     /// a shell that stops reading must not also block the control connection,
     /// or the UI could never close it.
-    input: mpsc::SyncSender<SessionInput>,
+    input: Mutex<Option<mpsc::SyncSender<SessionInput>>>,
     /// Resize has its own thread: a paste being written must not delay a
     /// SIGWINCH, and a full input queue must not drop the new size.
-    resize: mpsc::Sender<(u16, u16)>,
+    resize: Mutex<Option<mpsc::Sender<(u16, u16)>>>,
     input_bytes: Arc<AtomicUsize>,
     pid: AtomicI32,
     stop: AtomicBool,
@@ -200,8 +188,8 @@ impl Session {
             return Err(error);
         }
         let session = Arc::new(Self {
-            input,
-            resize,
+            input: Mutex::new(Some(input)),
+            resize: Mutex::new(Some(resize)),
             input_bytes,
             pid: AtomicI32::new(pid),
             stop: AtomicBool::new(false),
@@ -240,6 +228,15 @@ impl Session {
 
     fn is_dead(&self) -> bool {
         self.state.lock().unwrap().dead
+    }
+
+    /// Give a reattaching client the normal detach grace again. It is called
+    /// as soon as the id is known, before the subscriber is registered.
+    fn touch_detached(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.dead {
+            state.detached_at = Some(Instant::now());
+        }
     }
 
     fn subscribe(
@@ -287,7 +284,10 @@ impl Session {
         if self.pid.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if self.resize.send((rows, cols)).is_err() {
+        let Some(resize) = self.resize.lock().unwrap().clone() else {
+            return;
+        };
+        if resize.send((rows, cols)).is_err() {
             log::debug!("session resize channel is closed");
         }
     }
@@ -302,11 +302,11 @@ impl Session {
             log::warn!("session input budget is full; dropping input");
             return;
         }
-        if self
-            .input
-            .try_send(SessionInput::Data(bytes.to_vec()))
-            .is_err()
-        {
+        let Some(input) = self.input.lock().unwrap().clone() else {
+            self.input_bytes.fetch_sub(bytes.len(), Ordering::SeqCst);
+            return;
+        };
+        if input.try_send(SessionInput::Data(bytes.to_vec())).is_err() {
             self.input_bytes.fetch_sub(bytes.len(), Ordering::SeqCst);
             log::warn!("session input queue is full; dropping input");
         }
@@ -353,6 +353,10 @@ impl Session {
     }
 
     fn mark_exited(&self, exit: Option<u32>) {
+        // Dropping the senders ends the input and resize threads after the
+        // shell is gone, instead of retaining them while the view stays open.
+        self.input.lock().unwrap().take();
+        self.resize.lock().unwrap().take();
         let mut state = self.state.lock().unwrap();
         if state.dead {
             return;
@@ -544,6 +548,9 @@ fn reap(pid: libc::pid_t, wait: Duration) -> Option<Option<u32>> {
 struct Shared {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     clients: Arc<AtomicUsize>,
+    /// Clients that have connected and are reading their Attach frame. The
+    /// reaper must not remove a detached session while one is about to use it.
+    pending: Arc<AtomicUsize>,
 }
 
 pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>) -> io::Result<()> {
@@ -552,6 +559,7 @@ pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>)
     let shared = Arc::new(Shared {
         sessions: Mutex::new(HashMap::new()),
         clients: Arc::new(AtomicUsize::new(0)),
+        pending: Arc::new(AtomicUsize::new(0)),
     });
     let mut idle_since = Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -569,7 +577,7 @@ pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>)
                     .spawn(move || handle_client(stream, shared))?;
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                reap_sessions(&shared.sessions);
+                reap_sessions(&shared.sessions, &shared.pending);
                 let empty = shared.sessions.lock().unwrap().is_empty();
                 if empty && shared.clients.load(Ordering::SeqCst) == 0 {
                     if idle_exit.is_some_and(|limit| idle_since.elapsed() >= limit) {
@@ -594,6 +602,20 @@ pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>)
     Ok(())
 }
 
+fn bind_once(path: &Path) -> io::Result<UnixListener> {
+    // `bind` creates the socket with `0777 & ~umask`; a permissive window
+    // before the explicit chmod would let another user connect. Use a private
+    // umask for the creation itself.
+    // SAFETY: umask has no preconditions; the previous value is restored
+    // immediately after bind returns.
+    let old = unsafe { libc::umask(0o177) };
+    let result = UnixListener::bind(path);
+    unsafe {
+        libc::umask(old);
+    }
+    result
+}
+
 fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         // Do not change the config directory's mode; the socket itself is
@@ -601,7 +623,7 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
         std::fs::create_dir_all(parent)?;
     }
     for attempt in 0..3 {
-        match UnixListener::bind(path) {
+        match bind_once(path) {
             Ok(listener) => {
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
                 return Ok(listener);
@@ -641,8 +663,11 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
     Err(io::Error::other("could not bind the session daemon socket"))
 }
 
-fn reap_sessions(sessions: &Mutex<HashMap<String, Arc<Session>>>) {
+fn reap_sessions(sessions: &Mutex<HashMap<String, Arc<Session>>>, pending: &AtomicUsize) {
     let mut map = sessions.lock().unwrap();
+    if pending.load(Ordering::SeqCst) != 0 {
+        return;
+    }
     let mut remove = Vec::new();
     for (id, session) in map.iter() {
         if let Some((dead, idle)) = session.idle_for() {
@@ -650,6 +675,9 @@ fn reap_sessions(sessions: &Mutex<HashMap<String, Arc<Session>>>) {
                 remove.push(id.clone());
             }
         }
+    }
+    if pending.load(Ordering::SeqCst) != 0 {
+        return;
     }
     for id in remove {
         if let Some(session) = map.remove(&id) {
@@ -677,6 +705,22 @@ impl Drop for ClientGuard {
     }
 }
 
+/// Covers the gap between accepting a client and registering its subscriber.
+struct PendingGuard(Arc<AtomicUsize>);
+
+impl PendingGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Removes a subscriber on every return path, including a failed replay write.
 /// Without it an early error left a dead sender in the session and the reaper
 /// could never treat the session as detached.
@@ -692,6 +736,7 @@ impl Drop for Subscription<'_> {
 }
 
 fn handle_client_inner(stream: UnixStream, shared: &Shared) -> io::Result<()> {
+    let pending = PendingGuard::new(shared.pending.clone());
     stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;
     let mut reader = stream.try_clone()?;
     let (kind, payload) = read_frame(&mut reader)?;
@@ -720,6 +765,7 @@ fn handle_client_inner(stream: UnixStream, shared: &Shared) -> io::Result<()> {
 
     let shutdown = Arc::new(stream.try_clone()?);
     let (token, replay, truncated, rx) = session.subscribe(shutdown);
+    drop(pending);
     let _subscription = Subscription {
         session: &session,
         token,
@@ -803,6 +849,7 @@ fn get_or_create(
     let mut map = sessions.lock().unwrap();
     if let Some(session) = map.get(id) {
         if !session.is_dead() {
+            session.touch_detached();
             return Ok((session.clone(), false));
         }
         map.remove(id);
@@ -811,6 +858,7 @@ fn get_or_create(
         return Err(io::Error::other("too many local sessions"));
     }
     let session = Session::spawn(id, shell, cols, rows)?;
+    session.touch_detached();
     map.insert(id.to_string(), session.clone());
     Ok((session, true))
 }
@@ -839,22 +887,37 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     (rc == 0).then_some(credentials.uid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: the descriptor is valid and both out-pointers are writable.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+    // No portable peer-credential API. Refusing the daemon is safer than
+    // trusting every local user that can reach the socket.
     None
 }
 
 fn same_user(stream: &UnixStream) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        peer_uid(stream) == Some(unsafe { libc::geteuid() })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // No portable SO_PEERCRED here; the 0600 socket is the boundary.
-        let _ = peer_uid(stream);
-        true
-    }
+    peer_uid(stream) == Some(unsafe { libc::geteuid() })
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +927,8 @@ fn same_user(stream: &UnixStream) -> bool {
 /// One view's connection to a daemon-owned session.
 pub struct DaemonHandle {
     tx: mpsc::Sender<(u8, Vec<u8>)>,
+    /// Bytes accepted by `send` but not yet written to the socket.
+    pending: Arc<AtomicUsize>,
     created: bool,
     closed: AtomicBool,
 }
@@ -941,17 +1006,21 @@ impl DaemonHandle {
         }
 
         let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let thread_pending = pending.clone();
         let mut write_stream = stream.try_clone()?;
         std::thread::Builder::new()
             .name("mytermd-input".into())
             .spawn(move || {
                 for (kind, payload) in rx {
                     let closing = kind == CLIENT_CLOSE || kind == CLIENT_DETACH;
-                    let result = if kind == CLIENT_INPUT {
-                        write_client_input(&mut write_stream, &payload)
+                    let charged = if kind == CLIENT_INPUT {
+                        payload.len()
                     } else {
-                        write_frame(&mut write_stream, kind, &payload)
+                        0
                     };
+                    let result = write_frame(&mut write_stream, kind, &payload);
+                    thread_pending.fetch_sub(charged, Ordering::SeqCst);
                     if let Err(err) = result {
                         log::debug!("daemon input write failed: {err}");
                         // Wake the reader blocked on the same socket.
@@ -1006,6 +1075,7 @@ impl DaemonHandle {
             })?;
         Ok(Self {
             tx,
+            pending,
             created,
             closed: AtomicBool::new(false),
         })
@@ -1017,7 +1087,23 @@ impl DaemonHandle {
     }
 
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.tx.send((CLIENT_INPUT, bytes));
+        if bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len();
+        if len > MAX_FRAME {
+            log::warn!("terminal input is too large for the daemon; dropping it");
+            return;
+        }
+        let pending = self.pending.fetch_add(len, Ordering::SeqCst);
+        if pending.saturating_add(len) > MAX_CLIENT_INPUT {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+            log::warn!("terminal input backlog is full; dropping input");
+            return;
+        }
+        if self.tx.send((CLIENT_INPUT, bytes)).is_err() {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+        }
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
@@ -1254,19 +1340,14 @@ mod tests {
     }
 
     #[test]
-    fn a_large_paste_is_split_into_readable_frames() {
-        let data = vec![b'x'; MAX_INPUT_FRAME * 2 + 17];
+    fn an_eight_mib_paste_fits_in_one_frame() {
+        let data = vec![b'x'; 8 * 1024 * 1024 + 12];
+        assert!(data.len() <= MAX_FRAME);
         let mut wire = Vec::new();
-        write_client_input(&mut wire, &data).unwrap();
-        let mut cursor = std::io::Cursor::new(wire);
-        let mut back = Vec::new();
-        while (cursor.position() as usize) < cursor.get_ref().len() {
-            let (kind, payload) = read_frame(&mut cursor).unwrap();
-            assert_eq!(kind, CLIENT_INPUT);
-            assert!(payload.len() <= MAX_INPUT_FRAME);
-            back.extend_from_slice(&payload);
-        }
-        assert_eq!(back, data);
+        write_frame(&mut wire, CLIENT_INPUT, &data).unwrap();
+        let (kind, back) = read_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(kind, CLIENT_INPUT);
+        assert_eq!(back.len(), data.len());
     }
 
     #[test]

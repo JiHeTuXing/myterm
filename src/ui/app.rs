@@ -107,6 +107,11 @@ pub struct Pane {
     /// Generation of the backend currently in the slot. A newer worker may
     /// replace an older one; an older worker may not replace a newer one.
     backend_token: Arc<std::sync::atomic::AtomicU64>,
+    /// A daemon session created for this view still owes its startup script.
+    /// If the first attach is replaced while it is still cold-starting, the
+    /// next worker must send it instead of assuming `created == false` means
+    /// the script already ran.
+    startup_script_owed: Arc<std::sync::atomic::AtomicBool>,
     pub emu: Arc<Mutex<Emulator>>,
     pub backend: Arc<Mutex<Option<Backend>>>,
     pub status: Arc<Mutex<Status>>,
@@ -177,6 +182,9 @@ impl Pane {
             alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             backend_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            startup_script_owed: Arc::new(std::sync::atomic::AtomicBool::new(
+                !session.startup_script.trim().is_empty(),
+            )),
             emu: Arc::new(Mutex::new(emu)),
             backend: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(Status::Connecting)),
@@ -700,6 +708,7 @@ struct PaneHandles {
     alive: Arc<std::sync::atomic::AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     backend_token: Arc<std::sync::atomic::AtomicU64>,
+    startup_script_owed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PaneHandles {
@@ -746,7 +755,20 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
         abandon_backend(old);
     }
     if !handles.is_current(token) {
-        // Pane Drop owns the slot now; do not touch a newer backend.
+        // If this backend is still ours, take it back and leave the pane in a
+        // reconnectable state. A newer backend (token changed) is left alone.
+        let mut slot = handles.backend.lock().unwrap();
+        if handles
+            .backend_token
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == token
+        {
+            if let Some(backend) = slot.take() {
+                drop(slot);
+                abandon_backend(backend);
+                *handles.status.lock().unwrap() = Status::Idle;
+            }
+        }
         return false;
     }
     *handles.status.lock().unwrap() = Status::Running;
@@ -780,6 +802,9 @@ fn start_direct_local(
             if let Some(script) = script {
                 handle.send(format!("{script}\r").into_bytes());
             }
+            handles
+                .startup_script_owed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = install_local_backend(handles, token, Backend::Local(handle));
         }
         Err(err) => {
@@ -1491,6 +1516,7 @@ impl App {
             alive: view.alive.clone(),
             generation: view.generation.clone(),
             backend_token: view.backend_token.clone(),
+            startup_script_owed: view.startup_script_owed.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
         let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
@@ -1709,6 +1735,13 @@ impl App {
                             }
                             Ok(TermEvent::Closed { exit }) => {
                                 *pane.status.lock().unwrap() = Status::Closed(exit);
+                                // A shell that has exited has no backend left
+                                // to drive. Taking it here releases the daemon
+                                // handler, pty fds and connection instead of
+                                // retaining them until the tab is closed.
+                                if let Some(backend) = pane.backend.lock().unwrap().take() {
+                                    backend.close();
+                                }
                                 wake = true;
                                 finished = true;
                                 break;
@@ -1810,6 +1843,7 @@ impl App {
             alive: view.alive.clone(),
             generation: view.generation.clone(),
             backend_token: view.backend_token.clone(),
+            startup_script_owed: view.startup_script_owed.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
         *handles.status.lock().unwrap() = Status::Connecting;
@@ -1843,7 +1877,10 @@ impl App {
                                 handle.detach();
                                 return;
                             }
-                            if handle.created() {
+                            let owed = thread_handles
+                                .startup_script_owed
+                                .swap(false, std::sync::atomic::Ordering::SeqCst);
+                            if handle.created() || owed {
                                 if let Some(script) = &thread_script {
                                     handle.send(format!("{script}\r").into_bytes());
                                 }
@@ -1859,6 +1896,13 @@ impl App {
                                 return;
                             }
                             log::warn!("session daemon unavailable ({err}); using a direct pty");
+                            // The failed attach may already have queued a
+                            // replay (and replay chunks). Clear it before the
+                            // direct shell paints its own screen.
+                            let _ = thread_sink.blocking_send(TermEvent::Replay {
+                                data: Vec::new(),
+                                truncated: false,
+                            });
                             start_direct_local(
                                 &thread_shell,
                                 cols,
@@ -2387,6 +2431,7 @@ impl App {
                     alive: pane.alive.clone(),
                     generation: pane.generation.clone(),
                     backend_token: pane.backend_token.clone(),
+                    startup_script_owed: pane.startup_script_owed.clone(),
                 },
                 sink,
             )
@@ -10795,6 +10840,7 @@ mod tests {
             alive: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(2)),
             backend_token: Arc::new(AtomicU64::new(0)),
+            startup_script_owed: Arc::new(AtomicBool::new(false)),
         };
         assert!(!install_local_backend(&handles, 1, Backend::Ssh(handle)));
         assert!(handles.backend.lock().unwrap().is_none());
@@ -10846,6 +10892,38 @@ mod tests {
                 .contains("hidden-marker"),
             "the background timer never drained the hidden pane"
         );
+    }
+
+    /// Once a local shell exits, the pane must release its backend, not keep
+    /// the pty/fds and reader threads alive until the tab is closed.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_local_shell_releases_its_backend() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Local);
+        session.name = "local".into();
+        session.local_shell = "/bin/sh".into();
+        app.launch(session);
+        {
+            let backend = app.tabs[0].panes[0].backend.lock().unwrap();
+            backend
+                .as_ref()
+                .expect("local backend")
+                .send(b"exit\n".to_vec());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            app.pump_term_output();
+            let closed = matches!(
+                *app.tabs[0].panes[0].status.lock().unwrap(),
+                Status::Closed(_)
+            );
+            if closed && app.tabs[0].panes[0].backend.lock().unwrap().is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the exited shell kept its backend");
     }
 
     /// A local bookmark opens a real shell, and what is typed reaches it.

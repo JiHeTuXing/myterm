@@ -60,7 +60,8 @@ JSON/base64。
 | 同时存在的会话 | 32 |
 | 每订阅者待写队列 | 64 帧，满则暂停读取 PTY，向 shell 施加背压 |
 | 每会话待写 PTY 输入 | 16 MiB |
-| 输入/输出单帧 | 8 MiB |
+| UI 待写 daemon 输入 | 16 MiB |
+| 输入/输出单帧 | 9 MiB（含 8 MiB 粘贴的 bracketed 标记余量） |
 | UI 输出 channel | 256 帧（沿用现有 `TermSink`） |
 
 ### 生命周期
@@ -112,7 +113,7 @@ UI 启动本地 pane
 | 测试 | 覆盖 |
 | --- | --- |
 | `tests/local_daemon.rs` | attach、输入、输出、DETACH、重连回放、shell 退出、慢视图背压 |
-| `src/daemon.rs` unit tests | 帧编解码、attach 参数、非法 id、大粘贴分帧、长路径回退 |
+| `src/daemon.rs` unit tests | 帧编解码、attach 参数、非法 id、单帧大粘贴余量、长路径回退 |
 | `src/ui/app.rs::a_hidden_pane_does_not_run_on_every_frame` | 隐藏 pane 10 Hz 降频 |
 | 手工 Xvfb 脚本 | 启动本地 tab、`export` 变量、`kill -9` UI、重启后变量仍在 |
 | 现有 `x11-ime` / `x11-roundtrips` | daemon 改动不改变 X11 输入路径；脚本设置 `MYTERM_DISABLE_DAEMON=1`，避免测试留下后台进程 |
@@ -128,6 +129,8 @@ UI 启动本地 pane
   重启后，新建会话仍使用 daemon 的旧环境。
 - 配置目录路径过长时，socket 放到 `XDG_RUNTIME_DIR/myterm`；没有可用的私有短路径时
   不启用 daemon，而不会退回到可预测的 `/tmp` 名称。
+- 子进程退出与 `waitpid` 成功之间有一个极短的 pid 复用窗口；`close` 可能向刚被回收
+  的 pid 发信号。Linux `pidfd` 能彻底消除它，但 Kylin V10 的 4.19 内核没有该接口。
 - daemon 退出后，`mytermd.log` 可能保留诊断信息；不包含终端输入输出历史。
 - 真实 UKUI/讯飞/长期运行仍需现场验证；Xvfb 只能证明进程与协议行为。
 
