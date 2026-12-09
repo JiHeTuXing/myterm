@@ -64,4 +64,17 @@ impl Backend {
             Backend::Daemon(handle) => handle.close(),
         }
     }
+
+    /// Close, waiting briefly for a daemon CLOSE frame to reach the socket.
+    /// Other backends have no frame that a process exit could lose.
+    pub fn close_and_wait(&self, timeout: std::time::Duration) {
+        #[cfg(unix)]
+        if let Backend::Daemon(handle) = self {
+            handle.close_and_wait(timeout);
+            return;
+        }
+        #[cfg(not(unix))]
+        let _ = timeout;
+        self.close();
+    }
 }

@@ -761,7 +761,7 @@ fn send_in_chunks(bytes: Vec<u8>, mut send: impl FnMut(Vec<u8>)) {
 }
 
 /// Install a backend only if the pane still owns this start generation.
-fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) -> bool {
+fn install_backend(handles: &PaneHandles, token: u64, backend: Backend) -> bool {
     // The Pane's Drop takes the same lock, so either this store wins and Drop
     // closes it, or Drop wins and this sees `alive == false`. The backend
     // token keeps a stale worker from taking back a newer worker's backend.
@@ -823,7 +823,8 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
             if let Some(backend) = slot.take() {
                 drop(slot);
                 abandon_backend(backend);
-                *handles.status.lock().unwrap() = Status::Idle;
+                // The newer generation owns the status. Writing Idle here
+                // could hide its Connecting or Failed state.
             }
         }
         return false;
@@ -861,7 +862,7 @@ fn start_direct_local(
             handles
                 .startup_script_owed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            let _ = install_local_backend(handles, token, Backend::Local(handle));
+            let _ = install_backend(handles, token, Backend::Local(handle));
         }
         Err(err) => {
             if handles.is_current(token) {
@@ -1584,6 +1585,10 @@ impl App {
             backend_token: view.backend_token.clone(),
             startup_script_owed: view.startup_script_owed.clone(),
         };
+        let token = view
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1);
         let Some(ctx) = self.ctx.clone() else { return };
         let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
         view.term_rx = Some(term_rx);
@@ -1591,7 +1596,6 @@ impl App {
         match conn {
             Some(conn) => {
                 view.wants_shell = false;
-                *handles.status.lock().unwrap() = Status::Running;
                 let runtime = self.runtime.clone();
                 runtime.spawn(async move {
                     let command = non_empty(&session.startup_command);
@@ -1603,23 +1607,16 @@ impl App {
                             if let Some(script) = non_empty(&session.startup_script) {
                                 let _ = handle.send(format!("{script}\r").into_bytes());
                             }
-                            // Hold the backend slot while taking the buffer:
-                            // input typed now sees `None` and appends under
-                            // the same lock, so it cannot fall between the
-                            // flush and the store.
-                            let mut slot = handles.backend.lock().unwrap();
-                            if !handles.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                                drop(slot);
-                                handle.close();
-                                return;
-                            }
-                            send_in_chunks(take_pending_input(&handles), |chunk| {
-                                let _ = handle.send(chunk);
-                            });
-                            *slot = Some(Backend::Ssh(handle));
+                            // The same generation gate as a local attach:
+                            // a reconnect that started while this channel was
+                            // opening owns the pane now.
+                            let _ = install_backend(&handles, token, Backend::Ssh(handle));
                         }
                         Err(err) => {
-                            *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                            if handles.is_current(token) {
+                                *handles.status.lock().unwrap() =
+                                    Status::Failed(format!("{err:#}"));
+                            }
                         }
                     }
                     ctx.request_repaint();
@@ -1908,6 +1905,9 @@ impl App {
         if view.backend.lock().unwrap().is_some() {
             return;
         }
+        // A local restart sets Connecting before calling us, so the `is_live`
+        // check in `start_pane` cannot catch keys typed into the dead shell.
+        view.pending_input.lock().unwrap().clear();
         let shell = tab.session.local_shell.clone();
         let (cols, rows) = (tab.session.cols, tab.session.rows);
         let script = crate::ui::app::non_empty(&tab.session.startup_script);
@@ -1966,11 +1966,8 @@ impl App {
                                     handle.send(format!("{script}\r").into_bytes());
                                 }
                             }
-                            let _ = install_local_backend(
-                                &thread_handles,
-                                token,
-                                Backend::Daemon(handle),
-                            );
+                            let _ =
+                                install_backend(&thread_handles, token, Backend::Daemon(handle));
                         }
                         Err(err) => {
                             if !thread_handles.is_current(token) {
@@ -2505,6 +2502,10 @@ impl App {
             pane.wants_shell = false;
             let (sink, rx) = Self::term_sink(&ctx, pane.visible.clone());
             pane.term_rx = Some(rx);
+            let token = pane
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
             (
                 PaneHandles {
                     backend: pane.backend.clone(),
@@ -2516,6 +2517,7 @@ impl App {
                     startup_script_owed: pane.startup_script_owed.clone(),
                 },
                 sink,
+                token,
             )
         });
         let runtime = self.runtime.clone();
@@ -2528,7 +2530,11 @@ impl App {
                 Ok(conn) => conn,
                 Err(err) => {
                     let message = format!("{err:#}");
-                    if let Some((pane, _)) = &first {
+                    if let Some((pane, _, token)) = &first {
+                        if !pane.is_current(*token) {
+                            ctx.request_repaint();
+                            return;
+                        }
                         *pane.status.lock().unwrap() = Status::Failed(message.clone());
                     }
                     *error_slot.lock().unwrap() = Some(message);
@@ -2536,6 +2542,15 @@ impl App {
                     return;
                 }
             };
+            // A restart may have replaced this attempt while the handshake was
+            // in flight. Do not publish an old transport over the new tab.
+            if let Some((pane, _, token)) = &first {
+                if !pane.is_current(*token) {
+                    conn.close().await;
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             // Publish the authenticated SSH connection before setting up the
             // optional workspace. Workspace forwarding may be unavailable or
             // slow, but must never make the SSH session look disconnected.
@@ -2574,14 +2589,17 @@ impl App {
                 // never connected: no live dot, no close confirmation, and
                 // `poll_connections` could not notice the transport dying
                 // because it only ever demotes a `Running` tab.
-                if let Some((pane, _)) = &first {
-                    *pane.status.lock().unwrap() = Status::Running;
+                if let Some((pane, _, token)) = &first {
+                    if pane.is_current(*token) {
+                        *pane.status.lock().unwrap() = Status::Running;
+                    }
                 }
                 ctx.request_repaint();
                 return;
             }
-            let Some((pane, sink)) = first else { return };
-            *pane.status.lock().unwrap() = Status::Running;
+            let Some((pane, sink, token)) = first else {
+                return;
+            };
             let command = non_empty(&session.startup_command);
             match conn
                 .shell(session.cols, session.rows, &session.term, command, sink)
@@ -2591,22 +2609,15 @@ impl App {
                     if let Some(script) = non_empty(&session.startup_script) {
                         let _ = handle.send(format!("{script}\r").into_bytes());
                     }
-                    // Same lock order as `send`: backend first, then the
-                    // buffer, so a keystroke cannot land between the flush
-                    // and the store.
-                    let mut slot = pane.backend.lock().unwrap();
-                    if !pane.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                        drop(slot);
-                        handle.close();
-                        return;
-                    }
-                    send_in_chunks(take_pending_input(&pane), |chunk| {
-                        let _ = handle.send(chunk);
-                    });
-                    *slot = Some(Backend::Ssh(handle));
+                    // Install through the same generation gate the local
+                    // attach uses: a reconnect started during the handshake
+                    // owns the pane and this channel must close instead.
+                    let _ = install_backend(&pane, token, Backend::Ssh(handle));
                 }
                 Err(err) => {
-                    *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                    if pane.is_current(token) {
+                        *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                    }
                 }
             }
             ctx.request_repaint();
@@ -4129,7 +4140,9 @@ impl eframe::App for App {
         for tab in &self.tabs {
             for pane in &tab.panes {
                 if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
-                    backend.close();
+                    // A daemon CLOSE must be on the socket before the process
+                    // exits, or the daemon sees EOF and keeps the shell alive.
+                    backend.close_and_wait(std::time::Duration::from_millis(100));
                 }
             }
         }
@@ -5080,14 +5093,15 @@ impl App {
         // keeps it from racing the Close sent to the old daemon session.
         let local = tab.session.protocol == Protocol::Local;
         for pane in &mut tab.panes {
-            if local {
-                // Invalidate any attach worker still running for this pane.
-                pane.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // Dropping the old receiver makes that worker's replay write
-                // fail instead of leaving it with a sink nobody reads.
-                pane.term_rx = None;
-            }
+            // Invalidate any attach/shell worker still running for this pane,
+            // local or SSH. Dropping the old receiver also makes a stale
+            // replay write fail instead of leaving it with a sink nobody reads.
+            pane.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            pane.term_rx = None;
+            // Keys typed into the shell that is going away must not reach the
+            // replacement. The new attach buffers its own input from here on.
+            pane.pending_input.lock().unwrap().clear();
             let had_backend = if let Some(backend) = pane.backend.lock().unwrap().take() {
                 backend.close();
                 true
@@ -10938,7 +10952,7 @@ mod tests {
             backend_token: Arc::new(AtomicU64::new(0)),
             startup_script_owed: Arc::new(AtomicBool::new(false)),
         };
-        assert!(!install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(!install_backend(&handles, 1, Backend::Ssh(handle)));
         assert!(handles.backend.lock().unwrap().is_none());
         assert!(matches!(
             *handles.status.lock().unwrap(),
@@ -10962,7 +10976,7 @@ mod tests {
             backend_token: Arc::new(AtomicU64::new(0)),
             startup_script_owed: Arc::new(AtomicBool::new(false)),
         };
-        assert!(install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(install_backend(&handles, 1, Backend::Ssh(handle)));
         assert!(matches!(
             rx.try_recv(),
             Ok(crate::ssh::client::TermInput::Data(bytes)) if bytes == b"early keys"
@@ -10987,7 +11001,7 @@ mod tests {
             backend_token: Arc::new(AtomicU64::new(0)),
             startup_script_owed: Arc::new(AtomicBool::new(false)),
         };
-        assert!(install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(install_backend(&handles, 1, Backend::Ssh(handle)));
         let mut total = 0;
         let mut chunks = 0;
         while let Ok(crate::ssh::client::TermInput::Data(bytes)) = rx.try_recv() {
@@ -11015,7 +11029,7 @@ mod tests {
             backend_token: Arc::new(AtomicU64::new(0)),
             startup_script_owed: Arc::new(AtomicBool::new(false)),
         };
-        assert!(!install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(!install_backend(&handles, 1, Backend::Ssh(handle)));
         assert!(handles.backend.lock().unwrap().is_none());
         assert!(matches!(
             *handles.status.lock().unwrap(),

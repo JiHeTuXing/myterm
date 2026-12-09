@@ -17,7 +17,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ssh::client::{TermEvent, TermSink};
@@ -567,6 +567,9 @@ struct Shared {
     /// Clients that have connected and are reading their Attach frame. The
     /// reaper must not remove a detached session while one is about to use it.
     pending: Arc<AtomicUsize>,
+    /// The same attaches, keyed by session id. A close request for one id
+    /// must not be vetoed by an attach to a different session.
+    pending_ids: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>) -> io::Result<()> {
@@ -576,6 +579,7 @@ pub fn serve_at(path: &Path, stop: Arc<AtomicBool>, idle_exit: Option<Duration>)
         sessions: Mutex::new(HashMap::new()),
         clients: Arc::new(AtomicUsize::new(0)),
         pending: Arc::new(AtomicUsize::new(0)),
+        pending_ids: Arc::new(Mutex::new(HashMap::new())),
     });
     let mut idle_since = Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -710,12 +714,12 @@ fn reap_sessions(sessions: &Mutex<HashMap<String, Arc<Session>>>, pending: &Atom
 /// after the map removal creates a fresh session instead of inheriting this
 /// one, so closing the shell here cannot strand it.
 fn discard_session(shared: &Shared, id: &str, session: &Arc<Session>, token: u64) {
-    if shared.pending.load(Ordering::SeqCst) != 0 {
+    if pending_for(shared, id) != 0 {
         session.unsubscribe(token);
         return;
     }
     let mut map = shared.sessions.lock().unwrap();
-    if shared.pending.load(Ordering::SeqCst) != 0 {
+    if pending_for(shared, id) != 0 {
         drop(map);
         session.unsubscribe(token);
         return;
@@ -753,19 +757,53 @@ impl Drop for ClientGuard {
 }
 
 /// Covers the gap between accepting a client and registering its subscriber.
-struct PendingGuard(Arc<AtomicUsize>);
+/// The total pauses the reaper; the per-id count also stops a `CLOSE_UNUSED`
+/// for that id from racing a client that is about to attach to it.
+struct PendingGuard {
+    total: Arc<AtomicUsize>,
+    ids: Arc<Mutex<HashMap<String, usize>>>,
+    id: Option<String>,
+}
 
 impl PendingGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
+    fn new(shared: &Shared) -> Self {
+        shared.pending.fetch_add(1, Ordering::SeqCst);
+        Self {
+            total: shared.pending.clone(),
+            ids: shared.pending_ids.clone(),
+            id: None,
+        }
+    }
+
+    fn set_id(&mut self, id: &str) {
+        *self.ids.lock().unwrap().entry(id.to_string()).or_default() += 1;
+        self.id = Some(id.to_string());
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.total.fetch_sub(1, Ordering::SeqCst);
+        if let Some(id) = &self.id {
+            let mut ids = self.ids.lock().unwrap();
+            if let Some(count) = ids.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    ids.remove(id);
+                }
+            }
+        }
     }
+}
+
+fn pending_for(shared: &Shared, id: &str) -> usize {
+    shared
+        .pending_ids
+        .lock()
+        .unwrap()
+        .get(id)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Removes a subscriber on every return path, including a failed replay write.
@@ -783,7 +821,7 @@ impl Drop for Subscription<'_> {
 }
 
 fn handle_client_inner(stream: UnixStream, shared: &Shared) -> io::Result<()> {
-    let pending = PendingGuard::new(shared.pending.clone());
+    let mut pending = PendingGuard::new(shared);
     stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;
     let mut reader = stream.try_clone()?;
     let (kind, payload) = read_frame(&mut reader)?;
@@ -791,6 +829,7 @@ fn handle_client_inner(stream: UnixStream, shared: &Shared) -> io::Result<()> {
         return Err(io::Error::other("expected an attach frame"));
     }
     let attach = decode_attach(&payload)?;
+    pending.set_id(&attach.id);
     stream.set_read_timeout(None)?;
 
     let (session, created) = match get_or_create(
@@ -994,6 +1033,9 @@ pub struct DaemonHandle {
     pending: Arc<AtomicUsize>,
     created: bool,
     closed: AtomicBool,
+    /// Set once the input writer has flushed its last frame and exited, so a
+    /// normal window close can wait briefly for CLOSE instead of racing exit.
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl DaemonHandle {
@@ -1073,6 +1115,8 @@ impl DaemonHandle {
         let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
         let pending = Arc::new(AtomicUsize::new(0));
         let thread_pending = pending.clone();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_done = done.clone();
         let mut write_stream = stream.try_clone()?;
         std::thread::Builder::new()
             .name("mytermd-input".into())
@@ -1101,6 +1145,8 @@ impl DaemonHandle {
                         break;
                     }
                 }
+                *thread_done.0.lock().unwrap() = true;
+                thread_done.1.notify_all();
             })?;
 
         let mut read_stream = stream.try_clone()?;
@@ -1145,6 +1191,7 @@ impl DaemonHandle {
             pending,
             created,
             closed: AtomicBool::new(false),
+            done,
         })
     }
 
@@ -1183,6 +1230,18 @@ impl DaemonHandle {
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             let _ = self.tx.send((CLIENT_CLOSE, Vec::new()));
+        }
+    }
+
+    /// Close and wait briefly for the frame to be written. Used on the normal
+    /// window-close path, where exiting before the writer thread runs would
+    /// make the daemon treat the session as detached and keep the shell.
+    pub fn close_and_wait(&self, timeout: Duration) {
+        self.close();
+        let (lock, ready) = &*self.done;
+        let finished = lock.lock().unwrap();
+        if !*finished {
+            let _ = ready.wait_timeout(finished, timeout);
         }
     }
 

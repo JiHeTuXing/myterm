@@ -155,20 +155,46 @@ fn a_stale_creator_closes_only_an_unused_session() {
     ));
 
     // Nobody else is attached: the session must be closed, not left idle.
+    // Observe the shell process itself, not a fixed sleep: the discard frame
+    // may be handled at any point after `discard` returns.
     let (sink, _rx) = TermSink::bounded(4);
     let creator =
         DaemonHandle::attach_at(&socket, "unused", "/bin/sh", 80, 24, sink).expect("attach");
     assert!(creator.created());
+    let pid_file = dir.path().join("shell.pid");
+    creator.send(format!("echo $$ > '{}'\n", pid_file.display()).into_bytes());
+    assert!(
+        wait_until(|| pid_file.exists(), Duration::from_secs(5)),
+        "the shell did not report its pid"
+    );
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid");
     creator.discard();
     drop(creator);
-    std::thread::sleep(Duration::from_millis(250));
+    let alive = || {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    assert!(
+        wait_until(|| !alive(), Duration::from_secs(5)),
+        "discarding an unused session left its shell alive"
+    );
 
     let (sink, _rx) = TermSink::bounded(4);
     let fresh =
         DaemonHandle::attach_at(&socket, "unused", "/bin/sh", 80, 24, sink).expect("reattach");
     assert!(
         fresh.created(),
-        "discarding an unused session must close its shell"
+        "the shell that exited must not be reattached"
     );
     fresh.close();
     drop(fresh);
