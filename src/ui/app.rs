@@ -750,6 +750,16 @@ fn take_pending_input(handles: &PaneHandles) -> Vec<u8> {
     std::mem::take(&mut *handles.pending_input.lock().unwrap())
 }
 
+/// One daemon input frame fits 9 MiB. Send an attach-time buffer in pieces
+/// that stay under it, keeping the byte order intact.
+const PENDING_CHUNK: usize = 8 * 1024 * 1024;
+
+fn send_in_chunks(bytes: Vec<u8>, mut send: impl FnMut(Vec<u8>)) {
+    for chunk in bytes.chunks(PENDING_CHUNK) {
+        send(chunk.to_vec());
+    }
+}
+
 /// Install a backend only if the pane still owns this start generation.
 fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) -> bool {
     // The Pane's Drop takes the same lock, so either this store wins and Drop
@@ -792,10 +802,7 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
         old = slot.take();
         // Flush before publishing the backend: the UI cannot see `slot` yet,
         // so a new keystroke cannot overtake the buffered ones.
-        let pending = take_pending_input(handles);
-        if !pending.is_empty() {
-            backend.send(pending);
-        }
+        send_in_chunks(take_pending_input(handles), |chunk| backend.send(chunk));
         *slot = Some(backend);
         handles
             .backend_token
@@ -1606,10 +1613,9 @@ impl App {
                                 handle.close();
                                 return;
                             }
-                            let pending = take_pending_input(&handles);
-                            if !pending.is_empty() {
-                                let _ = handle.send(pending);
-                            }
+                            send_in_chunks(take_pending_input(&handles), |chunk| {
+                                let _ = handle.send(chunk);
+                            });
                             *slot = Some(Backend::Ssh(handle));
                         }
                         Err(err) => {
@@ -2594,10 +2600,9 @@ impl App {
                         handle.close();
                         return;
                     }
-                    let pending = take_pending_input(&pane);
-                    if !pending.is_empty() {
-                        let _ = handle.send(pending);
-                    }
+                    send_in_chunks(take_pending_input(&pane), |chunk| {
+                        let _ = handle.send(chunk);
+                    });
                     *slot = Some(Backend::Ssh(handle));
                 }
                 Err(err) => {
@@ -10963,6 +10968,35 @@ mod tests {
             Ok(crate::ssh::client::TermInput::Data(bytes)) if bytes == b"early keys"
         ));
         assert!(handles.pending_input.lock().unwrap().is_empty());
+    }
+
+    /// An 8 MiB paste arrives at the daemon as one logical buffer. The
+    /// installer must split it into frames the daemon accepts instead of
+    /// handing the whole thing to a single-frame `send` and losing it.
+    #[test]
+    fn an_eight_mib_paste_survives_attach_in_frame_sized_chunks() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let size = 8 * 1024 * 1024 + 12;
+        let (handle, mut rx) = crate::ssh::client::TerminalHandle::test_channel();
+        let handles = PaneHandles {
+            backend: Arc::new(Mutex::new(None)),
+            pending_input: Arc::new(Mutex::new(vec![b'x'; size])),
+            status: Arc::new(Mutex::new(Status::Connecting)),
+            alive: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(1)),
+            backend_token: Arc::new(AtomicU64::new(0)),
+            startup_script_owed: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        let mut total = 0;
+        let mut chunks = 0;
+        while let Ok(crate::ssh::client::TermInput::Data(bytes)) = rx.try_recv() {
+            assert!(bytes.len() <= PENDING_CHUNK);
+            total += bytes.len();
+            chunks += 1;
+        }
+        assert_eq!(total, size);
+        assert_eq!(chunks, 2);
     }
 
     /// A shell can exit before its asynchronous attach finishes. Installing

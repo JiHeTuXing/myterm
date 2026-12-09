@@ -62,7 +62,7 @@ JSON/base64。
 | 每订阅者待写队列 | 64 帧，满则暂停读取 PTY，向 shell 施加背压 |
 | 每会话待写 PTY 输入 | 16 MiB |
 | UI 待写 daemon 输入 | 16 MiB |
-| attach 完成前暂存的按键 | 8 MiB，超出丢弃并记录 |
+| attach 完成前暂存的按键 | 16 MiB，超出丢弃并记录；flush 时按 8 MiB 分帧 |
 | 输入/输出单帧 | 9 MiB（含 8 MiB 粘贴的 bracketed 标记余量） |
 | UI 输出 channel | 256 帧（沿用现有 `TermSink`） |
 

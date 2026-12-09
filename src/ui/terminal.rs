@@ -451,8 +451,10 @@ pub struct Output {
 // Input plumbing
 // ---------------------------------------------------------------------------
 
-/// Input accepted before an asynchronous local backend is installed.
-const MAX_PENDING_INPUT: usize = 8 * 1024 * 1024;
+/// Input accepted before an asynchronous local backend is installed. The
+/// installer flushes it in chunks, so this is the same budget the daemon
+/// applies to a view's pending input.
+const MAX_PENDING_INPUT: usize = 16 * 1024 * 1024;
 
 fn send(backend: &Arc<Mutex<Option<Backend>>>, pending: &Arc<Mutex<Vec<u8>>>, bytes: Vec<u8>) {
     if bytes.is_empty() {
