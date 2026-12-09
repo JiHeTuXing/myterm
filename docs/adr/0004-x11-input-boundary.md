@@ -40,7 +40,9 @@ myterm 的 UI 由 eframe/egui/winit 承载，UI 线程同时是 X11 客户端。
 5. `check_void` 的 barrier 必须用同一连接上的一个有回复请求推进序号，再检查原
    void 请求的错误；两步共享一个截止时间。
 6. 组词内容不进入 shell；确认候选词的 Enter 不能变成 shell 的 Enter。
-7. 输入法消失时，终端必须清掉自己的 preedit，并允许后续普通按键通过。
+7. 输入法消失时，终端必须清掉自己的 preedit，并允许后续普通按键通过。组词期间被
+   STOP 的输入法会留下未确认的组词键；只转发 release、press 被吞是组词特征，此时
+   丢弃队列中最大停顿之前的组词前缀，停顿之后才是用户给 shell 的输入。
 8. helper 的 `AwaitServer` 使用独立、有限但更宽的期限；不能沿用普通按键的
    200ms，也不能无限等待。
 
@@ -79,6 +81,7 @@ and must reach the shell.
 | 另一个客户端 grab server | 属性查询无期限等待 | `check_void` 在截止时间返回超时，窗口创建失败但不冻结事件循环 |
 | void 请求带 X error | 错误被忽略 | barrier 之后检查原请求，返回 `X11Error` |
 | 组词中断（`Ime::Disabled`） | 终端保留 preedit，后续按键全吞 | 清空 preedit，恢复本地键盘 |
+| 组词中 XIM 被 STOP | 未确认的拼音键在回退时进入 shell | 检测只转发 release 的组词特征，丢弃最大停顿前的队列前缀 |
 | 焦点在 A/B 间快速切换 | 旧 Forward/Commit 在新窗口生效 | 事件携带产生时的 epoch；旧 epoch 不消费新键 |
 | 29 个 Update 后才有 Reply | 200ms 超时先触发，误回放 | 积压可暂缓，但硬期限仍有限 |
 
@@ -88,7 +91,7 @@ and must reach the shell.
 | --- | --- |
 | `tests/x11_ime_queue.rs` | 序号、单飞、连续切焦、旧 epoch、积压、`AwaitServer` 期限 |
 | `tests/x11_responsiveness.rs`（私有 Xvfb） | server grab 下窗口创建有界失败、恢复后成功、无效父窗口、DPI 刷新、`check_void` 健康路径与错误路径 |
-| `ci/x11-ime.sh` | 首键、重复粘贴、XIM 停止/恢复、慢回复、跨窗口焦点、输入法退出、中文提交与组词中断 |
+| `ci/x11-ime.sh` | 首键、重复粘贴、XIM 停止/恢复、慢回复、跨窗口焦点、输入法退出、中文提交、组词中 STOP 后的回退 |
 | `ci/x11-ime-start-stopped.sh` | 启动时 XIM server 未运行 |
 | `ci/x11-sync-calls.sh` | vendored X11 后端没有新增同步 XIM/Xlib 等待 |
 | `ci/x11-roundtrips.sh` | 空闲与持续重绘时没有应用发起的几何/属性/坐标查询 |
