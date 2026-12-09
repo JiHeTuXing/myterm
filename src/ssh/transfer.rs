@@ -843,11 +843,21 @@ async fn pull_tree(
         // link path, which the server resolves to the target's contents.
         if entry.kind == sftp::Kind::Symlink {
             match sftp::stat_target(sftp, &entry.path).await {
+                Ok(target) if target.kind == sftp::Kind::File => {}
                 Ok(target) if target.kind == sftp::Kind::Directory => {
                     skipped_links += 1;
                     continue;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    // A link to a fifo or device must not be opened: some
+                    // targets never reach EOF.
+                    log::warn!(
+                        "skipping symbolic link {} to a non-regular target",
+                        entry.path
+                    );
+                    skipped_links += 1;
+                    continue;
+                }
                 Err(err) => {
                     log::warn!("skipping unreadable symbolic link {}: {err:#}", entry.path);
                     skipped_links += 1;
@@ -874,7 +884,7 @@ async fn pull_tree(
     }
     if skipped_links != 0 {
         log::warn!(
-            "skipped {skipped_links} symbolic link(s) to directories or unreadable links while copying {remote}; following directory links is not loop-safe"
+            "skipped {skipped_links} symbolic link(s) to directories, non-regular targets or unreadable links while copying {remote}; following directory links is not loop-safe"
         );
     }
     Ok(())

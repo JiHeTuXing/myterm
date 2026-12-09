@@ -725,8 +725,9 @@ impl PaneHandles {
 }
 
 /// Abandon a backend created by a worker that lost its pane. A daemon session
-/// is detached rather than closed: a newer attach for the same id may already
-/// be using it. A process-owned pty has no such sharing and is closed.
+/// this handle created is closed unless a newer attach already reused it; an
+/// existing session is detached so the next view can reattach. A process-owned
+/// pty has no such sharing and is closed.
 fn abandon_backend(backend: Backend) {
     match backend {
         #[cfg(unix)]
@@ -768,14 +769,25 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
         // The shell may have exited before this attach finished. Reporting
         // Running then would hide the Closed status and leave a dead handle
         // in the pane, so keep the terminal state and drop the new backend.
+        //
+        // The check and the transition happen under one status lock: a Closed
+        // event that is already waiting sets its state after this and wins,
+        // instead of being overwritten by a second `Running` store.
         {
-            let status = handles.status.lock().unwrap();
+            let mut status = handles.status.lock().unwrap();
+            if !handles.is_current(token) {
+                drop(status);
+                drop(slot);
+                abandon_backend(backend);
+                return false;
+            }
             if matches!(&*status, Status::Closed(_) | Status::Failed(_)) {
                 drop(status);
                 drop(slot);
                 abandon_backend(backend);
                 return false;
             }
+            *status = Status::Running;
         }
         old = slot.take();
         // Flush before publishing the backend: the UI cannot see `slot` yet,
@@ -788,10 +800,6 @@ fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) ->
         handles
             .backend_token
             .store(token, std::sync::atomic::Ordering::SeqCst);
-        // Set Running under the same locks that guard the backend. A Closed
-        // event either arrived before this check (handled above) or blocks on
-        // the backend slot until this install finishes, so it wins afterwards.
-        *handles.status.lock().unwrap() = Status::Running;
     }
     if let Some(old) = old {
         abandon_backend(old);
@@ -1547,6 +1555,15 @@ impl App {
         };
         if !view.wants_shell {
             return;
+        }
+        // Keys typed while the pane was idle or closed belong to no shell.
+        // Drop them before a fresh attempt; keys typed after this point, while
+        // the attach is in flight, are kept and flushed when it finishes.
+        {
+            let status = view.status.lock().unwrap();
+            if !status.is_live() {
+                view.pending_input.lock().unwrap().clear();
+            }
         }
         let session = tab.session.clone();
         let conn = tab.conn.lock().unwrap().clone();
