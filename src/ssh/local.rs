@@ -106,6 +106,212 @@ fn is_executable(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A pseudo-terminal and its child, before any reader/writer threads are
+/// attached.
+///
+/// The daemon and a direct local tab share this: both need the same `openpty`
+/// / `fork` / controlling-terminal sequence, and a second copy would drift.
+#[cfg(unix)]
+pub(crate) struct RawPty {
+    pub(crate) master: std::fs::File,
+    pub(crate) writer: std::fs::File,
+    pub(crate) pid: libc::pid_t,
+}
+
+/// Start `shell` in a new pseudo-terminal without starting any threads.
+#[cfg(unix)]
+pub(crate) fn spawn_raw(shell: &str, cols: u16, rows: u16) -> Result<RawPty> {
+    use std::os::unix::io::FromRawFd;
+
+    let (program, args) = parse_shell(shell);
+    let winsize = libc::winsize {
+        ws_row: rows.max(2),
+        ws_col: cols.max(2),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    // SAFETY: both fds are written by openpty on success and are ordinary
+    // descriptors owned by this process afterwards.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &winsize,
+        )
+    };
+    if rc != 0 {
+        anyhow::bail!(
+            "opening a pseudo-terminal: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // The recovery layer restarts the process with `execv`, and a shell
+    // holding a pty fd without `CLOEXEC` would outlive it: one leaked
+    // process per local tab, per restart, none of them visible on screen.
+    // The slave fd is closed in the parent below; the master is the one
+    // that survives.
+    //
+    // `dup`/`try_clone` do **not** copy `FD_CLOEXEC` (it is per-descriptor
+    // flag state, not part of the file description), so the flag has to be
+    // set on the clone as well - marking only `master` left the `try_clone`
+    // below inheritable and undid the whole point.
+    // SAFETY: `master` is a valid descriptor from `openpty`.
+    unsafe {
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    // The program and its arguments are copied into C strings before the
+    // fork, so the child allocates nothing.
+    let c_program = match std::ffi::CString::new(resolve_program(&program)) {
+        Ok(s) => s,
+        Err(_) => {
+            // A NUL in the path cannot be exec'd; clean up and report.
+            unsafe {
+                libc::close(master);
+                libc::close(slave);
+            }
+            anyhow::bail!("the shell path contains a NUL byte: {program:?}");
+        }
+    };
+    let mut argv: Vec<std::ffi::CString> = Vec::with_capacity(args.len() + 1);
+    argv.push(c_program.clone());
+    for arg in &args {
+        match std::ffi::CString::new(arg.clone()) {
+            Ok(s) => argv.push(s),
+            Err(_) => {
+                unsafe {
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                anyhow::bail!("a shell argument contains a NUL byte: {arg:?}");
+            }
+        }
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    // The environment is built here, in the parent, for the same reason the
+    // arguments are: after `fork` only the calling thread exists, and
+    // allocating - which `CString::new` and `putenv` both do - can block on
+    // a heap lock another thread held at the moment of the fork. The child
+    // then hangs before `execve` with no way to see why.
+    //
+    // The GUI's own environment is inherited ($PATH, $HOME, $DISPLAY), with
+    // these two replaced or added.
+    let mut envp: Vec<std::ffi::CString> = Vec::new();
+    {
+        let mut replaced = (false, false);
+        for (key, value) in std::env::vars() {
+            match key.as_str() {
+                "TERM" => {
+                    envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
+                    replaced.0 = true;
+                }
+                "COLORTERM" => {
+                    envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
+                    replaced.1 = true;
+                }
+                _ => {
+                    // A value with an interior NUL cannot be passed on; the
+                    // environment is user state, so skipping is better than
+                    // refusing to open a terminal.
+                    if let Ok(entry) = std::ffi::CString::new(format!("{key}={value}")) {
+                        envp.push(entry);
+                    }
+                }
+            }
+        }
+        if !replaced.0 {
+            envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
+        }
+        if !replaced.1 {
+            envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
+        }
+    }
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: fork returns once per process. The child branch below only
+    // calls async-signal-safe functions and `execve`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        anyhow::bail!("forking a shell: {err}");
+    }
+
+    if pid == 0 {
+        // --- child ---
+        // SAFETY: this branch ends in `execve` or `_exit`, never returns.
+        unsafe {
+            libc::close(master);
+            libc::setsid();
+            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+            libc::dup2(slave, 0);
+            libc::dup2(slave, 1);
+            libc::dup2(slave, 2);
+            if slave > 2 {
+                libc::close(slave);
+            }
+            // Nothing allocates here: the arguments and the whole
+            // environment were built before the fork.
+            libc::execve(c_program.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    // --- parent ---
+    // SAFETY: the slave belongs to the child now; closing our copy is what
+    // lets the pty report end-of-file once the child goes.
+    unsafe {
+        libc::close(slave);
+    }
+    // SAFETY: `master` is an owned fd from openpty and the child holds its
+    // own copy, so owning it here - and closing it on drop - is correct.
+    let reader = unsafe { std::fs::File::from_raw_fd(master) };
+    let writer = match reader.try_clone() {
+        Ok(writer) => writer,
+        Err(err) => {
+            // The child has already been exec'd and is waiting on a pty
+            // nobody will ever read. Killing it here is the only chance:
+            // the reader thread that normally reaps it has not started.
+            // Positive pid, not `-pid`: the fork may return before the child
+            // reaches `setsid`, and `-pid` would then name this process's
+            // group instead of the child's.
+            // SAFETY: the pid came from the fork above.
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+            anyhow::bail!("duplicating the terminal descriptor: {err}");
+        }
+    };
+
+    // The clone is a new descriptor: `FD_CLOEXEC` is not inherited by
+    // `dup`, so it has to be set again or the restart leaks this one.
+    // SAFETY: both files are open; the raw fd is only borrowed.
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    Ok(RawPty {
+        master: reader,
+        writer,
+        pid,
+    })
+}
+
 impl PtyHandle {
     /// Start `shell` (or `$SHELL`) inside a new pseudo-terminal.
     ///
@@ -116,186 +322,12 @@ impl PtyHandle {
     #[cfg(unix)]
     pub fn spawn(shell: &str, cols: u16, rows: u16, sink: TermSink) -> Result<Self> {
         use std::io::{Read, Write};
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::io::AsRawFd;
 
-        let (program, args) = parse_shell(shell);
-        let winsize = libc::winsize {
-            ws_row: rows.max(2),
-            ws_col: cols.max(2),
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-
-        let mut master: libc::c_int = -1;
-        let mut slave: libc::c_int = -1;
-        // SAFETY: both fds are written by openpty on success and are ordinary
-        // descriptors owned by this process afterwards.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &winsize,
-            )
-        };
-        if rc != 0 {
-            anyhow::bail!(
-                "opening a pseudo-terminal: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        // The recovery layer restarts the process with `execv`, and a shell
-        // holding a pty fd without `CLOEXEC` would outlive it: one leaked
-        // process per local tab, per restart, none of them visible on screen.
-        // The slave fd is closed in the parent below; the master is the one
-        // that survives.
-        //
-        // `dup`/`try_clone` do **not** copy `FD_CLOEXEC` (it is per-descriptor
-        // flag state, not part of the file description), so the flag has to be
-        // set on the clone as well - marking only `master` left the `try_clone`
-        // below inheritable and undid the whole point.
-        // SAFETY: `master` is a valid descriptor from `openpty`.
-        unsafe {
-            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-
-        // The program and its arguments are copied into C strings before the
-        // fork, so the child allocates nothing.
-        let c_program = match std::ffi::CString::new(resolve_program(&program)) {
-            Ok(s) => s,
-            Err(_) => {
-                // A NUL in the path cannot be exec'd; clean up and report.
-                unsafe {
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                anyhow::bail!("the shell path contains a NUL byte: {program:?}");
-            }
-        };
-        let mut argv: Vec<std::ffi::CString> = Vec::with_capacity(args.len() + 1);
-        argv.push(c_program.clone());
-        for arg in &args {
-            match std::ffi::CString::new(arg.clone()) {
-                Ok(s) => argv.push(s),
-                Err(_) => {
-                    unsafe {
-                        libc::close(master);
-                        libc::close(slave);
-                    }
-                    anyhow::bail!("a shell argument contains a NUL byte: {arg:?}");
-                }
-            }
-        }
-        let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
-        argv_ptrs.push(std::ptr::null());
-
-        // The environment is built here, in the parent, for the same reason the
-        // arguments are: after `fork` only the calling thread exists, and
-        // allocating - which `CString::new` and `putenv` both do - can block on
-        // a heap lock another thread held at the moment of the fork. The child
-        // then hangs before `execve` with no way to see why.
-        //
-        // The GUI's own environment is inherited ($PATH, $HOME, $DISPLAY), with
-        // these two replaced or added.
-        let mut envp: Vec<std::ffi::CString> = Vec::new();
-        {
-            let mut replaced = (false, false);
-            for (key, value) in std::env::vars() {
-                match key.as_str() {
-                    "TERM" => {
-                        envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
-                        replaced.0 = true;
-                    }
-                    "COLORTERM" => {
-                        envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
-                        replaced.1 = true;
-                    }
-                    _ => {
-                        // A value with an interior NUL cannot be passed on; the
-                        // environment is user state, so skipping is better than
-                        // refusing to open a terminal.
-                        if let Ok(entry) = std::ffi::CString::new(format!("{key}={value}")) {
-                            envp.push(entry);
-                        }
-                    }
-                }
-            }
-            if !replaced.0 {
-                envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
-            }
-            if !replaced.1 {
-                envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
-            }
-        }
-        let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
-        envp_ptrs.push(std::ptr::null());
-
-        // SAFETY: fork returns once per process. The child branch below only
-        // calls async-signal-safe functions and `execve`.
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(master);
-                libc::close(slave);
-            }
-            anyhow::bail!("forking a shell: {err}");
-        }
-
-        if pid == 0 {
-            // --- child ---
-            // SAFETY: this branch ends in `execve` or `_exit`, never returns.
-            unsafe {
-                libc::close(master);
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-                libc::dup2(slave, 0);
-                libc::dup2(slave, 1);
-                libc::dup2(slave, 2);
-                if slave > 2 {
-                    libc::close(slave);
-                }
-                // Nothing allocates here: the arguments and the whole
-                // environment were built before the fork.
-                libc::execve(c_program.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
-                libc::_exit(127);
-            }
-        }
-
-        // --- parent ---
-        // SAFETY: the slave belongs to the child now; closing our copy is what
-        // lets the pty report end-of-file once the child goes.
-        unsafe {
-            libc::close(slave);
-        }
-        // SAFETY: `master` is an owned fd from openpty and the child holds its
-        // own copy, so owning it here - and closing it on drop - is correct.
-        let mut reader = unsafe { std::fs::File::from_raw_fd(master) };
-        let mut writer = match reader.try_clone() {
-            Ok(writer) => writer,
-            Err(err) => {
-                // The child has already been exec'd and is waiting on a pty
-                // nobody will ever read. Killing it here is the only chance:
-                // the reader thread that normally reaps it has not started.
-                // SAFETY: the pid came from the fork above.
-                unsafe {
-                    libc::kill(-pid, libc::SIGHUP);
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::waitpid(pid, std::ptr::null_mut(), 0);
-                }
-                anyhow::bail!("duplicating the terminal descriptor: {err}");
-            }
-        };
-
-        // The clone is a new descriptor: `FD_CLOEXEC` is not inherited by
-        // `dup`, so it has to be set again or the restart leaks this one.
-        // SAFETY: both files are open; the raw fd is only borrowed.
-        unsafe {
-            use std::os::fd::AsRawFd;
-            libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        let raw = spawn_raw(shell, cols, rows)?;
+        let pid = raw.pid;
+        let mut reader = raw.master;
+        let mut writer = raw.writer;
 
         let alive = Arc::new(AtomicBool::new(true));
         let pid_slot = Arc::new(AtomicI32::new(pid));
@@ -320,7 +352,39 @@ impl PtyHandle {
                 }
             }
             alive_out.store(false, Ordering::SeqCst);
-            let exit = reap(pid_out.swap(0, Ordering::SeqCst));
+            // Do not clear the pid before the child is reaped: a shell that
+            // closed stdout but is still running must remain signallable by
+            // `close`, or the tab can never be hung up.
+            let pid = pid_out.load(Ordering::SeqCst);
+            let reaped = if pid > 0 {
+                reap(pid, std::time::Duration::from_millis(200))
+            } else {
+                None
+            };
+            let exit = match reaped {
+                Some(exit) => {
+                    pid_out.store(0, Ordering::SeqCst);
+                    exit
+                }
+                None => {
+                    if pid > 0 {
+                        // The child outlived its pty. A separate waiter owns
+                        // the reap; `close` can still signal the live pid.
+                        let slot = pid_out.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("myterm-reap".into())
+                            .spawn(move || {
+                                let mut status = 0;
+                                // SAFETY: the pid is our child until this
+                                // waitpid succeeds.
+                                if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                                    slot.store(0, Ordering::SeqCst);
+                                }
+                            });
+                    }
+                    None
+                }
+            };
             let _ = sink.blocking_send(crate::ssh::client::TermEvent::Closed { exit });
         });
 
@@ -389,6 +453,9 @@ impl PtyHandle {
         if self.signalled.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Do not swap the slot to zero here: the reader thread may still be
+        // about to reap, and clearing it first made a running child
+        // unsignallable. The reader (or its waiter) is the one that clears it.
         let pid = self.pid.load(Ordering::SeqCst);
         if pid > 0 {
             // SAFETY: the pid came from our own fork. The child called `setsid`,
@@ -401,8 +468,15 @@ impl PtyHandle {
             // would never return. Killing the group is what ends the session
             // the user asked to close.
             unsafe {
-                libc::kill(-pid, libc::SIGHUP);
-                libc::kill(-pid, libc::SIGKILL);
+                // Before the child reaches `setsid`, `-pid` is not a process
+                // group yet. Fall back to the child itself so close still
+                // works in that window.
+                if libc::kill(-pid, libc::SIGHUP) != 0 {
+                    libc::kill(pid, libc::SIGHUP);
+                }
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
     }
@@ -417,27 +491,35 @@ impl PtyHandle {
     }
 }
 
-/// Collect a child's exit code if it has already finished.
+/// Collect a child's exit code if it has already finished. `Some(None)` means
+/// it was reaped after a signal; the outer `None` means it is still running.
 #[cfg(unix)]
-fn reap(pid: libc::pid_t) -> Option<u32> {
+fn reap(pid: libc::pid_t, wait: std::time::Duration) -> Option<Option<u32>> {
     if pid <= 0 {
         return None;
     }
-    let mut status: libc::c_int = 0;
-    // SAFETY: a plain out-parameter the kernel fills in; the pid is our own.
-    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
-    if rc <= 0 {
-        return None;
-    }
-    if libc::WIFEXITED(status) {
-        Some(libc::WEXITSTATUS(status) as u32)
-    } else {
-        None
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: a plain out-parameter the kernel fills in; the pid is our
+        // own child.
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Some(if libc::WIFEXITED(status) {
+                Some(libc::WEXITSTATUS(status) as u32)
+            } else {
+                None
+            });
+        }
+        if rc < 0 || std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
 #[cfg(not(unix))]
-fn reap(_pid: i32) -> Option<u32> {
+fn reap(_pid: i32, _wait: std::time::Duration) -> Option<Option<u32>> {
     None
 }
 
@@ -507,6 +589,8 @@ mod tests {
                         break;
                     }
                 }
+                Ok(crate::ssh::client::TermEvent::Replay { .. })
+                | Ok(crate::ssh::client::TermEvent::ReplayData(_)) => {}
                 Ok(crate::ssh::client::TermEvent::Closed { .. }) => break,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => break,

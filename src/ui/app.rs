@@ -91,6 +91,22 @@ pub enum TabKind {
 pub struct Pane {
     /// Stable identity for panel ids and focus, independent of list order.
     pub uid: u64,
+    /// The daemon session this local view belongs to. Stable across a UI
+    /// restart, because it is saved in the window layout.
+    daemon_id: String,
+    /// Whether the view is on screen. A hidden pane drains its output less
+    /// often and does not ask for a frame for every chunk.
+    visible: Arc<std::sync::atomic::AtomicBool>,
+    /// Cleared when the pane is dropped, so a worker still attaching to a
+    /// local shell can close what it created instead of installing it into a
+    /// pane nobody owns.
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped on every start/reconnect. A worker installs its backend only if
+    /// this still holds the token it was given.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Generation of the backend currently in the slot. A newer worker may
+    /// replace an older one; an older worker may not replace a newer one.
+    backend_token: Arc<std::sync::atomic::AtomicU64>,
     pub emu: Arc<Mutex<Emulator>>,
     pub backend: Arc<Mutex<Option<Backend>>>,
     pub status: Arc<Mutex<Status>>,
@@ -156,6 +172,11 @@ impl Pane {
         view.suggest = suggest;
         Self {
             uid,
+            daemon_id: uuid::Uuid::new_v4().to_string(),
+            visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            backend_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             emu: Arc::new(Mutex::new(emu)),
             backend: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(Status::Connecting)),
@@ -199,6 +220,22 @@ impl Pane {
         self.prefer_probe = true;
         self.force_probe = false;
         self.probe_fallback_osc7 = false;
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // A worker may have installed a backend after the tab's close loop
+        // looked at this pane. Close whatever is here; the calls are
+        // idempotent, so a backend the loop already closed is not signalled
+        // twice.
+        if let Ok(mut slot) = self.backend.lock() {
+            if let Some(backend) = slot.take() {
+                backend.close();
+            }
+        }
     }
 }
 
@@ -661,6 +698,97 @@ impl std::ops::DerefMut for Tab {
 struct PaneHandles {
     backend: Arc<Mutex<Option<Backend>>>,
     status: Arc<Mutex<Status>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    backend_token: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PaneHandles {
+    fn is_current(&self, token: u64) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+            && self.generation.load(std::sync::atomic::Ordering::SeqCst) == token
+    }
+}
+
+/// Abandon a backend created by a worker that lost its pane. A daemon session
+/// is detached rather than closed: a newer attach for the same id may already
+/// be using it. A process-owned pty has no such sharing and is closed.
+fn abandon_backend(backend: Backend) {
+    match backend {
+        #[cfg(unix)]
+        Backend::Daemon(handle) => handle.detach(),
+        other => other.close(),
+    }
+}
+
+/// Install a backend only if the pane still owns this start generation.
+fn install_local_backend(handles: &PaneHandles, token: u64, backend: Backend) -> bool {
+    // The Pane's Drop takes the same lock, so either this store wins and Drop
+    // closes it, or Drop wins and this sees `alive == false`. The backend
+    // token keeps a stale worker from taking back a newer worker's backend.
+    let old;
+    {
+        let mut slot = handles.backend.lock().unwrap();
+        let installed = handles
+            .backend_token
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if !handles.is_current(token) || installed > token {
+            drop(slot);
+            abandon_backend(backend);
+            return false;
+        }
+        old = slot.take();
+        *slot = Some(backend);
+        handles
+            .backend_token
+            .store(token, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(old) = old {
+        abandon_backend(old);
+    }
+    if !handles.is_current(token) {
+        // Pane Drop owns the slot now; do not touch a newer backend.
+        return false;
+    }
+    *handles.status.lock().unwrap() = Status::Running;
+    true
+}
+
+/// Start a local shell in this process, used when the session daemon is off or
+/// unavailable.
+fn start_direct_local(
+    shell: &str,
+    cols: u16,
+    rows: u16,
+    script: Option<&str>,
+    sink: TermSink,
+    handles: &PaneHandles,
+    token: u64,
+) {
+    if !handles.is_current(token) {
+        return;
+    }
+    match crate::ssh::local::PtyHandle::spawn(shell, cols, rows, sink) {
+        Ok(handle) => {
+            if !handles.is_current(token) {
+                // The pane was restarted or closed while the shell started.
+                handle.close();
+                return;
+            }
+            // The script runs the same way it does over SSH: typed into the
+            // shell once it is up. It used to be ignored for local tabs while
+            // the editor still offered the field.
+            if let Some(script) = script {
+                handle.send(format!("{script}\r").into_bytes());
+            }
+            let _ = install_local_backend(handles, token, Backend::Local(handle));
+        }
+        Err(err) => {
+            if handles.is_current(token) {
+                *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+            }
+        }
+    }
 }
 
 /// A question the engine asked, waiting for the user.
@@ -822,6 +950,11 @@ pub struct App {
     history: Arc<Mutex<crate::history::History>>,
     /// This window may show the profile but must not persist it.
     read_only: bool,
+    /// Whether local terminals live in the session daemon. Tests turn this
+    /// off so they do not spawn a daemon per fixture; production leaves it on
+    /// so a watchdog restart can reattach.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    daemon_enabled: bool,
     /// Test fixtures share the process-wide persistence queue; another test's
     /// deliberate write failure must not pop a modal into this app and steal
     /// focus from the frame it is measuring.
@@ -886,6 +1019,10 @@ pub struct App {
     /// The user closed the last restorable tab, so an empty layout must be
     /// written even though the ordinary timer preserves empty windows.
     layout_clear_pending: bool,
+    /// When background panes last drained. They are pumped at 10 Hz instead of
+    /// once per frame: a hidden `yes` must not decide how often the visible
+    /// terminal repaints.
+    last_hidden_pump: std::time::Instant,
     /// Earliest time a failed config.toml.bak write should be tried again;
     /// without it a broken disk would retry the same backup every frame.
     backup_retry_at: Option<std::time::Instant>,
@@ -999,6 +1136,9 @@ impl App {
                 ),
             )),
             read_only,
+            // The X11/IME acceptance scripts opt out: they are about the
+            // window, and a daemon left behind by a killed test is noise.
+            daemon_enabled: std::env::var_os("MYTERM_DISABLE_DAEMON").is_none(),
             #[cfg(test)]
             suppress_storage_errors: false,
             history_saved: None,
@@ -1035,6 +1175,7 @@ impl App {
             layout_saved: None,
             layout_signature: 0,
             layout_clear_pending: false,
+            last_hidden_pump: std::time::Instant::now(),
             backup_retry_at: None,
         };
         app.apply_theme(&cc.egui_ctx);
@@ -1348,9 +1489,12 @@ impl App {
         let handles = PaneHandles {
             backend: view.backend.clone(),
             status: view.status.clone(),
+            alive: view.alive.clone(),
+            generation: view.generation.clone(),
+            backend_token: view.backend_token.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
-        let (sink, term_rx) = Self::term_sink(&ctx);
+        let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
         view.term_rx = Some(term_rx);
 
         match conn {
@@ -1479,13 +1623,30 @@ impl App {
     /// Every pane is pumped, including background tabs and views that are not
     /// currently visible: they share the SSH connection, and leaving one
     /// channel full would eventually stall the reader for the others. The
-    /// per-pane chunk cap keeps one `yes` from starving the rest.
+    /// visible tab runs every frame; background panes run at 10 Hz, so a
+    /// hidden `yes` cannot decide how often the terminal on screen repaints.
+    /// The per-pane chunk cap keeps one reader from starving the rest.
     fn pump_term_output(&mut self) {
         const MAX_CHUNKS_PER_PANE: usize = 16;
+        // A background pane runs ten times a second; draining more per pass
+        // keeps a build's output moving without giving it a per-frame wakeup.
+        const MAX_HIDDEN_CHUNKS: usize = 64;
         let active = self.active;
+        let now = std::time::Instant::now();
+        let pump_hidden = now.saturating_duration_since(self.last_hidden_pump)
+            >= std::time::Duration::from_millis(100);
+        let mut pumped_hidden = false;
         let mut wake = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
+                pane.visible
+                    .store(index == active, std::sync::atomic::Ordering::Relaxed);
+                if index != active {
+                    if !pump_hidden {
+                        continue;
+                    }
+                    pumped_hidden = true;
+                }
                 // The tab on screen is marked seen every frame and does not
                 // need this. A background pane takes one snapshot for the
                 // whole batch: a control sequence can be split across network
@@ -1497,8 +1658,36 @@ impl App {
                     let Some(rx) = pane.term_rx.as_mut() else {
                         continue;
                     };
-                    for _ in 0..MAX_CHUNKS_PER_PANE {
+                    let limit = if index == active {
+                        MAX_CHUNKS_PER_PANE
+                    } else {
+                        MAX_HIDDEN_CHUNKS
+                    };
+                    for _ in 0..limit {
                         match rx.try_recv() {
+                            Ok(TermEvent::ReplayData(bytes)) => {
+                                let mut emu = pane.emu.lock().unwrap();
+                                if index != active && visible_before.is_none() {
+                                    visible_before = Some(emu.visible_text());
+                                }
+                                emu.feed_replay(&bytes);
+                                drop(emu);
+                                wake = true;
+                            }
+                            Ok(TermEvent::Replay { data, truncated }) => {
+                                let mut emu = pane.emu.lock().unwrap();
+                                if index != active && visible_before.is_none() {
+                                    visible_before = Some(emu.visible_text());
+                                }
+                                if truncated {
+                                    log::warn!("the session daemon truncated the screen replay");
+                                }
+                                // Query replies from the replay are dropped: the
+                                // original shell already received them.
+                                emu.replay(&data, truncated);
+                                drop(emu);
+                                wake = true;
+                            }
                             Ok(TermEvent::Data(bytes)) => {
                                 let mut emu = pane.emu.lock().unwrap();
                                 if index != active && visible_before.is_none() {
@@ -1534,6 +1723,9 @@ impl App {
                     pane.emu.lock().unwrap().note_visible_if_changed(&before);
                 }
             }
+        }
+        if pumped_hidden {
+            self.last_hidden_pump = now;
         }
         if wake {
             if let Some(ctx) = &self.ctx {
@@ -1577,6 +1769,12 @@ impl App {
 
     /// Give one view of a local tab its own shell.
     fn start_local_pane(&mut self, index: usize, pane: usize) {
+        #[cfg(unix)]
+        let daemon_enabled = self.daemon_enabled;
+        // A new local pane gets its daemon id before the first frame. Save it
+        // on the next autosave instead of waiting up to five seconds, which is
+        // exactly the window in which a crash would lose the shell.
+        self.layout_saved = None;
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -1595,28 +1793,88 @@ impl App {
         let shell = tab.session.local_shell.clone();
         let (cols, rows) = (tab.session.cols, tab.session.rows);
         let script = crate::ui::app::non_empty(&tab.session.startup_script);
+        #[cfg(unix)]
+        let daemon_id = view.daemon_id.clone();
+        let token = view
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1);
         let handles = PaneHandles {
             backend: view.backend.clone(),
             status: view.status.clone(),
+            alive: view.alive.clone(),
+            generation: view.generation.clone(),
+            backend_token: view.backend_token.clone(),
         };
         let Some(ctx) = self.ctx.clone() else { return };
-        let (sink, term_rx) = Self::term_sink(&ctx);
+        *handles.status.lock().unwrap() = Status::Connecting;
+        let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
         view.term_rx = Some(term_rx);
-        match crate::ssh::local::PtyHandle::spawn(&shell, cols, rows, sink) {
-            Ok(handle) => {
-                // The script runs the same way it does over SSH: typed into the
-                // shell once it is up. It used to be ignored for local tabs
-                // while the editor still offered the field.
-                if let Some(script) = &script {
-                    handle.send(format!("{script}\r").into_bytes());
-                }
-                *handles.backend.lock().unwrap() = Some(Backend::Local(handle));
-                *handles.status.lock().unwrap() = Status::Running;
+
+        // Attaching to the daemon can wait for a process to start or a socket
+        // to answer; it does not belong on the UI thread. The old direct pty
+        // stays as the fallback when the daemon cannot be reached. A worker
+        // whose pane was restarted or closed while it waited sees a stale
+        // token and closes whatever it created instead of installing it.
+        #[cfg(unix)]
+        if daemon_enabled {
+            let thread_sink = sink.clone();
+            let thread_ctx = ctx.clone();
+            let thread_shell = shell.clone();
+            let thread_script = script.clone();
+            let thread_handles = handles.clone();
+            let spawned = std::thread::Builder::new()
+                .name("myterm-local-attach".into())
+                .spawn(move || {
+                    match crate::daemon::DaemonHandle::attach(
+                        &daemon_id,
+                        &thread_shell,
+                        cols,
+                        rows,
+                        thread_sink.clone(),
+                    ) {
+                        Ok(handle) => {
+                            if !thread_handles.is_current(token) {
+                                handle.detach();
+                                return;
+                            }
+                            if handle.created() {
+                                if let Some(script) = &thread_script {
+                                    handle.send(format!("{script}\r").into_bytes());
+                                }
+                            }
+                            let _ = install_local_backend(
+                                &thread_handles,
+                                token,
+                                Backend::Daemon(handle),
+                            );
+                        }
+                        Err(err) => {
+                            if !thread_handles.is_current(token) {
+                                return;
+                            }
+                            log::warn!("session daemon unavailable ({err}); using a direct pty");
+                            start_direct_local(
+                                &thread_shell,
+                                cols,
+                                rows,
+                                thread_script.as_deref(),
+                                thread_sink,
+                                &thread_handles,
+                                token,
+                            );
+                        }
+                    }
+                    thread_ctx.request_repaint();
+                });
+            if spawned.is_err() {
+                start_direct_local(&shell, cols, rows, script.as_deref(), sink, &handles, token);
+                ctx.request_repaint();
             }
-            Err(err) => {
-                *handles.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
-            }
+            return;
         }
+
+        start_direct_local(&shell, cols, rows, script.as_deref(), sink, &handles, token);
         ctx.request_repaint();
     }
 
@@ -1717,6 +1975,7 @@ impl App {
                 let panes = (0..tab.panes.len())
                     .map(|index| crate::session_state::PaneState {
                         stacked: index > 0 && split_is_stacked(&tab.splits, index),
+                        daemon_id: tab.panes[index].daemon_id.clone(),
                     })
                     .collect();
                 crate::session_state::TabState {
@@ -1989,6 +2248,14 @@ impl App {
             let Some(tab) = self.tabs.get_mut(index) else {
                 continue;
             };
+            // A local pane reattaches to the daemon session it had before the
+            // restart. Old layouts have no id; a fresh one is generated by
+            // `Pane::new` and will be saved with the next snapshot.
+            if let Some(first) = tab_state.panes.first() {
+                if !first.daemon_id.is_empty() {
+                    tab.panes[0].daemon_id = first.daemon_id.clone();
+                }
+            }
             tab.title_override = tab_state.title;
             // A restored tab is idle, so the panel it had open waits for a
             // connection like the prompt does; the preference is kept so that
@@ -2013,14 +2280,20 @@ impl App {
                 let scrollback = self.store.config.scrollback;
                 let uid = self.uid + 1;
                 self.uid = uid;
-                tab.panes.push(Pane::new(
+                let mut restored = Pane::new(
                     uid,
                     &tab.session,
                     scrollback,
                     &self.palette,
                     self.history.clone(),
                     self.store.config.history_suggest,
-                ));
+                );
+                if let Some(saved) = tab_state.panes.get(pane) {
+                    if !saved.daemon_id.is_empty() {
+                        restored.daemon_id = saved.daemon_id.clone();
+                    }
+                }
+                tab.panes.push(restored);
                 // The direction it was split in, not always "beside".
                 let stacked = tab_state.panes.get(pane).is_some_and(|pane| pane.stacked);
                 tab.insert_split(pane - 1, pane, stacked, uid);
@@ -2065,9 +2338,21 @@ impl App {
     /// The reader waits when the UI has not drained; it never takes the
     /// emulator lock on the connection task. 256 chunks is several megabytes
     /// of headroom while still bounding a runaway `yes`.
-    fn term_sink(ctx: &Context) -> (TermSink, tokio::sync::mpsc::Receiver<TermEvent>) {
+    fn term_sink(
+        ctx: &Context,
+        visible: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (TermSink, tokio::sync::mpsc::Receiver<TermEvent>) {
         let ctx = ctx.clone();
-        TermSink::bounded_with_wake(256, move || ctx.request_repaint())
+        TermSink::bounded_with_wake(256, move || {
+            if visible.load(std::sync::atomic::Ordering::Relaxed) {
+                ctx.request_repaint();
+            } else {
+                // A background pane is drained on the app's 10 Hz timer; asking
+                // for a frame per chunk would let it repaint the visible tab at
+                // the speed of a hidden `yes`.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        })
     }
 
     /// Connect the tab's transport.
@@ -2088,12 +2373,15 @@ impl App {
         // The first view starts as soon as the transport is up.
         let first = tab.panes.first_mut().map(|pane| {
             pane.wants_shell = false;
-            let (sink, rx) = Self::term_sink(&ctx);
+            let (sink, rx) = Self::term_sink(&ctx, pane.visible.clone());
             pane.term_rx = Some(rx);
             (
                 PaneHandles {
                     backend: pane.backend.clone(),
                     status: pane.status.clone(),
+                    alive: pane.alive.clone(),
+                    generation: pane.generation.clone(),
+                    backend_token: pane.backend_token.clone(),
                 },
                 sink,
             )
@@ -3691,6 +3979,16 @@ impl eframe::App for App {
         // a network home must not make the watcher exec `--recover` and reopen
         // the window the user just closed.
         crate::watchdog::request_exit();
+        // A normal quit ends daemon-owned local shells. A crash or a watchdog
+        // restart never reaches `on_exit`, which is exactly what leaves those
+        // shells alive for the next window to reattach to.
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                if let Some(backend) = pane.backend.lock().unwrap().as_ref() {
+                    backend.close();
+                }
+            }
+        }
         // A quit from inside focus mode would otherwise persist the hidden
         // panels, and the next launch would start with everything gone.
         if self.focus_saved.is_some() {
@@ -4632,9 +4930,28 @@ impl App {
             return false;
         }
         // Hang up whatever was still running before the screens are cleared.
-        for pane in &tab.panes {
-            if let Some(backend) = pane.backend.lock().unwrap().take() {
+        // An idle restored tab has no backend: it is *connecting* to the
+        // session it already had, so it must keep its daemon id. A pane that
+        // really had a shell is starting over and gets a new one, which also
+        // keeps it from racing the Close sent to the old daemon session.
+        let local = tab.session.protocol == Protocol::Local;
+        for pane in &mut tab.panes {
+            if local {
+                // Invalidate any attach worker still running for this pane.
+                pane.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Dropping the old receiver makes that worker's replay write
+                // fail instead of leaving it with a sink nobody reads.
+                pane.term_rx = None;
+            }
+            let had_backend = if let Some(backend) = pane.backend.lock().unwrap().take() {
                 backend.close();
+                true
+            } else {
+                false
+            };
+            if had_backend && local {
+                pane.daemon_id = uuid::Uuid::new_v4().to_string();
             }
         }
         if let Some(old) = tab.conn.lock().unwrap().take() {
@@ -4695,6 +5012,8 @@ impl App {
             // itself. SCP/SFTP ride a transport and want none.
             pane.wants_shell = matches!(session.protocol, Protocol::Ssh | Protocol::Local);
         }
+        // A reconnect may have given a local pane a fresh daemon id.
+        self.layout_saved = None;
         // Connecting a tab the user just clicked brings it to the front; a
         // recovery reconnect of several tabs must not move the keyboard, so
         // the caller says which it is.
@@ -8579,6 +8898,9 @@ impl App {
             tab.show_sidebar.hash(&mut hasher);
             for pane in 0..tab.panes.len() {
                 split_is_stacked(&tab.splits, pane).hash(&mut hasher);
+                // The daemon id is how a restart finds a surviving local
+                // shell, so a change to it has to reach disk promptly.
+                tab.panes[pane].daemon_id.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -9975,6 +10297,7 @@ mod tests {
             show_about: false,
             history: Arc::new(Mutex::new(crate::history::History::default())),
             read_only: false,
+            daemon_enabled: false,
             #[cfg(test)]
             suppress_storage_errors: true,
             history_saved: None,
@@ -10010,6 +10333,7 @@ mod tests {
             layout_saved: None,
             layout_signature: 0,
             layout_clear_pending: false,
+            last_hidden_pump: std::time::Instant::now(),
             backup_retry_at: None,
         };
         (app, dir)
@@ -10451,6 +10775,71 @@ mod tests {
         assert!(
             app.store.sessions[0].password.is_empty(),
             "a user who turned saving off must not have it written anyway"
+        );
+    }
+
+    /// A worker that lost its pane generation must close what it created, not
+    /// install it over a newer start or into a closed pane.
+    #[test]
+    fn a_stale_local_start_does_not_install_a_backend() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (handle, _rx) = crate::ssh::client::TerminalHandle::test_channel();
+        let handles = PaneHandles {
+            backend: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(Status::Connecting)),
+            alive: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(2)),
+            backend_token: Arc::new(AtomicU64::new(0)),
+        };
+        assert!(!install_local_backend(&handles, 1, Backend::Ssh(handle)));
+        assert!(handles.backend.lock().unwrap().is_none());
+        assert!(matches!(
+            *handles.status.lock().unwrap(),
+            Status::Connecting
+        ));
+        assert_eq!(handles.generation.load(Ordering::SeqCst), 2);
+    }
+
+    /// A hidden pane gives way to the one on screen: its output is drained on
+    /// the 10 Hz background timer, not on every frame.
+    #[test]
+    fn a_hidden_pane_does_not_run_on_every_frame() {
+        let (mut app, _dir) = test_app();
+        let mut hidden = app.store.config.new_session(Protocol::Ssh);
+        hidden.host = "hidden.example".into();
+        app.new_tab(hidden);
+        let mut visible = app.store.config.new_session(Protocol::Ssh);
+        visible.host = "visible.example".into();
+        app.new_tab(visible);
+        assert_eq!(app.active, 1);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        tx.try_send(TermEvent::Data(b"hidden-marker".to_vec()))
+            .unwrap();
+
+        app.last_hidden_pump = std::time::Instant::now();
+        app.pump_term_output();
+        assert!(
+            !app.tabs[0].panes[0]
+                .emu
+                .lock()
+                .unwrap()
+                .all_text()
+                .contains("hidden-marker"),
+            "a hidden pane ran in the frame that belongs to the visible tab"
+        );
+
+        app.last_hidden_pump = std::time::Instant::now() - std::time::Duration::from_millis(200);
+        app.pump_term_output();
+        assert!(
+            app.tabs[0].panes[0]
+                .emu
+                .lock()
+                .unwrap()
+                .all_text()
+                .contains("hidden-marker"),
+            "the background timer never drained the hidden pane"
         );
     }
 
@@ -11377,6 +11766,35 @@ mod tests {
         .textures_delta
         .clear();
         assert!(app.recovery_notice.is_none());
+    }
+
+    /// A restored local tab must connect to the shell that survived the
+    /// restart, not to a fresh one. The saved pane id is the only link.
+    #[test]
+    fn a_restored_local_tab_keeps_its_daemon_id() {
+        use super::*;
+        use crate::session_state::{PaneState, TabState, WindowState};
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Local);
+        session.name = "local".into();
+        session.local_shell = "/bin/sh".into();
+        app.restore(WindowState {
+            active: 0,
+            tabs: vec![TabState {
+                session,
+                panes: vec![PaneState {
+                    daemon_id: "saved-shell".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        });
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].panes[0].daemon_id, "saved-shell");
+        assert!(
+            app.tabs[0].panes[0].backend.lock().unwrap().is_none(),
+            "restoring must not start the shell by itself"
+        );
     }
 
     /// Restoring puts the tabs back but dials nothing: every view comes up

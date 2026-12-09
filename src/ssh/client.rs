@@ -163,8 +163,20 @@ impl Prompter {
 /// Something that happens on an open shell channel.
 #[derive(Debug, Clone)]
 pub enum TermEvent {
+    /// Output from before this view attached to a session daemon. The screen
+    /// is rebuilt from it, and the replies a live feed would send are dropped:
+    /// replaying an old query must not answer it a second time.
+    Replay {
+        data: Vec<u8>,
+        truncated: bool,
+    },
+    /// The rest of a replayed screen. Fed like output, but the query replies
+    /// are dropped for the same reason as [`Self::Replay`].
+    ReplayData(Vec<u8>),
     Data(Vec<u8>),
-    Closed { exit: Option<u32> },
+    Closed {
+        exit: Option<u32>,
+    },
 }
 
 /// A destination for shell output.

@@ -324,7 +324,7 @@ async fn live_shell_tab_completes_a_command() {
                     let _ = tx.send(answers);
                 }
             }
-            TermEvent::Closed { .. } => {}
+            TermEvent::Replay { .. } | TermEvent::ReplayData(_) | TermEvent::Closed { .. } => {}
         })
     };
     let handle = conn
@@ -414,7 +414,7 @@ async fn live_shell_draws_line_drawing() {
                     let _ = tx.send(answers);
                 }
             }
-            TermEvent::Closed { .. } => {}
+            TermEvent::Replay { .. } | TermEvent::ReplayData(_) | TermEvent::Closed { .. } => {}
         })
     };
     let handle = conn

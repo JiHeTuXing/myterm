@@ -20,9 +20,26 @@ fn main() -> eframe::Result {
     {
         std::process::exit(i32::from(!myterm::watchdog::probe_x_server_once()));
     }
+    // The session daemon is a hidden mode of the same executable, so packages
+    // only need to ship one binary. It is checked before clap, whose grammar
+    // does not have an `--mytermd` flag.
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--mytermd")
+    {
+        if let Err(error) = myterm::daemon::run_daemon() {
+            eprintln!("[myterm] session daemon exited: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     env_logger::init();
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--xim-helper") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--xim-helper")
+    {
         if let Err(error) = winit::platform::x11::run_xim_helper() {
             eprintln!("[myterm] XIM helper exited: {error}");
             std::process::exit(1);

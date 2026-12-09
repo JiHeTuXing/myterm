@@ -116,7 +116,7 @@ mkdir -p "$WORK/home"
 # `--recover` is not passed: this is a cold start with no layout, so nothing
 # has to reconnect and the run is only measuring the frame path.
 XCOUNT_OUT="$WORK/counts.txt" XCOUNT_STACKS="$WORK/stacks.txt" \
-LD_PRELOAD="$WORK/xcount.so" MYTERM_HOME="$WORK/home" DISPLAY="$DISPLAY_NUM" \
+LD_PRELOAD="$WORK/xcount.so" MYTERM_HOME="$WORK/home" MYTERM_DISABLE_DAEMON=1 DISPLAY="$DISPLAY_NUM" \
   "$BIN" >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 

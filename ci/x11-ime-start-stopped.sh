@@ -11,7 +11,7 @@ if [[ ${1:-} != --inside ]]; then
     timeout 45s xvfb-run -a dbus-run-session -- env \
         XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
         XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/runtime" \
-        MYTERM_HOME="$work/profile" XMODIFIERS=@im=fcitx SHELL=/bin/sh \
+        MYTERM_HOME="$work/profile" MYTERM_DISABLE_DAEMON=1 XMODIFIERS=@im=fcitx SHELL=/bin/sh \
         bash "$0" --inside "$(realpath "$1")" "$work"
     exit
 fi

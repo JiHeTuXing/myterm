@@ -22,8 +22,12 @@ use local::PtyHandle;
 pub enum Backend {
     /// A remote shell over an SSH channel.
     Ssh(TerminalHandle),
-    /// A shell on this machine, over a pseudo-terminal.
+    /// A shell on this machine owned by this process.
     Local(PtyHandle),
+    /// A local shell owned by the session daemon, so a UI restart can
+    /// reattach instead of losing it.
+    #[cfg(unix)]
+    Daemon(crate::daemon::DaemonHandle),
 }
 
 impl Backend {
@@ -36,6 +40,8 @@ impl Backend {
                 }
             }
             Backend::Local(handle) => handle.send(bytes),
+            #[cfg(unix)]
+            Backend::Daemon(handle) => handle.send(bytes),
         }
     }
 
@@ -44,6 +50,8 @@ impl Backend {
         match self {
             Backend::Ssh(handle) => handle.resize(rows, cols),
             Backend::Local(handle) => handle.resize(rows, cols),
+            #[cfg(unix)]
+            Backend::Daemon(handle) => handle.resize(rows, cols),
         }
     }
 
@@ -52,6 +60,8 @@ impl Backend {
         match self {
             Backend::Ssh(handle) => handle.close(),
             Backend::Local(handle) => handle.close(),
+            #[cfg(unix)]
+            Backend::Daemon(handle) => handle.close(),
         }
     }
 }

@@ -2543,6 +2543,12 @@ fn keyboard_events(
                     text,
                     active_range_chars,
                 } => {
+                    if !text.is_empty() {
+                        // A fresh composition can begin in the same frame that
+                        // committed the previous one; its keys are the IME's
+                        // again.
+                        committed = false;
+                    }
                     st.ime.text = text;
                     st.ime.active_range = active_range_chars;
                     if st.ime.text.is_empty() && !has_composition {
@@ -2562,6 +2568,7 @@ fn keyboard_events(
                 egui::ImeEvent::Disabled => {
                     st.ime = Composition::default();
                     composing = false;
+                    committed = false;
                 }
                 egui::ImeEvent::Enabled => {}
                 // The terminal grid is not an editable text buffer; deleting
@@ -3490,6 +3497,37 @@ mod tests {
         assert_eq!(
             input_bytes(&mut st, vec![key(egui::Key::Backspace)]),
             b"\x7f"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)] // Disabled is the XIM fallback signal this test covers.
+    fn a_new_composition_after_a_commit_reserves_keys_again() {
+        let mut st = State::default();
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("你好".into())),
+                    preedit("ni"),
+                    key(egui::Key::Enter),
+                    egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+                ]
+            ),
+            "你好你".as_bytes()
+        );
+        // If the input method disappears, the same key is ordinary input
+        // again.
+        assert_eq!(
+            input_bytes(
+                &mut st,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("x".into())),
+                    egui::Event::Ime(egui::ImeEvent::Disabled),
+                    key(egui::Key::Enter),
+                ]
+            ),
+            "x\r".as_bytes()
         );
     }
 

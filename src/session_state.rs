@@ -80,6 +80,13 @@ pub struct PaneState {
     /// Whether this view was added below the previous one rather than beside
     /// it. Only meaningful for the second view onwards.
     pub stacked: bool,
+    /// The daemon-owned local session this view was attached to.
+    ///
+    /// Empty for an SSH view and for layouts written before the daemon
+    /// existed; the next save fills it in. Keeping it here is what lets a
+    /// recovery-started window find the shell that outlived the frozen one.
+    #[serde(default)]
+    pub daemon_id: String,
 }
 
 impl WindowState {
@@ -184,8 +191,14 @@ mod tests {
                 session: Session::new(Protocol::Ssh),
                 panes: vec![
                     PaneState::default(),
-                    PaneState { stacked: false },
-                    PaneState { stacked: true },
+                    PaneState {
+                        stacked: false,
+                        ..Default::default()
+                    },
+                    PaneState {
+                        stacked: true,
+                        ..Default::default()
+                    },
                 ],
                 focused: 2,
                 title: None,

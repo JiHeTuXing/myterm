@@ -743,6 +743,42 @@ impl Emulator {
         self.colors.apply(colors);
     }
 
+    /// Rebuild the screen from the output a session daemon kept while no view
+    /// was attached.
+    ///
+    /// The daemon replays raw bytes, so the screen, scrollback and terminal
+    /// modes come back together. Replies to queries in the replay are dropped:
+    /// the original shell already received its answer, and sending it again
+    /// would inject input the user never typed.
+    pub fn replay(&mut self, bytes: &[u8], truncated: bool) {
+        let bell = self.bell;
+        let clipboard = self.clipboard_request.take();
+        let resize = self.pending_resize.take();
+        let (rows, cols) = self.size();
+        self.reset_screen(rows, cols, self.scrollback_requested);
+        if truncated {
+            // The oldest output is gone. A reset at least keeps the surviving
+            // tail from being read as a continuation of a lost escape sequence.
+            self.parser.process(b"\x1bc");
+        }
+        let _ = self.feed_untracked(bytes);
+        self.bell = bell;
+        self.clipboard_request = clipboard;
+        self.pending_resize = resize;
+    }
+
+    /// Feed replayed output without repeating side effects: an old `OSC 52`
+    /// must not overwrite today's clipboard, and an old bell must not flash.
+    pub fn feed_replay(&mut self, bytes: &[u8]) {
+        let bell = self.bell;
+        let clipboard = self.clipboard_request.take();
+        let resize = self.pending_resize.take();
+        let _ = self.feed_untracked(bytes);
+        self.bell = bell;
+        self.clipboard_request = clipboard;
+        self.pending_resize = resize;
+    }
+
     /// Replace the screen with a blank one of the configured size.
     ///
     /// Reconnecting a tab keeps the view the user is looking at but starts the
@@ -2123,6 +2159,24 @@ mod tests {
         emu.feed_untracked(b"38;5;1m");
         emu.note_visible_if_changed(&before);
         assert_eq!(emu.visible_tick, start);
+    }
+
+    #[test]
+    fn replay_restores_the_screen_without_repeating_side_effects() {
+        let mut emu = Emulator::new(4, 20, 10);
+        emu.bell = 3;
+        emu.clipboard_request = None;
+        emu.replay(b"\x07\x1b]52;c;aGVsbG8=\x07hello\x1b[8;10;40t", false);
+        assert_eq!(emu.bell, 3, "an old bell must not flash again");
+        assert!(
+            emu.clipboard_request.is_none(),
+            "an old OSC 52 must not overwrite the clipboard"
+        );
+        assert!(
+            emu.pending_resize.is_none(),
+            "an old resize request must not move the live window"
+        );
+        assert!(emu.visible_text().contains("hello"));
     }
 
     #[test]

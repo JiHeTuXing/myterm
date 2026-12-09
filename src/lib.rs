@@ -16,6 +16,8 @@
 
 pub mod config;
 #[cfg(unix)]
+pub mod daemon;
+#[cfg(unix)]
 pub mod handoff;
 pub mod history;
 pub mod i18n;
@@ -27,16 +29,16 @@ pub mod line_drawing;
 pub mod persist;
 pub mod recovery;
 pub mod session_state;
+pub mod shortcuts;
 #[cfg(unix)]
 pub mod single_instance;
-pub mod shortcuts;
 pub mod ssh;
 pub mod startup;
 pub mod terminal;
 pub mod ui;
 pub mod util;
-pub mod watchdog;
 mod vault;
+pub mod watchdog;
 
 /// Serialises tests that rewrite process-wide environment variables.
 ///
