@@ -975,6 +975,18 @@ fn same_user(stream: &UnixStream) -> bool {
 // Client
 // ---------------------------------------------------------------------------
 
+/// Tell the daemon to end a session this attach created but could not hand to
+/// a view. `CLOSE_UNUSED` is safe even if a newer view attached in the
+/// meantime: the server leaves that view's shell alone.
+fn abandon_created_session(stream: &mut UnixStream, created: bool) {
+    if !created {
+        return;
+    }
+    if write_frame(stream, CLIENT_CLOSE_UNUSED, &[]).is_ok() {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
 /// One view's connection to a daemon-owned session.
 pub struct DaemonHandle {
     tx: mpsc::Sender<(u8, Vec<u8>)>,
@@ -1045,13 +1057,15 @@ impl DaemonHandle {
             data: replay,
             truncated,
         }) {
-            // The pane was restarted or closed before the replay landed. Do
-            // not send CLOSE: a newer attach may already be using the same
-            // session. Dropping the stream detaches it and the reaper owns it.
+            // The pane was restarted or closed before the replay landed.
+            // A session this attach created has no owner; CLOSE_UNUSED ends
+            // it without touching one a newer view already attached to.
+            abandon_created_session(&mut stream, created);
             return Err(io::Error::other("the view is gone"));
         }
         for chunk in rest.chunks(REPLAY_CHUNK) {
             if !sink.blocking_send(TermEvent::ReplayData(chunk.to_vec())) {
+                abandon_created_session(&mut stream, created);
                 return Err(io::Error::other("the view is gone"));
             }
         }

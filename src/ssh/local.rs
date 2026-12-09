@@ -122,10 +122,11 @@ pub(crate) struct RawPty {
 /// Start `shell` in a new pseudo-terminal without starting any threads.
 #[cfg(unix)]
 pub(crate) fn spawn_raw(shell: &str, cols: u16, rows: u16) -> Result<RawPty> {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
 
     let (program, args) = parse_shell(shell);
-    let winsize = libc::winsize {
+    let mut winsize = libc::winsize {
         ws_row: rows.max(2),
         ws_col: cols.max(2),
         ws_xpixel: 0,
@@ -136,13 +137,17 @@ pub(crate) fn spawn_raw(shell: &str, cols: u16, rows: u16) -> Result<RawPty> {
     let mut slave: libc::c_int = -1;
     // SAFETY: both fds are written by openpty on success and are ordinary
     // descriptors owned by this process afterwards.
+    //
+    // `openpty` takes `*mut termios` / `*mut winsize` on macOS and BSD but
+    // `*const` on Linux. Mutable pointers coerce to const on Linux, so this
+    // form compiles on both.
     let rc = unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &winsize,
+            std::ptr::null_mut(),
+            &mut winsize,
         )
     };
     if rc != 0 {
@@ -208,23 +213,27 @@ pub(crate) fn spawn_raw(shell: &str, cols: u16, rows: u16) -> Result<RawPty> {
     let mut envp: Vec<std::ffi::CString> = Vec::new();
     {
         let mut replaced = (false, false);
-        for (key, value) in std::env::vars() {
-            match key.as_str() {
-                "TERM" => {
-                    envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
-                    replaced.0 = true;
-                }
-                "COLORTERM" => {
-                    envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
-                    replaced.1 = true;
-                }
-                _ => {
-                    // A value with an interior NUL cannot be passed on; the
-                    // environment is user state, so skipping is better than
-                    // refusing to open a terminal.
-                    if let Ok(entry) = std::ffi::CString::new(format!("{key}={value}")) {
-                        envp.push(entry);
-                    }
+        // `vars()` panics on a non-UTF-8 entry, which is legal on Unix and
+        // used by some shells for binary-ish values. Work on the raw bytes.
+        for (key, value) in std::env::vars_os() {
+            let key = key.as_os_str().as_bytes();
+            let value = value.as_os_str().as_bytes();
+            if key == b"TERM" {
+                envp.push(std::ffi::CString::new("TERM=xterm-256color").unwrap());
+                replaced.0 = true;
+            } else if key == b"COLORTERM" {
+                envp.push(std::ffi::CString::new("COLORTERM=truecolor").unwrap());
+                replaced.1 = true;
+            } else {
+                // An entry with an interior NUL cannot be passed on; the
+                // environment is user state, so skipping is better than
+                // refusing to open a terminal.
+                let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
+                entry.extend_from_slice(key);
+                entry.push(b'=');
+                entry.extend_from_slice(value);
+                if let Ok(entry) = std::ffi::CString::new(entry) {
+                    envp.push(entry);
                 }
             }
         }
