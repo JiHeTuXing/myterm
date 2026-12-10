@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use calloop::ping::Ping;
@@ -19,18 +19,24 @@ use crate::event::ElementState;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static NOTICE: AtomicBool = AtomicBool::new(false);
+static FAILURE_REASON: OnceLock<&'static str> = OnceLock::new();
 const SPOT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT: usize = 128 * 1024;
 /// How long the helper waits for a forwarded event after a filtered key
 /// before asking the server whether it consumed the key silently. The old
 /// 16 ms confirmed too early: a forwarded event arriving later was then
 /// applied to the next key, or to a new focus epoch.
-const FORWARD_GRACE: Duration = Duration::from_millis(300);
+fn forward_grace() -> Duration {
+    let millis = std::env::var("MYTERM_XIM_FORWARD_GRACE_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(50);
+    Duration::from_millis(millis.clamp(20, 100))
+}
 pub(super) const KEY_WAIT_LIMIT: Duration = Duration::from_millis(200);
+const SELECTION_LIMIT: Duration = Duration::from_secs(1);
 /// The UI gives the helper a little longer than its own grace plus the server
 /// check, so a late `Confirmed` is not mistaken for a dead helper. It is still
 /// finite: after this the key is replayed through the local keyboard path.
-pub(super) const AWAIT_SERVER_LIMIT: Duration = Duration::from_millis(600);
+pub(super) const AWAIT_SERVER_LIMIT: Duration = Duration::from_millis(2500);
 
 pub fn configure(requested: bool, available: bool) {
     ENABLED.store(requested && available, Ordering::Release);
@@ -38,8 +44,12 @@ pub fn configure(requested: bool, available: bool) {
         failed("startup probe");
     }
 }
-pub fn take_notice() -> bool {
-    NOTICE.swap(false, Ordering::AcqRel)
+pub fn take_notice() -> Option<&'static str> {
+    if NOTICE.swap(false, Ordering::AcqRel) {
+        FAILURE_REASON.get().copied()
+    } else {
+        None
+    }
 }
 pub(crate) fn unavailable() -> bool {
     FAILED.load(Ordering::Acquire)
@@ -47,6 +57,7 @@ pub(crate) fn unavailable() -> bool {
 
 pub(super) fn failed(reason: &'static str) {
     if !FAILED.swap(true, Ordering::AcqRel) {
+        let _ = FAILURE_REASON.set(reason);
         NOTICE.store(true, Ordering::Release);
         let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(move || {
             if let Ok(mut output) = std::fs::OpenOptions::new()
@@ -137,6 +148,7 @@ pub(super) enum Message {
     Ime(u64, Window, ImeEvent),
     Reply { seq: u64, decision: KeyDecision, events: Vec<(Window, ImeEvent)> },
     Confirmed(u64),
+    SelectionTimedOut,
     Closed,
 }
 
@@ -337,6 +349,7 @@ fn uses_external_xim() -> bool {
 
 struct ServerSelection {
     window: Window,
+    idle_window: Window,
     owner: Window,
     selection: xlib::Atom,
     locales: xlib::Atom,
@@ -362,8 +375,10 @@ impl ServerSelection {
             let locales = (api.XInternAtom)(display, b"LOCALES\0".as_ptr().cast(), xlib::False);
             let root = (api.XDefaultRootWindow)(display);
             let window = (api.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0);
+            let idle_window = (api.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0);
             Ok(Self {
                 window,
+                idle_window,
                 selection,
                 owner,
                 locales,
@@ -371,7 +386,35 @@ impl ServerSelection {
         }
     }
 
-    fn check(&self, connection: &XConnection) -> io::Result<()> {
+    fn ensure_owner(&self, connection: &XConnection) -> io::Result<()> {
+        if unsafe { (connection.xlib.XGetSelectionOwner)(connection.display, self.selection) } != self.owner {
+            return Err(io::Error::other("XIM server owner changed"));
+        }
+        Ok(())
+    }
+
+    fn request(&self, connection: &XConnection, window: Window) {
+        let display = connection.display;
+        unsafe {
+            (connection.xlib.XConvertSelection)(display, self.selection, self.locales, self.locales, window, xlib::CurrentTime);
+            (connection.xlib.XFlush)(display);
+        }
+    }
+
+    fn idle_reply(&self, event: &XEvent) -> io::Result<bool> {
+        if event.get_type() != xlib::SelectionNotify { return Ok(false); }
+        let answer = unsafe { event.selection };
+        if answer.requestor != self.idle_window || answer.selection != self.selection || answer.target != self.locales {
+            return Ok(false);
+        }
+        // A matching reply proves the server answered; whether it supports the
+        // LOCALES target is a separate question. Treating a legal refusal as a
+        // dead server would disable input for an IM that never converted this
+        // target, which is the failure the idle probe exists to avoid.
+        Ok(true)
+    }
+
+    fn check_key(&self, connection: &XConnection) -> io::Result<()> {
         unsafe extern "C" fn matches_reply(
             _: *mut Display,
             event: *mut XEvent,
@@ -390,17 +433,9 @@ impl ServerSelection {
             )
         }
         let display = connection.display;
+        self.request(connection, self.window);
         unsafe {
-            (connection.xlib.XConvertSelection)(
-                display,
-                self.selection,
-                self.locales,
-                self.locales,
-                self.window,
-                xlib::CurrentTime,
-            );
-            (connection.xlib.XFlush)(display);
-            let until = Instant::now() + KEY_WAIT_LIMIT;
+            let until = Instant::now() + SELECTION_LIMIT * 2;
             let mut event = std::mem::MaybeUninit::uninit();
             while (connection.xlib.XCheckIfEvent)(
                 display,
@@ -410,15 +445,16 @@ impl ServerSelection {
             ) == 0 {
                 let mut fd = libc::pollfd { fd: (connection.xlib.XConnectionNumber)(display), events: libc::POLLIN, revents: 0 };
                 let remaining = until.saturating_duration_since(Instant::now());
-                if remaining.is_zero() { return Err(io::Error::other("XIM selection timed out")); }
-                if libc::poll(&mut fd, 1, remaining.as_millis().clamp(1, 8) as i32) < 0 &&
+                if remaining.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "XIM selection timed out")); }
+                if libc::poll(&mut fd, 1, remaining.as_millis().max(1) as i32) < 0 &&
                     io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                     return Err(io::Error::other("XIM selection did not answer"));
                 }
             }
-            if event.assume_init().selection.property == 0 {
-                return Err(io::Error::other("XIM selection has no owner"));
-            }
+            // A SelectionNotify with property None is still an answer: the
+            // server is alive but cannot convert LOCALES. The old probe treated
+            // that as success, and killing the helper over it would be a new
+            // launch-wide outage for IMs that do not implement this target.
         }
         Ok(())
     }
@@ -431,6 +467,81 @@ fn write_message(output: &mut impl Write, message: Message) -> io::Result<()> {
     }
     output.write_all(&line)?;
     output.write_all(b"\n")
+}
+
+struct PendingFilter {
+    seq: u64,
+    key: Key,
+    deadline: Instant,
+    ready: Option<Message>,
+}
+
+impl PendingFilter {
+    fn accepts_release_key(&self, key: &Key) -> bool {
+        self.key.pressed && !key.pressed && self.key.code == key.code && self.key.window == key.window
+    }
+
+    fn accepts_release(&self, request: &Request) -> bool {
+        matches!(request, Request::Key(_, key) if self.accepts_release_key(key))
+    }
+
+    fn matches(&self, window: Window, event: &ImeEvent) -> bool {
+        self.ready.is_none() && self.key.window == window && match event {
+            ImeEvent::Forward(key) => self.key.code == key.code && self.key.pressed == key.pressed && self.key.time == key.time,
+            ImeEvent::Start | ImeEvent::Update(..) | ImeEvent::End | ImeEvent::Commit(_) => true,
+            _ => false,
+        }
+    }
+}
+
+fn deliver_ready(pending: &mut VecDeque<PendingFilter>, output: &mut impl Write) -> io::Result<()> {
+    let mut wrote = false;
+    while let Some(reply) = pending.front_mut().and_then(|key| key.ready.take()) {
+        pending.pop_front();
+        write_message(output, reply)?;
+        wrote = true;
+    }
+    // The UI's key deadline runs from the moment the key was sent. Deliver a
+    // ready decision before the caller pumps X events: an XIM call in that pump
+    // can wait for the server, and a reply sitting in stdout's buffer for that
+    // long looks exactly like a stalled helper.
+    if wrote {
+        output.flush()?;
+    }
+    Ok(())
+}
+
+/// Feed XIM callbacks through the ordered pending queue.
+///
+/// A callback can arrive synchronously from `XFilterEvent` or later through the
+/// helper's callback channel. Both paths must resolve keys in the same order:
+/// entries before the matching one are consumed silently, the matching entry is
+/// consumed with the callback attached, and anything that matches no pending
+/// key belongs to an already-confirmed key and is forwarded as-is.
+fn dispatch_events(
+    pending: &mut VecDeque<PendingFilter>,
+    events: impl Iterator<Item = (Window, ImeEvent)>,
+    focus_epoch: u64,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    for (window, event) in events {
+        if let Some(index) = pending.iter().position(|key| key.matches(window, &event)) {
+            for _ in 0..index {
+                let press = pending.pop_front().unwrap();
+                write_message(output, Message::Reply {
+                    seq: press.seq, decision: KeyDecision::Consumed, events: Vec::new(),
+                })?;
+            }
+            let key = pending.pop_front().unwrap();
+            write_message(output, Message::Reply {
+                seq: key.seq, decision: KeyDecision::Consumed, events: vec![(window, event)],
+            })?;
+            deliver_ready(pending, output)?;
+        } else {
+            write_message(output, Message::Ime(focus_epoch, window, event))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn run_helper() -> io::Result<()> {
@@ -463,7 +574,9 @@ pub fn run_helper() -> io::Result<()> {
     })?;
     let mut focused = None;
     let mut focus_epoch = 0;
-    let mut unconfirmed: Option<(u64, Key, Instant, u64)> = None;
+    let mut pending = VecDeque::<PendingFilter>::with_capacity(2);
+    let mut deferred = None;
+    let forward_grace = forward_grace();
     let mut output = io::stdout().lock();
     let mut buffer = [0; 1024];
     let mut descriptors = [
@@ -479,16 +592,26 @@ pub fn run_helper() -> io::Result<()> {
         },
     ];
     let mut next_check = Instant::now() + Duration::from_secs(1);
+    let mut idle_attempts = 0;
+    let mut queued = false;
     loop {
         unsafe {
             libc::alarm(2);
         }
-        if descriptors[0].revents != 0 {
+        if descriptors[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(());
+        }
+        if descriptors[0].revents & libc::POLLIN != 0 {
             let len = socket.recv(&mut buffer)?;
             if len == 0 {
                 return Ok(());
             }
-            match serde_json::from_slice(&buffer[..len])? {
+            deferred = Some(serde_json::from_slice(&buffer[..len])?);
+        }
+        let request = deferred.take_if(|request| !queued && (pending.is_empty()
+            || (pending.len() == 1 && pending[0].accepts_release(request))));
+        if let Some(request) = request {
+            match request {
                 Request::Create(window) => {
                     ime.create_context(window, false)
                         .map_err(|err| io::Error::other(format!("{err:?}")))?;
@@ -506,6 +629,12 @@ pub fn run_helper() -> io::Result<()> {
                     }
                 }
                 Request::Focus(window, focus, epoch) => {
+                    // Anything already delivered belongs to the old focus
+                    // generation. Tag it before the epoch advances: the UI
+                    // must not apply a late commit to the window that is
+                    // regaining focus under a new epoch.
+                    dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                    output.flush()?;
                     focus_epoch = epoch;
                     if focus {
                         focused = Some(window);
@@ -519,25 +648,66 @@ pub fn run_helper() -> io::Result<()> {
                 }
                 Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
                 Request::Key(seq, key) => {
-                    for (window, event) in events.try_iter() {
-                        write_message(&mut output, Message::Ime(focus_epoch, window, event))?;
-                    }
+                    // Callbacks left over from the previous request belong to
+                    // earlier keys. Route them through the pending queue before
+                    // feeding this key, so a delayed forward still confirms its
+                    // own press rather than the key behind it.
+                    dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
                     let mut event = XEvent {
                         key: key.event(xconn.display),
                     };
                     let filtered =
                         unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
-                    let events: Vec<_> = events.try_iter().collect();
-                    let decision = if !filtered {
-                        KeyDecision::Dispatch
-                    } else if server.is_some() && events.is_empty() {
-                        unconfirmed = Some((seq, key, Instant::now() + FORWARD_GRACE, focus_epoch));
-                        KeyDecision::AwaitServer
+                    let mut synchronous: Vec<_> = events.try_iter().collect();
+                    // Xlib can invoke the IM callback synchronously inside
+                    // XFilterEvent. A pending press cannot see that callback
+                    // through the channel, so route a synchronous callback that
+                    // matches the press here; otherwise it would wait for the
+                    // full forward grace and probe even though XIM just spoke.
+                    if pending.len() == 1 && pending[0].ready.is_none() {
+                        if let Some(index) = synchronous
+                            .iter()
+                            .position(|(window, event)| pending[0].matches(*window, event))
+                        {
+                            let (window, event) = synchronous.remove(index);
+                            let press = pending.pop_front().unwrap();
+                            write_message(&mut output, Message::Reply {
+                                seq: press.seq, decision: KeyDecision::Consumed, events: vec![(window, event)],
+                            })?;
+                            output.flush()?;
+                        }
+                    }
+                    // A pinyin engine can consume the press silently and
+                    // forward only the release. When that release callback is
+                    // synchronous, the pair is already decided: deliver the
+                    // press and then the release in order instead of waiting
+                    // for the grace timer.
+                    let release_confirms_press = filtered
+                        && pending.len() == 1
+                        && pending[0].ready.is_none()
+                        && pending[0].accepts_release_key(&key)
+                        && synchronous.iter().any(|(window, event)| {
+                            matches!(event, ImeEvent::Forward(forward)
+                                if *window == key.window && forward.code == key.code
+                                    && !forward.pressed && forward.time == key.time)
+                        });
+                    if release_confirms_press {
+                        let press = pending.pop_front().unwrap();
+                        write_message(&mut output, Message::Reply {
+                            seq: press.seq, decision: KeyDecision::Consumed, events: Vec::new(),
+                        })?;
+                        write_message(&mut output, Message::Reply {
+                            seq, decision: KeyDecision::Consumed, events: synchronous,
+                        })?;
+                        output.flush()?;
                     } else {
-                        KeyDecision::Consumed
-                    };
-                    write_message(&mut output, Message::Reply { seq, decision, events })?;
-                    output.flush()?;
+                        let ready = if filtered && server.is_some() && synchronous.is_empty() { None } else {
+                            let decision = if filtered { KeyDecision::Consumed } else { KeyDecision::Dispatch };
+                            Some(Message::Reply { seq, decision, events: synchronous })
+                        };
+                        pending.push_back(PendingFilter { seq, key, deadline: Instant::now() + forward_grace, ready });
+                        deliver_ready(&mut pending, &mut output)?;
+                    }
                 }
             }
         }
@@ -550,6 +720,13 @@ pub fn run_helper() -> io::Result<()> {
                 (xconn.xlib.XNextEvent)(xconn.display, event.as_mut_ptr());
             }
             let mut event = unsafe { event.assume_init() };
+            if let Some(server) = &server {
+                if server.idle_reply(&event)? {
+                    idle_attempts = 0;
+                    next_check = Instant::now() + SELECTION_LIMIT;
+                    continue;
+                }
+            }
             if unsafe { (xconn.xlib.XFilterEvent)(&mut event, 0) } != 0 {
                 continue;
             }
@@ -567,45 +744,74 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
         }
-        for (window, event) in events.try_iter() {
-            let mut event_epoch = focus_epoch;
-            if let Some((seq, key, _, key_epoch)) = unconfirmed {
-                let confirmed = window == key.window && match &event {
-                    ImeEvent::Forward(forward) => forward.code == key.code && forward.pressed == key.pressed && forward.time == key.time,
-                    ImeEvent::Start | ImeEvent::Update(..) | ImeEvent::End | ImeEvent::Commit(_) => true,
-                    _ => false,
-                };
-                if confirmed {
-                    event_epoch = key_epoch;
-                    write_message(&mut output, Message::Confirmed(seq))?;
-                    unconfirmed = None;
-                }
-            }
-            write_message(&mut output, Message::Ime(event_epoch, window, event))?;
-        }
+        dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
         output.flush()?;
         let mut timeout = -1;
         if let Some(server) = &server {
-            let check_at = unconfirmed.map_or(next_check, |(_, _, at, _)| next_check.min(at));
+            let check_at = pending.front().map_or(next_check, |key| key.deadline);
             if Instant::now() >= check_at {
-                if unsafe { (xconn.xlib.XGetSelectionOwner)(xconn.display, server.selection) } != server.owner {
-                    return Err(io::Error::other("XIM server owner changed"));
-                }
-                server.check(&xconn)?;
-                if let Some((seq, _, _, _)) = unconfirmed.take() {
-                    write_message(&mut output, Message::Confirmed(seq))?;
+                if let Some(key) = pending.front() {
+                    let seq = key.seq;
+                    tracing::debug!(seq, "XIM await_server: filtered key without a forward or composition event");
+                    write_message(&mut output, Message::Reply {
+                        seq, decision: KeyDecision::AwaitServer, events: Vec::new(),
+                    })?;
                     output.flush()?;
+
+                    // The forward can arrive between the grace expiring and the
+                    // selection round trip. A live callback decides the key
+                    // without asking the server, and must not be left for the
+                    // pump to attach to the key behind it.
+                    dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                    output.flush()?;
+                    if pending.front().map_or(true, |key| key.seq != seq) {
+                        idle_attempts = 0;
+                    } else {
+                        unsafe { libc::alarm(3); }
+                        server.ensure_owner(&xconn)?;
+                        let check = server.check_key(&xconn);
+                        // Callbacks generated while the probe blocked are still
+                        // authoritative. Drain them before deciding the key, so
+                        // a late press cannot be delivered after its release or
+                        // masked by a selection timeout.
+                        dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                        output.flush()?;
+                        if pending.front().map_or(true, |key| key.seq != seq) {
+                            idle_attempts = 0;
+                        } else if let Err(error) = check {
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                write_message(&mut output, Message::SelectionTimedOut)?;
+                                output.flush()?;
+                            }
+                            return Err(error);
+                        } else {
+                            pending.pop_front();
+                            write_message(&mut output, Message::Confirmed(seq))?;
+                            deliver_ready(&mut pending, &mut output)?;
+                            output.flush()?;
+                            idle_attempts = 0;
+                        }
+                    }
+                } else {
+                    server.ensure_owner(&xconn)?;
+                    if idle_attempts < 2 {
+                        server.request(&xconn, server.idle_window);
+                        idle_attempts += 1;
+                    }
                 }
-                next_check = Instant::now() + Duration::from_secs(1);
+                next_check = Instant::now() + SELECTION_LIMIT;
             }
-            let wake = unconfirmed.map_or(next_check, |(_, _, at, _)| next_check.min(at));
+            let wake = pending.front().map_or(next_check, |key| key.deadline);
             timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
         }
-        let queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
+        queued = unsafe { (xconn.xlib.XPending)(xconn.display) } != 0;
+        let read_request = deferred.is_none() && (pending.is_empty() || (pending.len() == 1 && pending[0].key.pressed));
+        descriptors[0].events = if !queued && read_request { libc::POLLIN } else { 0 };
+        let buffered = deferred.is_some() && pending.is_empty();
         unsafe {
             libc::alarm(0);
         }
-        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if queued { 0 } else { timeout }) } < 0 {
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if queued || buffered { 0 } else { timeout }) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }

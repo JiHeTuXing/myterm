@@ -23,7 +23,7 @@ myterm 的 UI 由 eframe/egui/winit 承载，UI 线程同时是 X11 客户端。
 保留现有 egui/终端/SSH 架构，只重构 X11 输入边界：
 
 - **XIM 调用移出 UI 进程**，由可杀死的 `--xim-helper` 独占；
-- **按键所有权由 `KeyQueue` 串行化**，一次只把一个键交给 helper；
+- **按键按序确认**：UI 最多预发 8 个按下或释放事件；helper 一次只处理一个物理键，允许其紧随的释放事件进入 XIM，但不能越过另一个键或切焦请求；
 - **所有可等待的 X11 回复都有期限**，成功、协议错误和超时是三种不同结果；
 - **watchdog 只探测和重启 UI**，不把 X 探活放进 UI 的同步路径；
 - **输入法失效必须回到本地键盘**，不能因为丢失一个事件而永久吞键。
@@ -34,7 +34,7 @@ myterm 的 UI 由 eframe/egui/winit 承载，UI 线程同时是 X11 客户端。
 ## Invariants
 
 1. UI 线程不直接调用 `XOpenIM`、`XCreateIC`、`XSetICValues`、`XFilterEvent`。
-2. 同一时刻最多一个按键处于“已发送、未确认”状态；发送时记录期限。
+2. 只有队首能被确认，或因 `AwaitServer` 延长期限；预发不会刷新队首期限。确认后下一键获得自己的处理期限。
 3. 未确认键只允许回放到它自己的焦点 epoch；旧焦点的键不能进入新窗口。
 4. 每个期限都是有限的。积压可以暂缓普通期限，但不能越过硬期限。
 5. `check_void` 的 barrier 必须用同一连接上的一个有回复请求推进序号，再检查原
@@ -48,24 +48,33 @@ myterm 的 UI 由 eframe/egui/winit 承载，UI 线程同时是 X11 客户端。
 
 ## Key ownership state machine
 
+2026-12-10 延迟修订：之前每个按下/释放都要等 UI 收到确认后才能发送下一个，连打时累积事件循环往返。
+现在普通英文键收到匹配的 XIM Forward 就随最终回复交付，中文收到组词或提交事件也立即交付。
+有些拼音引擎组词时静默吃掉按下事件，只转发释放。属于同一个窗口和键码、且时间戳与释放请求匹配的转发证明 XIM 已处理到释放；此时按原顺序确认按下和释放，不等待定时器，也不向 shell 补发拼音。
+Xlib 可能在 `XFilterEvent` 内同步调用 IM 回调。同步回调和稍后从事件队列到达的回调走同一个待确认队列：先匹配队首键，再交付其余事件，因此同步转发的释放也能直接确认静默按下，迟到的按下不会被记到下一个键。
+没有回调不代表输入法未激活，不能据此直接向 shell 发送原键。只有过滤后仍无事件的键才走宽限及探活；
+宽限默认 50ms，可用 `MYTERM_XIM_FORWARD_GRACE_MS` 调整（20–100ms，重启生效）。
+普通按键的 UI 回复期限为 200ms。需要探测 XIM 服务器时，helper 发出 `AwaitServer`，UI 给队首键单独的 2.5 秒期限。可在 `RUST_LOG=winit=debug` 日志中按 `await_server` 查找进入探测的按键序号。
+
+空闲期间，helper 每秒检查 selection owner，向独立的请求窗口异步请求 `LOCALES`。一秒后仍未收到回复就重试一次。两次都没有回复时，只要原 owner 仍在，helper 继续处理输入并接收迟到的回复；空闲探活超时或拒绝回复都不退出 helper。实际按键需要探活时，用另一个窗口发起全新的请求，最多等两秒。这样空闲探测的迟到回包无法确认按键。按键探活超时后，普通键盘接管，横幅显示失败原因和本地时间。
+
 ```text
                  push(key)
                     |
                     v
   +------------- Idle -------------+
   |                                |
-  | start(now, 200ms)              | reply/confirmed
+  | head gets 200ms                | reply/confirmed
   v                                |
 Sent(key, seq, deadline) ----------+
   |  ^
-  |  | await_server(seq, 600ms)
+  |  | grace elapsed; probe server (UI limit 2.5s)
   |  +---------------- AwaitServer
   |
   | no message until deadline
   v
-TimedOut
-  |-- helper alive: ask server; replay if the key was not consumed
-  |-- helper dead:  replay in order, then disable XIM for this launch
+TimedOut / helper closed
+  |-- disable XIM, dismiss preedit, replay eligible keys in order
 ```
 
 `Commit` ends composition for text events, but keys that may be the accepting key stay
@@ -89,17 +98,34 @@ and must reach the shell.
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `tests/x11_ime_queue.rs` | 序号、单飞、连续切焦、旧 epoch、积压、`AwaitServer` 期限 |
+| `tests/x11_ime_queue.rs` | 8 事件预发上限、队首期限与顺序确认、连续切焦、旧 epoch、积压、`AwaitServer` 期限 |
+| `IME_CASE=latency ci/x11-ime.sh <binary>` | 20 次英文按下到本地 PTY 的 p95、20 键连打耗时及字节顺序；可设置 `IME_TEST_MODIFIERS=@im=none` 做对照，不含 SSH 和绘制回显 |
+| `IME_CASE=chinese-latency ci/x11-ime.sh <binary>` | 以 20ms 间隔输入 `nihao`，连续 20 次测选词空格到本地 PTY 收到「你好」的 p95，并核对全部 UTF-8 字节 |
 | `tests/x11_responsiveness.rs`（私有 Xvfb） | server grab 下窗口创建有界失败、恢复后成功、无效父窗口、DPI 刷新、`check_void` 健康路径与错误路径 |
 | `ci/x11-ime.sh` | 首键、重复粘贴、XIM 停止/恢复、慢回复、跨窗口焦点、输入法退出、中文提交、组词中 STOP 后的回退 |
 | `ci/x11-ime-start-stopped.sh` | 启动时 XIM server 未运行 |
+| `IME_CASE=startup-selection ci/x11-ime.sh <binary>` | 连续 20 次冷启动，每次丢弃一次 `LOCALES` 回复，等过空闲重试后再检查 helper 存活、终端接收输入和失败日志 |
 | `ci/x11-sync-calls.sh` | vendored X11 后端没有新增同步 XIM/Xlib 等待 |
 | `ci/x11-roundtrips.sh` | 空闲与持续重绘时没有应用发起的几何/属性/坐标查询 |
+
+2026-12-10 本机复测（ARM64 release、私有 Xvfb、fcitx 4.2.9.8、内置拼音、本地 PTY；旧版为修复前的 0.12.0）：
+
+| 指标 | 旧版 | 修复后 | 修复后 `@im=none` |
+| --- | ---: | ---: | ---: |
+| 中文选词 → PTY，20 次 p95 | 1497.4 ms | 51.4 ms | 不适用 |
+| 英文 20 键连打，全部到达 | 651.5 ms | 94.2 ms | 24.3 ms |
+| 英文单键 → PTY，20 次 p95 | 55.2 ms | 58.4 ms | 31.9 ms |
+
+选词和连打的队列延迟已消除大半；这轮英文单键未达到 50ms 或关闭 IME 基线 1.5 倍的目标。
+此处测量包含注入工具和终端事件循环，不是搜狗或 SSH 回显的现场验收结果。
 
 ## Residual risks
 
 - 真实 UKUI、讯飞插件和原厂图形驱动仍需 72 小时现场观察；Xvfb 不能替代。
 - helper 本身仍是一个进程；它被杀死后，正在组词的内容只能丢弃并回放原键。
+- 实际按键的 selection 探活超时仍会使 helper 退出并让本次启动禁用输入法；空闲探活不会。要继续使用输入法只能重启 myterm，恢复 helper 不属于当前实现。
+- 已排队的旧 Forward/Commit 在焦点切换前按旧 epoch 投递；异步晚到、且已无对应未确认键的回调仍按当前 epoch 投递，焦点切回同一 XID 时存在窄窗口。
+- 预发的 8 个事件排在 Focus/Remove 请求之前；XIM 极慢时切焦或销毁窗口会等前面的按键处理完。回退回放也可能重复一个已由未匹配 Forward 投递、但 Reply 尚未到达的键（窗口很窄）。
 - `check_void` 的 250ms 是上限，不是实时保证；服务器恢复后，已排队的请求仍会执行。
 - 字体与主题在启动时同步读取系统字体文件；这些路径通常是本地 `/usr/share/fonts`，
   但挂死的网络 home 仍可能推迟首帧。后续应把字体加载移到 worker。

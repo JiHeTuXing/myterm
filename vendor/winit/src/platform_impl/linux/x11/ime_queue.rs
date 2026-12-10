@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+const SEND_WINDOW: usize = 8;
+
 #[derive(Default)]
 pub(super) struct KeyQueue<T> {
     keys: VecDeque<(u64, T)>,
     sequence: u64,
+    sent: usize,
     deadline: Option<Instant>,
     hard_deadline: Option<Instant>,
     focus_epoch: u64,
@@ -16,6 +19,7 @@ impl<T: Copy> KeyQueue<T> {
         Self {
             keys: VecDeque::new(),
             sequence: 0,
+            sent: 0,
             deadline: None,
             hard_deadline: None,
             focus_epoch: 0,
@@ -68,22 +72,28 @@ impl<T: Copy> KeyQueue<T> {
     }
 
     pub fn start(&mut self, now: Instant, limit: Duration) -> Option<(u64, T)> {
-        let key = self.keys.front()?.1;
-        if self.deadline.is_some() {
+        if self.sent == SEND_WINDOW {
             return None;
         }
-        self.sequence = self.sequence.wrapping_add(1);
+        let key = self.keys.get(self.sent)?.1;
+        if self.sent == 0 {
+            self.arm(now, limit);
+        }
+        self.sent += 1;
+        Some((self.sequence.wrapping_add(self.sent as u64), key))
+    }
+
+    fn arm(&mut self, now: Instant, limit: Duration) {
         self.deadline = Some(now + limit);
         self.hard_deadline = Some(now + limit.saturating_mul(2));
         self.overdue_batches = 0;
-        Some((self.sequence, key))
     }
 
     /// Extend one in-flight key while the helper waits for XIM's forwarded
     /// event or a bounded server-liveness answer. The deadline remains finite;
     /// this is not an indefinite grace period.
     pub fn await_server(&mut self, sequence: u64, now: Instant, limit: Duration) -> bool {
-        if self.deadline.is_none() || self.sequence != sequence {
+        if self.inflight(sequence).is_err() {
             return false;
         }
         self.deadline = Some(now + limit);
@@ -93,31 +103,34 @@ impl<T: Copy> KeyQueue<T> {
     }
 
     pub fn inflight(&self, sequence: u64) -> Result<Option<T>, ()> {
-        if self.deadline.is_none() || self.sequence != sequence {
+        if self.sent == 0 || self.sequence.wrapping_add(1) != sequence {
             return Err(());
         }
         let &(epoch, key) = self.keys.front().ok_or(())?;
         Ok((epoch == self.focus_epoch).then_some(key))
     }
 
-    pub fn reply(&mut self, sequence: u64) -> Result<Option<T>, ()> {
+    pub fn reply(&mut self, sequence: u64, now: Instant, limit: Duration) -> Result<Option<T>, ()> {
         let key = self.inflight(sequence)?;
         self.keys.pop_front();
-        self.deadline = None;
-        self.hard_deadline = None;
+        self.sequence = sequence;
+        self.sent -= 1;
+        if self.sent == 0 {
+            self.deadline = None;
+            self.hard_deadline = None;
+        } else {
+            self.arm(now, limit);
+        }
         Ok(key)
     }
 
     pub fn lose_focus(&mut self) {
         self.focus_epoch = self.focus_epoch.wrapping_add(1);
-        if self.deadline.is_some() {
-            self.keys.truncate(1);
-        } else {
-            self.keys.clear();
-        }
+        self.keys.truncate(self.sent);
     }
 
     pub fn drain(&mut self) -> VecDeque<T> {
+        self.sent = 0;
         self.deadline = None;
         self.hard_deadline = None;
         self.keys

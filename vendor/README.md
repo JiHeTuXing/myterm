@@ -109,19 +109,29 @@ startup probe has a two-second budget. A separate `--xim-helper` owns the
 live XIM display, contexts, filters, focus and lookup calls. With no external
 XMODIFIERS (or `@im=local`), the helper runs Xlib's local input method and
 skips the external-server selection check. Cursor updates are coalesced per
-window at 50 ms intervals. The UI queues keys with a focus generation and keeps one
-helper request in flight. Its 200 ms deadline starts when sent. The helper sends
-the filter decision and immediate callbacks before it drains its X event queue.
+window at 50 ms intervals. The UI queues keys with a focus generation and sends up
+to eight events ahead. Only the queue head has a decision deadline (200 ms).
 A filtered key without callbacks is provisional for an external XIM: Xlib can
 report it as filtered even when fcitx is stopped. A matching forward or composition
-event confirms it; if there is no such event after 16 ms, the helper probes the
-server selection. It also probes once a second when idle. Merely owning a selection
+event confirms it; a matching forwarded release can also confirm a silent press
+of the same physical key. Synchronous callbacks from `XFilterEvent` and callbacks
+delivered later through the event channel share the same pending queue, so a
+release forward confirms its silent press either way. Other keys and focus
+changes cannot pass the pair.
+If there is no such event after 50 ms by default, the helper probes the
+server selection with a two-second budget. Idle probes use a separate requestor
+window and the normal event loop. A missed idle reply gets one retry after a
+second; idle timeouts and refusals are advisory and never end the helper. While
+the owner survives, the helper continues handling input and can receive a late
+reply. Merely owning a selection
 does not prove that the input method is answering. Ordinary unfiltered keys do not
-pay for a selection round trip. On failure, the UI dismisses preedit before
+pay for a selection round trip. A key probe that times out still ends the helper
+and falls back to XKB. On failure, the UI dismisses preedit before
 replaying unconfirmed keys in order. Keys invalidated by a focus change are not
 replayed into the new window, even on refocus to the same XID. The queue admits
 1024 press/release events before falling back to the local keyboard. The X event loop yields to redraws after 8 ms or 128
-events, checking the time between events. A stalled helper operation ends the helper after two seconds. The
+events, checking the time between events. The helper watchdog gives a key selection
+probe three seconds and other event-loop operations two seconds. The
 window then displays the input-method notice and handles keys through XKB.
 
 **5. Property and geometry reply budgets.** The backend loads

@@ -8,6 +8,7 @@ if [[ ${1:-} != --inside ]]; then
     cc -Wall -Werror -shared -fPIC "$(dirname "$0")/slow-xim.c" -o "$work/slow-xim.so" -ldl
     limit=180
     if [[ ${IME_CASE:-} == soak ]]; then limit=$((${SOAK_SECONDS:-600} + 90)); fi
+    if [[ ${IME_CASE:-} == startup-selection ]]; then limit=240; fi
     timeout "$limit" xvfb-run -a dbus-run-session -- env XDG_CONFIG_HOME="$work/config" \
         XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/runtime" \
         MYTERM_HOME="$work/profile" MYTERM_DISABLE_DAEMON=1 XMODIFIERS=@im=fcitx SHELL=/bin/sh \
@@ -21,12 +22,16 @@ app_pid=
 printf 'session_encryption_prompted = true\n' >"$MYTERM_HOME/config.toml"
 printf '[[session]]\nname = "test-shell"\nprotocol = "local"\n' >"$MYTERM_HOME/sessions.toml"
 addons=fcitx-classic-ui,fcitx-x11,fcitx-xim,fcitx-keyboard,fcitx-xkb,fcitx-xkbdbus,fcitx-dbus,fcitx-ipc
-if [[ ${IME_CASE:-} == chinese ]]; then
+if [[ ${IME_CASE:-} == chinese* ]]; then
     addons+=,fcitx-pinyin
     mkdir -p "$XDG_CONFIG_HOME/fcitx"
     printf '[Profile]\nEnabledIMList=fcitx-keyboard-us:True,pinyin:True\n' >"$XDG_CONFIG_HOME/fcitx/profile"
 fi
-fcitx -D -s 0 --disable all --enable "$addons" >"$work/fcitx.log" 2>&1 &
+server_env=()
+if [[ ${IME_CASE:-} == startup-selection ]]; then
+    server_env=(LD_PRELOAD="$work/slow-xim.so" DROP_XIM_SELECTION_FILE="$work/drop-selection")
+fi
+env "${server_env[@]}" fcitx -D -s 0 --disable all --enable "$addons" >"$work/fcitx.log" 2>&1 &
 ime_pid=$!
 cleanup() {
     status=$?
@@ -48,7 +53,7 @@ until_ready() {
 }
 server_ready() { xprop -root XIM_SERVERS | grep -q '@server=fcitx'; }
 until_ready server_ready
-if [[ ${IME_CASE:-} == chinese && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
+if [[ ${IME_CASE:-} == chinese* && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
     echo 'Private fcitx did not load the pinyin addon; install fcitx-pinyin and check its profile' >&2
     exit 1
 fi
@@ -57,7 +62,7 @@ find_window() {
     [[ -n $window ]] && LC_ALL=C xwininfo -id "$window" | grep -q 'Map State: IsViewable'
 }
 start_window() {
-    "$bin" "$@" >>"$work/app.log" 2>&1 &
+    XMODIFIERS="${IME_TEST_MODIFIERS:-$XMODIFIERS}" "$bin" "$@" >>"$work/app.log" 2>&1 &
     app_pid=$!
     until_ready find_window
     xdotool windowfocus --sync "$window"
@@ -73,10 +78,73 @@ type_marker() {
     until_ready test -f "$work/$1"
 }
 
+if [[ ${IME_CASE:-} == startup-selection ]]; then
+    for attempt in $(seq "${IME_STARTS:-20}"); do
+        "$bin" -s test-shell >>"$work/app.log" 2>&1 &
+        app_pid=$!
+        until_ready find_window
+        until_ready pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+        touch "$work/drop-selection"
+        until_ready test ! -e "$work/drop-selection"
+        # Wait past the idle retry and check the helper survived before any
+        # key can trigger a fresh key-probe selection request.
+        sleep 1.2
+        pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+        xdotool windowfocus --sync "$window" mousemove --window "$window" 750 450 click 1
+        type_marker "startup-$attempt"
+        pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+        kill "$app_pid"
+        wait "$app_pid" || true
+        app_pid=
+    done
+    if grep -Eq 'XIM helper exited|disabled for this launch' "$work/app.log"; then exit 1; fi
+    echo "PASS: ${IME_STARTS:-20} cold starts with a missed selection reply and working keyboard"
+    exit
+fi
 start_window -s test-shell
-if [[ ${IME_CASE:-} == chinese ]]; then
+if [[ ${IME_CASE:-} == latency ]]; then
     fcitx-remote -c
-    xdotool type --delay 45 "cat >$work/chinese"
+    xdotool type --delay 45 "stty -icanon -echo; cat >$work/input"
+    xdotool key Return
+    until_ready test -f "$work/input"
+    python3 - "$work/input" <<'PY'
+import pathlib, subprocess, sys, time
+
+output = pathlib.Path(sys.argv[1])
+def wait_for(expected):
+    deadline = time.monotonic() + 5
+    while output.read_bytes() != expected:
+        if time.monotonic() >= deadline:
+            sys.exit('timed out or received incorrect PTY input')
+        time.sleep(.001)
+
+samples = []
+expected = b''
+for char in 'abcdefghijklmnopqrst':
+    start = time.monotonic()
+    subprocess.run(['xdotool', 'keydown', char], check=True)
+    expected += char.encode()
+    wait_for(expected)
+    samples.append((time.monotonic() - start) * 1000)
+    subprocess.run(['xdotool', 'keyup', char], check=True)
+start = time.monotonic()
+subprocess.run(['xdotool', 'type', '--delay', '0', expected.decode()], check=True)
+wait_for(expected * 2)
+print(f'20 keydowns to local PTY: p95={sorted(samples)[18]:.1f} ms; '
+      f'20-key burst={(time.monotonic() - start) * 1000:.1f} ms')
+PY
+    if [[ ${IME_TEST_MODIFIERS:-$XMODIFIERS} == @im=fcitx ]]; then
+        pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+    fi
+    exit
+fi
+if [[ ${IME_CASE:-} == chinese* ]]; then
+    fcitx-remote -c
+    if [[ $IME_CASE == chinese-latency ]]; then
+        xdotool type --delay 45 "stty -icanon -echo; cat >$work/chinese"
+    else
+        xdotool type --delay 45 "cat >$work/chinese"
+    fi
     xdotool key Return
     until_ready test -f "$work/chinese"
     fcitx-remote -s pinyin
@@ -87,6 +155,26 @@ if [[ ${IME_CASE:-} == chinese ]]; then
                 org.fcitx.Fcitx.InputMethod.GetCurrentIM | grep -q 'string "pinyin"'
     }
     until_ready active_pinyin || { echo 'Private fcitx did not activate pinyin' >&2; exit 1; }
+    if [[ $IME_CASE == chinese-latency ]]; then
+        python3 - "$work/chinese" <<'PY'
+import pathlib, subprocess, sys, time
+
+output = pathlib.Path(sys.argv[1])
+samples = []
+for count in range(1, 21):
+    subprocess.run(['xdotool', 'type', '--delay', '20', 'nihao'], check=True)
+    start = time.monotonic()
+    subprocess.run(['xdotool', 'key', 'space'], check=True)
+    while output.read_bytes() != '你好'.encode() * count:
+        if time.monotonic() - start >= 5:
+            sys.exit('timed out or received incorrect Chinese commit')
+        time.sleep(.001)
+    samples.append((time.monotonic() - start) * 1000)
+print(f'20 candidate selections to local PTY: p95={sorted(samples)[18]:.1f} ms')
+PY
+        pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+        exit
+    fi
     xdotool type --delay 100 nihao
     xdotool key space
     sleep .3

@@ -3654,15 +3654,15 @@ impl eframe::App for App {
         // Count UI-thread progress even when eframe skips drawing a frame.
         self.heartbeat.beat();
         #[cfg(target_os = "linux")]
-        if winit::platform::x11::take_xim_failure() {
+        if let Some(reason) = winit::platform::x11::take_xim_failure() {
             if self.terminal_owns_focus(ctx) {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.pane_mut().view.want_focus = true;
                 }
             }
-            self.recovery_notice
-                .get_or_insert_with(Default::default)
-                .safe_mode = true;
+            let notice = self.recovery_notice.get_or_insert_with(Default::default);
+            notice.safe_mode = true;
+            notice.ime_failure = Some(format!("{} · {reason}", chrono::Local::now().format("%F %T")));
             ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -4228,6 +4228,7 @@ impl eframe::App for App {
 /// also reach a banner that is already on screen.
 #[derive(Default)]
 struct RecoveryNotice {
+    ime_failure: Option<String>,
     attempted: usize,
     no_password: usize,
     unrestored: usize,
@@ -4299,6 +4300,9 @@ impl RecoveryNotice {
                         dismiss
                     })
                     .inner;
+                if let Some(detail) = &self.ime_failure {
+                    ui.label(RichText::new(detail).small());
+                }
                 if let Some(path) = &self.report {
                     let report = t!("Report: {0}", path);
                     egui::ScrollArea::vertical()

@@ -122,13 +122,14 @@ impl EventProcessor {
             let Some(message) = self.ime_event_receiver.as_mut().and_then(|rx| rx.try_recv().ok()) else { break };
             match message {
                 Message::Closed => super::ime_bridge::failed("helper exit"),
+                Message::SelectionTimedOut => super::ime_bridge::failed("XIM selection timed out"),
                 Message::Ime(epoch, window, event) => {
                     if epoch == self.pending_keys.focus_epoch() || matches!(event, ImeEvent::Enabled | ImeEvent::Disabled) {
                         self.apply_ime(window, event, &mut callback);
                     }
                 },
                 Message::Confirmed(seq) => {
-                    if self.pending_keys.reply(seq).is_err() {
+                    if self.pending_keys.reply(seq, Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT).is_err() {
                         super::ime_bridge::failed("unexpected key confirmation");
                         break;
                     }
@@ -136,7 +137,7 @@ impl EventProcessor {
                 },
                 Message::Reply { seq, decision, events } => {
                     let provisional = matches!(decision, KeyDecision::AwaitServer);
-                    let result = if provisional { self.pending_keys.inflight(seq) } else { self.pending_keys.reply(seq) };
+                    let result = if provisional { self.pending_keys.inflight(seq) } else { self.pending_keys.reply(seq, Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) };
                     let Ok(key) = result else {
                         super::ime_bridge::failed("unexpected key reply");
                         break;
@@ -208,10 +209,12 @@ impl EventProcessor {
     }
 
     fn start_next_key(&mut self) {
-        let Some((seq, key)) = self.pending_keys.start(Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) else { return };
         let wt = Self::window_target(&self.target);
-        if !wt.ime.as_ref().is_some_and(|ime| ime.borrow_mut().send_key(seq, key)) {
-            super::ime_bridge::failed("key send failed");
+        while let Some((seq, key)) = self.pending_keys.start(Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) {
+            if !wt.ime.as_ref().is_some_and(|ime| ime.borrow_mut().send_key(seq, key)) {
+                super::ime_bridge::failed("key send failed");
+                break;
+            }
         }
     }
 
