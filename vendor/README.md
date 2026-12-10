@@ -126,7 +126,8 @@ the owner survives, the helper continues handling input and can receive a late
 reply. Merely owning a selection
 does not prove that the input method is answering. Ordinary unfiltered keys do not
 pay for a selection round trip. A key probe that times out suspends XIM instead:
-accepted keys are replayed locally, subsequent keys dispatch locally, and
+accepted keys are replayed locally, subsequent keys dispatch locally, callbacks
+are drained while suspended and until the next key enters the resumed path, and
 one-second idle probes resume the desktop path without ending the helper. A
 helper process exit or a change of selection owner still falls back for the
 launch. On failure, the UI dismisses preedit before replaying unconfirmed keys

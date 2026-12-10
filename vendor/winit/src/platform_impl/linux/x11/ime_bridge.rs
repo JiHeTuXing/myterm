@@ -350,6 +350,9 @@ fn uses_external_xim() -> bool {
 struct ServerSelection {
     window: Window,
     idle_window: Window,
+    /// Requestor window for recovery probes. It is recreated on every
+    /// suspension so a late reply to an older probe cannot resume the helper.
+    recovery_window: Window,
     owner: Window,
     selection: xlib::Atom,
     locales: xlib::Atom,
@@ -379,6 +382,7 @@ impl ServerSelection {
             Ok(Self {
                 window,
                 idle_window,
+                recovery_window: 0,
                 selection,
                 owner,
                 locales,
@@ -401,16 +405,33 @@ impl ServerSelection {
         }
     }
 
-    fn idle_reply(&self, event: &XEvent) -> io::Result<bool> {
+    fn renew_recovery_window(&mut self, connection: &XConnection) {
+        let display = connection.display;
+        unsafe {
+            if self.recovery_window != 0 {
+                (connection.xlib.XDestroyWindow)(display, self.recovery_window);
+            }
+            let root = (connection.xlib.XDefaultRootWindow)(display);
+            self.recovery_window = (connection.xlib.XCreateSimpleWindow)(display, root, 0, 0, 1, 1, 0, 0, 0);
+            (connection.xlib.XFlush)(display);
+        }
+    }
+
+    fn idle_reply(&self, connection: &XConnection, event: &XEvent, suspended: bool) -> io::Result<bool> {
         if event.get_type() != xlib::SelectionNotify { return Ok(false); }
+        let expected = if suspended { self.recovery_window } else { self.idle_window };
+        if expected == 0 { return Ok(false); }
         let answer = unsafe { event.selection };
-        if answer.requestor != self.idle_window || answer.selection != self.selection || answer.target != self.locales {
+        if answer.requestor != expected || answer.selection != self.selection || answer.target != self.locales {
             return Ok(false);
         }
         // A matching reply proves the server answered; whether it supports the
-        // LOCALES target is a separate question. Treating a legal refusal as a
-        // dead server would disable input for an IM that never converted this
-        // target, which is the failure the idle probe exists to avoid.
+        // LOCALES target is a separate question. A property None can also be
+        // the X server's synthesized reply when the owner has died between
+        // probes, so check the owner before treating it as recovery.
+        if answer.property == 0 {
+            self.ensure_owner(connection)?;
+        }
         Ok(true)
     }
 
@@ -560,7 +581,7 @@ pub fn run_helper() -> io::Result<()> {
         libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
     }
     let xconn = Arc::new(XConnection::new(None).map_err(io::Error::other)?);
-    let server = if uses_external_xim() {
+    let mut server = if uses_external_xim() {
         Some(ServerSelection::new(&xconn)?)
     } else {
         None
@@ -599,6 +620,10 @@ pub fn run_helper() -> io::Result<()> {
     // locally and idle probes keep looking for the server. Once one answers,
     // reset the XIM focus and resume the normal path.
     let mut suspended = false;
+    // After a resume, callbacks that belong to the ambiguous suspended key must
+    // not be applied on top of its local Dispatch. Suppress them until the next
+    // key enters the normal path.
+    let mut awaiting_key = false;
     // Window/context traffic must not touch a server that has not answered a
     // selection probe. Queue it for the resume, and keep only the latest spot
     // per window (the cursor can move many times during a suspension).
@@ -661,7 +686,7 @@ pub fn run_helper() -> io::Result<()> {
                     // generation. Tag it before the epoch advances: the UI
                     // must not apply a late commit to the window that is
                     // regaining focus under a new epoch.
-                    if suspended {
+                    if suspended || awaiting_key {
                         for _ in events.try_iter() {}
                     } else {
                         dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
@@ -700,6 +725,14 @@ pub fn run_helper() -> io::Result<()> {
                         })?;
                         output.flush()?;
                     } else {
+                        if awaiting_key {
+                            // Discard callbacks that arrived after the resume
+                            // but before this first key; they belong to the
+                            // ambiguous suspended key. Only then start the
+                            // resumed path and let this key's callbacks through.
+                            for _ in events.try_iter() {}
+                            awaiting_key = false;
+                        }
                         // Callbacks left over from the previous request belong to
                         // earlier keys. Route them through the pending queue before
                         // feeding this key, so a delayed forward still confirms its
@@ -774,14 +807,15 @@ pub fn run_helper() -> io::Result<()> {
             }
             let mut event = unsafe { event.assume_init() };
             if let Some(server) = &server {
-                if server.idle_reply(&event)? {
+                if server.idle_reply(&xconn, &event, suspended)? {
                     if suspended {
                         // A matching selection reply proves the server is
                         // answering again. Apply the window/context traffic
                         // that arrived while suspended, reset the XIM focus so
                         // the old preedit cannot survive, discard callbacks
                         // generated by the reset, then take the normal path.
-                        suspended = false;
+                        // Keep suspended set until the reset is drained so a
+                        // late callback cannot be applied to the local key.
                         for request in suspended_requests.drain(..) {
                             match request {
                                 Request::Create(window) => {
@@ -804,6 +838,8 @@ pub fn run_helper() -> io::Result<()> {
                             let _ = ime.focus(window);
                         }
                         for _ in events.try_iter() {}
+                        suspended = false;
+                        awaiting_key = true;
                         eprintln!("[myterm] XIM probe answered; resuming desktop input");
                     }
                     idle_attempts = 0;
@@ -828,14 +864,14 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
         }
-        if suspended {
+        if suspended || awaiting_key {
             for _ in events.try_iter() {}
         } else {
             dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
         }
         output.flush()?;
         let mut timeout = -1;
-        if let Some(server) = &server {
+        if let Some(server) = &mut server {
             let check_at = pending.front().map_or(next_check, |key| key.deadline);
             if Instant::now() >= check_at {
                 if let Some(key) = pending.front() {
@@ -872,8 +908,10 @@ pub fn run_helper() -> io::Result<()> {
                                 // answer this probe in two seconds. Do not take
                                 // the whole launch down: tell the UI, replay the
                                 // keys this helper already accepted locally,
-                                // and keep probing from the idle path. A late
-                                // commit from the ambiguous key is discarded.
+                                // and keep probing from the idle path. Late
+                                // callbacks for this key are discarded while
+                                // suspended and until the next key enters the
+                                // resumed path.
                                 write_message(&mut output, Message::SelectionTimedOut)?;
                                 while let Some(key) = pending.pop_front() {
                                     write_message(&mut output, Message::Reply {
@@ -882,6 +920,7 @@ pub fn run_helper() -> io::Result<()> {
                                 }
                                 output.flush()?;
                                 for _ in events.try_iter() {}
+                                server.renew_recovery_window(&xconn);
                                 suspended = true;
                                 idle_attempts = 0;
                                 eprintln!("[myterm] XIM probe timed out; using local input until the server answers");
@@ -899,10 +938,12 @@ pub fn run_helper() -> io::Result<()> {
                 } else {
                     if suspended {
                         // Recovery probes are advisory and repeat every second;
-                        // they never decide a key or end the helper. Do not make
-                        // a synchronous owner query while the server is slow:
-                        // the watchdog must not turn a probe stall into an exit.
-                        server.request(&xconn, server.idle_window);
+                        // they never decide a key or end the helper. Recreate the
+                        // requestor so a reply already queued for the failed
+                        // probe cannot count as a fresh answer, and verify the
+                        // original owner before sending.
+                        server.ensure_owner(&xconn)?;
+                        server.request(&xconn, server.recovery_window);
                         idle_attempts = 0;
                     } else {
                         server.ensure_owner(&xconn)?;
