@@ -1533,7 +1533,7 @@ pub fn show(
     // A terminal with history needs a thumb that says how much of it there is
     // and where in it the user is standing: without one, scrolling back looks
     // exactly like a screen that stopped updating.
-    if scrollbar(ui, emu, cells, style, rows) {
+    if scrollbar(ui, emu, cells, rows) {
         ui.ctx().request_repaint();
     }
     let (term_state, alternate_generation) = {
@@ -2372,14 +2372,8 @@ fn trim_sentence_punctuation<'a>(url: &'a str, scheme: &str) -> &'a str {
 /// It only appears once there is anything to scroll back through, so a fresh
 /// screen keeps every pixel. Dragging it walks the scrollback; clicking beside
 /// it jumps the view to that point.
-fn scrollbar(
-    ui: &mut Ui,
-    emu: &Arc<Mutex<Emulator>>,
-    cells: Rect,
-    style: &Style<'_>,
-    rows: u16,
-) -> bool {
-    let (history, offset) = {
+fn scrollbar(ui: &mut Ui, emu: &Arc<Mutex<Emulator>>, cells: Rect, rows: u16) -> bool {
+    let (history, mut offset) = {
         let mut term = emu.lock().unwrap();
         (term.history_len(), term.scroll_offset)
     };
@@ -2402,15 +2396,6 @@ fn scrollbar(
     let floor = 14.0f32.min(track.height());
     let thumb_h = (track.height() * (rows as f32 / total)).clamp(floor, track.height());
     let scrollable = track.height() - thumb_h;
-    let progress = if history == 0 {
-        0.0
-    } else {
-        (offset as f32 / history as f32).clamp(0.0, 1.0)
-    };
-    let thumb = Rect::from_min_size(
-        Pos2::new(track.left(), track.top() + scrollable * progress),
-        Vec2::new(track.width(), thumb_h),
-    );
     let accent = crate::ui::theme::accent(ui);
     let idle = crate::ui::theme::muted(ui).gamma_multiply(0.55);
     let response = ui.interact(
@@ -2418,23 +2403,23 @@ fn scrollbar(
         ui.id().with("scrollbar"),
         Sense::click_and_drag(),
     );
-    if response.dragged() || response.dragged_by(egui::PointerButton::Primary) {
+    let previous = offset;
+    if scrollable > 0.0 && (response.dragged() || response.clicked()) {
         if let Some(pos) = response.interact_pointer_pos() {
-            let fraction = ((pos.y - track.top() - thumb_h / 2.0) / scrollable).clamp(0.0, 1.0);
-            let target = (fraction * history as f32).round() as usize;
-            emu.lock().unwrap().scroll_to(target);
-            return true;
+            let fraction = (pos.y - track.top() - thumb_h / 2.0) / scrollable;
+            offset = emu
+                .lock()
+                .unwrap()
+                .scroll_to(scrollbar_offset(history, fraction));
         }
     }
-    if response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let fraction = ((pos.y - track.top()) / track.height()).clamp(0.0, 1.0);
-            let target = (fraction * history as f32).round() as usize;
-            emu.lock().unwrap().scroll_to(target);
-            return true;
-        }
-    }
-    let _ = style;
+    let thumb = Rect::from_min_size(
+        Pos2::new(
+            track.left(),
+            track.top() + scrollable * scrollbar_fraction(history, offset),
+        ),
+        Vec2::new(track.width(), thumb_h),
+    );
     ui.painter()
         .rect_filled(track, CornerRadius::same(2), idle.gamma_multiply(0.35));
     ui.painter().rect_filled(
@@ -2446,7 +2431,15 @@ fn scrollbar(
             idle
         },
     );
-    false
+    offset != previous
+}
+
+fn scrollbar_fraction(history: usize, offset: usize) -> f32 {
+    history.saturating_sub(offset) as f32 / history as f32
+}
+
+fn scrollbar_offset(history: usize, fraction: f32) -> usize {
+    ((1.0 - fraction.clamp(0.0, 1.0)) * history as f32).round() as usize
 }
 
 fn type_report(
@@ -2834,6 +2827,63 @@ pub const RELEASE: u16 = MOUSE_RELEASE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_live_screen_is_at_the_bottom() {
+        assert_eq!(scrollbar_fraction(17, 0), 1.0);
+        assert_eq!(scrollbar_fraction(17, 17), 0.0);
+        assert_eq!(scrollbar_offset(17, 1.1), 0);
+        assert_eq!(scrollbar_offset(17, -0.1), 17);
+        for offset in 0..=17 {
+            assert_eq!(scrollbar_offset(17, scrollbar_fraction(17, offset)), offset);
+        }
+    }
+
+    #[test]
+    fn scrollbar_click_and_drag_reach_both_ends() {
+        let emu = Arc::new(Mutex::new(Emulator::new(5, 10, 100)));
+        emu.lock().unwrap().feed(&b"row\r\n".repeat(30));
+        let history = emu.lock().unwrap().history_len();
+        let cells = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 200.0));
+        let ctx = Context::default();
+        let frame = |events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                scrollbar(ui, &emu, cells, 5);
+            });
+            output.textures_delta.clear();
+            let thumb = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect.width() == 4.0 => Some(rect.rect),
+                    _ => None,
+                })
+                .expect("thumb must also be painted during interaction");
+            (emu.lock().unwrap().scroll_offset, thumb)
+        };
+        let top = Pos2::new(97.0, 2.0);
+        let bottom = Pos2::new(97.0, 198.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (offset, thumb) = frame(vec![]);
+        assert!(thumb.height() < cells.height(), "the track is not the thumb");
+        assert_eq!((offset, thumb.bottom()), (0, cells.bottom()));
+        frame(vec![egui::Event::PointerMoved(top), button(top, true)]);
+        let (offset, thumb) = frame(vec![button(top, false)]);
+        assert_eq!((offset, thumb.top()), (history, cells.top()));
+        frame(vec![button(top, true)]);
+        let (offset, thumb) = frame(vec![egui::Event::PointerMoved(bottom)]);
+        assert_eq!((offset, thumb.bottom()), (0, cells.bottom()));
+    }
 
     /// The follow trigger only needs to know "may this have changed the cwd".
     /// False positives cost one probe; the words are never used as a path.
