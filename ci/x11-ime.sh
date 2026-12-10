@@ -22,7 +22,7 @@ app_pid=
 printf 'session_encryption_prompted = true\n' >"$MYTERM_HOME/config.toml"
 printf '[[session]]\nname = "test-shell"\nprotocol = "local"\n' >"$MYTERM_HOME/sessions.toml"
 addons=fcitx-classic-ui,fcitx-x11,fcitx-xim,fcitx-keyboard,fcitx-xkb,fcitx-xkbdbus,fcitx-dbus,fcitx-ipc
-if [[ ${IME_CASE:-} == chinese* ]]; then
+if [[ ${IME_CASE:-} == chinese* || ${IME_CASE:-} == recover-selection ]]; then
     addons+=,fcitx-pinyin
     mkdir -p "$XDG_CONFIG_HOME/fcitx"
     printf '[Profile]\nEnabledIMList=fcitx-keyboard-us:True,pinyin:True\n' >"$XDG_CONFIG_HOME/fcitx/profile"
@@ -52,8 +52,13 @@ until_ready() {
     return 1
 }
 server_ready() { xprop -root XIM_SERVERS | grep -q '@server=fcitx'; }
+active_pinyin() {
+    [[ $(fcitx-remote) == 2 ]] &&
+        dbus-send --print-reply --dest="org.fcitx.Fcitx-${DISPLAY#:}" /inputmethod \
+            org.fcitx.Fcitx.InputMethod.GetCurrentIM | grep -q 'string "pinyin"'
+}
 until_ready server_ready
-if [[ ${IME_CASE:-} == chinese* && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
+if [[ ( ${IME_CASE:-} == chinese* || ${IME_CASE:-} == recover-selection ) && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
     echo 'Private fcitx did not load the pinyin addon; install fcitx-pinyin and check its profile' >&2
     exit 1
 fi
@@ -99,6 +104,66 @@ if [[ ${IME_CASE:-} == startup-selection ]]; then
     done
     if grep -Eq 'XIM helper exited|disabled for this launch' "$work/app.log"; then exit 1; fi
     echo "PASS: ${IME_STARTS:-20} cold starts with a missed selection reply and working keyboard"
+    exit
+fi
+if [[ ${IME_CASE:-} == recover-selection ]]; then
+    start_window -s test-shell
+    fcitx-remote -c
+    xdotool type --delay 45 "stty -icanon -echo; cat >$work/recovered"
+    xdotool key Return
+    until_ready test -f "$work/recovered"
+    # A stopped input-method process keeps owning the selection but never
+    # answers the key probe. The helper must suspend instead of disabling the
+    # launch.
+    kill -STOP "$ime_pid"
+    xdotool key a
+    python3 - "$work/recovered" <<'PY'
+import pathlib, sys, time
+
+output = pathlib.Path(sys.argv[1])
+deadline = time.monotonic() + 8
+while output.read_bytes() != b'a':
+    if time.monotonic() >= deadline:
+        sys.exit(f'expected local replay of a, got {output.read_bytes()!r}')
+    time.sleep(.01)
+PY
+    pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+    if grep -q 'disabled for this launch' "$work/app.log"; then
+        echo 'selection timeout disabled the launch instead of suspending XIM' >&2
+        exit 1
+    fi
+    until_ready grep -q 'using local input until the server answers' "$work/app.log"
+    xdotool key b
+    python3 - "$work/recovered" <<'PY'
+import pathlib, sys, time
+
+output = pathlib.Path(sys.argv[1])
+deadline = time.monotonic() + 5
+while output.read_bytes() != b'ab':
+    if time.monotonic() >= deadline:
+        sys.exit(f'expected ab while suspended, got {output.read_bytes()!r}')
+    time.sleep(.01)
+PY
+    kill -CONT "$ime_pid"
+    until_ready grep -q 'resuming desktop input' "$work/app.log"
+    fcitx-remote -s pinyin
+    fcitx-remote -o
+    until_ready active_pinyin || { echo 'Private fcitx did not activate pinyin after recovery' >&2; exit 1; }
+    xdotool type --delay 45 nihao
+    xdotool key space
+    python3 - "$work/recovered" <<'PY'
+import pathlib, sys, time
+
+output = pathlib.Path(sys.argv[1])
+expected = 'ab你好'.encode()
+deadline = time.monotonic() + 8
+while output.read_bytes() != expected:
+    if time.monotonic() >= deadline:
+        sys.exit(f'expected {expected!r} after recovery, got {output.read_bytes()!r}')
+    time.sleep(.01)
+PY
+    pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+    echo 'PASS: key probe timeout suspended XIM and recovered without relaunching'
     exit
 fi
 start_window -s test-shell
@@ -149,11 +214,6 @@ if [[ ${IME_CASE:-} == chinese* ]]; then
     until_ready test -f "$work/chinese"
     fcitx-remote -s pinyin
     fcitx-remote -o
-    active_pinyin() {
-        [[ $(fcitx-remote) == 2 ]] &&
-            dbus-send --print-reply --dest="org.fcitx.Fcitx-${DISPLAY#:}" /inputmethod \
-                org.fcitx.Fcitx.InputMethod.GetCurrentIM | grep -q 'string "pinyin"'
-    }
     until_ready active_pinyin || { echo 'Private fcitx did not activate pinyin' >&2; exit 1; }
     if [[ $IME_CASE == chinese-latency ]]; then
         python3 - "$work/chinese" <<'PY'
@@ -271,8 +331,11 @@ sleep .5
 xdotool key Return
 until_ready test -f "$work/first_paste"
 helper_stopped() { ! pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; }
-until_ready helper_stopped
-until_ready grep -q 'disabled for this launch' "$work/app.log"
+# A stopped fcitx can either suspend the helper (the recover-selection case
+# proves that path deterministically) or exceed the UI's AwaitServer deadline
+# on a slower machine. Both must keep the terminal usable; only the permanent
+# case logs the disabled banner.
+until_ready grep -Eq 'using local input until the server answers|disabled for this launch' "$work/app.log"
 type_marker fallback
 python3 -c 'print("a" * 10240, end="")' >"$work/payload"
 xclip -selection clipboard -i <"$work/payload" >/dev/null 2>&1

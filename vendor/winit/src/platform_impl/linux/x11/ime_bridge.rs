@@ -594,6 +594,16 @@ pub fn run_helper() -> io::Result<()> {
     let mut next_check = Instant::now() + Duration::from_secs(1);
     let mut idle_attempts = 0;
     let mut queued = false;
+    // A selection probe can fail while the XIM itself is only slow. In that
+    // state the helper must not kill the launch: every key is dispatched
+    // locally and idle probes keep looking for the server. Once one answers,
+    // reset the XIM focus and resume the normal path.
+    let mut suspended = false;
+    // Window/context traffic must not touch a server that has not answered a
+    // selection probe. Queue it for the resume, and keep only the latest spot
+    // per window (the cursor can move many times during a suspension).
+    let mut suspended_requests: Vec<Request> = Vec::new();
+    let mut suspended_spots: HashMap<Window, (i16, i16)> = HashMap::new();
     loop {
         unsafe {
             libc::alarm(2);
@@ -613,19 +623,37 @@ pub fn run_helper() -> io::Result<()> {
         if let Some(request) = request {
             match request {
                 Request::Create(window) => {
-                    ime.create_context(window, false)
-                        .map_err(|err| io::Error::other(format!("{err:?}")))?;
+                    if suspended {
+                        if suspended_requests.len() < 256 {
+                            suspended_requests.push(Request::Create(window));
+                        }
+                    } else {
+                        ime.create_context(window, false)
+                            .map_err(|err| io::Error::other(format!("{err:?}")))?;
+                    }
                 }
                 Request::Remove(window) => {
-                    let _ = ime.remove_context(window);
+                    if suspended {
+                        if suspended_requests.len() < 256 {
+                            suspended_requests.push(Request::Remove(window));
+                        }
+                    } else {
+                        let _ = ime.remove_context(window);
+                    }
                 }
                 Request::Allow(window, allowed) => {
-                    ime.set_ime_allowed(window, allowed);
-                    if ime.is_ime_allowed(window) != allowed {
-                        return Err(io::Error::other("could not create input context"));
-                    }
-                    if focused == Some(window) {
-                        let _ = ime.focus(window);
+                    if suspended {
+                        if suspended_requests.len() < 256 {
+                            suspended_requests.push(Request::Allow(window, allowed));
+                        }
+                    } else {
+                        ime.set_ime_allowed(window, allowed);
+                        if ime.is_ime_allowed(window) != allowed {
+                            return Err(io::Error::other("could not create input context"));
+                        }
+                        if focused == Some(window) {
+                            let _ = ime.focus(window);
+                        }
                     }
                 }
                 Request::Focus(window, focus, epoch) => {
@@ -633,80 +661,105 @@ pub fn run_helper() -> io::Result<()> {
                     // generation. Tag it before the epoch advances: the UI
                     // must not apply a late commit to the window that is
                     // regaining focus under a new epoch.
-                    dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                    if suspended {
+                        for _ in events.try_iter() {}
+                    } else {
+                        dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                    }
                     output.flush()?;
                     focus_epoch = epoch;
                     if focus {
                         focused = Some(window);
-                        let _ = ime.focus(window);
+                        if !suspended {
+                            let _ = ime.focus(window);
+                        }
                     } else {
                         if focused == Some(window) {
                             focused = None;
                         }
-                        let _ = ime.unfocus(window);
-                    }
-                }
-                Request::Spot(window, x, y) => ime.send_xim_spot(window, x, y),
-                Request::Key(seq, key) => {
-                    // Callbacks left over from the previous request belong to
-                    // earlier keys. Route them through the pending queue before
-                    // feeding this key, so a delayed forward still confirms its
-                    // own press rather than the key behind it.
-                    dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
-                    let mut event = XEvent {
-                        key: key.event(xconn.display),
-                    };
-                    let filtered =
-                        unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
-                    let mut synchronous: Vec<_> = events.try_iter().collect();
-                    // Xlib can invoke the IM callback synchronously inside
-                    // XFilterEvent. A pending press cannot see that callback
-                    // through the channel, so route a synchronous callback that
-                    // matches the press here; otherwise it would wait for the
-                    // full forward grace and probe even though XIM just spoke.
-                    if pending.len() == 1 && pending[0].ready.is_none() {
-                        if let Some(index) = synchronous
-                            .iter()
-                            .position(|(window, event)| pending[0].matches(*window, event))
-                        {
-                            let (window, event) = synchronous.remove(index);
-                            let press = pending.pop_front().unwrap();
-                            write_message(&mut output, Message::Reply {
-                                seq: press.seq, decision: KeyDecision::Consumed, events: vec![(window, event)],
-                            })?;
-                            output.flush()?;
+                        if !suspended {
+                            let _ = ime.unfocus(window);
                         }
                     }
-                    // A pinyin engine can consume the press silently and
-                    // forward only the release. When that release callback is
-                    // synchronous, the pair is already decided: deliver the
-                    // press and then the release in order instead of waiting
-                    // for the grace timer.
-                    let release_confirms_press = filtered
-                        && pending.len() == 1
-                        && pending[0].ready.is_none()
-                        && pending[0].accepts_release_key(&key)
-                        && synchronous.iter().any(|(window, event)| {
-                            matches!(event, ImeEvent::Forward(forward)
-                                if *window == key.window && forward.code == key.code
-                                    && !forward.pressed && forward.time == key.time)
-                        });
-                    if release_confirms_press {
-                        let press = pending.pop_front().unwrap();
+                }
+                Request::Spot(window, x, y) => {
+                    if suspended {
+                        suspended_spots.insert(window, (x, y));
+                    } else {
+                        ime.send_xim_spot(window, x, y);
+                    }
+                }
+                Request::Key(seq, key) => {
+                    if suspended {
+                        // Do not feed keys to an unverified IM. The UI sees a
+                        // normal Dispatch and types them while the idle probe
+                        // keeps checking whether the server is answering again.
+                        for _ in events.try_iter() {}
                         write_message(&mut output, Message::Reply {
-                            seq: press.seq, decision: KeyDecision::Consumed, events: Vec::new(),
-                        })?;
-                        write_message(&mut output, Message::Reply {
-                            seq, decision: KeyDecision::Consumed, events: synchronous,
+                            seq, decision: KeyDecision::Dispatch, events: Vec::new(),
                         })?;
                         output.flush()?;
                     } else {
-                        let ready = if filtered && server.is_some() && synchronous.is_empty() { None } else {
-                            let decision = if filtered { KeyDecision::Consumed } else { KeyDecision::Dispatch };
-                            Some(Message::Reply { seq, decision, events: synchronous })
+                        // Callbacks left over from the previous request belong to
+                        // earlier keys. Route them through the pending queue before
+                        // feeding this key, so a delayed forward still confirms its
+                        // own press rather than the key behind it.
+                        dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+                        let mut event = XEvent {
+                            key: key.event(xconn.display),
                         };
-                        pending.push_back(PendingFilter { seq, key, deadline: Instant::now() + forward_grace, ready });
-                        deliver_ready(&mut pending, &mut output)?;
+                        let filtered =
+                            unsafe { (xconn.xlib.XFilterEvent)(&mut event, key.window) } != 0;
+                        let mut synchronous: Vec<_> = events.try_iter().collect();
+                        // Xlib can invoke the IM callback synchronously inside
+                        // XFilterEvent. A pending press cannot see that callback
+                        // through the channel, so route a synchronous callback that
+                        // matches the press here; otherwise it would wait for the
+                        // full forward grace and probe even though XIM just spoke.
+                        if pending.len() == 1 && pending[0].ready.is_none() {
+                            if let Some(index) = synchronous
+                                .iter()
+                                .position(|(window, event)| pending[0].matches(*window, event))
+                            {
+                                let (window, event) = synchronous.remove(index);
+                                let press = pending.pop_front().unwrap();
+                                write_message(&mut output, Message::Reply {
+                                    seq: press.seq, decision: KeyDecision::Consumed, events: vec![(window, event)],
+                                })?;
+                                output.flush()?;
+                            }
+                        }
+                        // A pinyin engine can consume the press silently and
+                        // forward only the release. When that release callback is
+                        // synchronous, the pair is already decided: deliver the
+                        // press and then the release in order instead of waiting
+                        // for the grace timer.
+                        let release_confirms_press = filtered
+                            && pending.len() == 1
+                            && pending[0].ready.is_none()
+                            && pending[0].accepts_release_key(&key)
+                            && synchronous.iter().any(|(window, event)| {
+                                matches!(event, ImeEvent::Forward(forward)
+                                    if *window == key.window && forward.code == key.code
+                                        && !forward.pressed && forward.time == key.time)
+                            });
+                        if release_confirms_press {
+                            let press = pending.pop_front().unwrap();
+                            write_message(&mut output, Message::Reply {
+                                seq: press.seq, decision: KeyDecision::Consumed, events: Vec::new(),
+                            })?;
+                            write_message(&mut output, Message::Reply {
+                                seq, decision: KeyDecision::Consumed, events: synchronous,
+                            })?;
+                            output.flush()?;
+                        } else {
+                            let ready = if filtered && server.is_some() && synchronous.is_empty() { None } else {
+                                let decision = if filtered { KeyDecision::Consumed } else { KeyDecision::Dispatch };
+                                Some(Message::Reply { seq, decision, events: synchronous })
+                            };
+                            pending.push_back(PendingFilter { seq, key, deadline: Instant::now() + forward_grace, ready });
+                            deliver_ready(&mut pending, &mut output)?;
+                        }
                     }
                 }
             }
@@ -722,6 +775,37 @@ pub fn run_helper() -> io::Result<()> {
             let mut event = unsafe { event.assume_init() };
             if let Some(server) = &server {
                 if server.idle_reply(&event)? {
+                    if suspended {
+                        // A matching selection reply proves the server is
+                        // answering again. Apply the window/context traffic
+                        // that arrived while suspended, reset the XIM focus so
+                        // the old preedit cannot survive, discard callbacks
+                        // generated by the reset, then take the normal path.
+                        suspended = false;
+                        for request in suspended_requests.drain(..) {
+                            match request {
+                                Request::Create(window) => {
+                                    let _ = ime.create_context(window, false);
+                                }
+                                Request::Remove(window) => {
+                                    let _ = ime.remove_context(window);
+                                }
+                                Request::Allow(window, allowed) => {
+                                    ime.set_ime_allowed(window, allowed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        for (window, (x, y)) in suspended_spots.drain() {
+                            ime.send_xim_spot(window, x, y);
+                        }
+                        if let Some(window) = focused {
+                            let _ = ime.unfocus(window);
+                            let _ = ime.focus(window);
+                        }
+                        for _ in events.try_iter() {}
+                        eprintln!("[myterm] XIM probe answered; resuming desktop input");
+                    }
                     idle_attempts = 0;
                     next_check = Instant::now() + SELECTION_LIMIT;
                     continue;
@@ -744,7 +828,11 @@ pub fn run_helper() -> io::Result<()> {
                 }
             }
         }
-        dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+        if suspended {
+            for _ in events.try_iter() {}
+        } else {
+            dispatch_events(&mut pending, events.try_iter(), focus_epoch, &mut output)?;
+        }
         output.flush()?;
         let mut timeout = -1;
         if let Some(server) = &server {
@@ -780,10 +868,26 @@ pub fn run_helper() -> io::Result<()> {
                             idle_attempts = 0;
                         } else if let Err(error) = check {
                             if error.kind() == io::ErrorKind::TimedOut {
+                                // The server owns the selection but did not
+                                // answer this probe in two seconds. Do not take
+                                // the whole launch down: tell the UI, replay the
+                                // keys this helper already accepted locally,
+                                // and keep probing from the idle path. A late
+                                // commit from the ambiguous key is discarded.
                                 write_message(&mut output, Message::SelectionTimedOut)?;
+                                while let Some(key) = pending.pop_front() {
+                                    write_message(&mut output, Message::Reply {
+                                        seq: key.seq, decision: KeyDecision::Dispatch, events: Vec::new(),
+                                    })?;
+                                }
                                 output.flush()?;
+                                for _ in events.try_iter() {}
+                                suspended = true;
+                                idle_attempts = 0;
+                                eprintln!("[myterm] XIM probe timed out; using local input until the server answers");
+                            } else {
+                                return Err(error);
                             }
-                            return Err(error);
                         } else {
                             pending.pop_front();
                             write_message(&mut output, Message::Confirmed(seq))?;
@@ -793,10 +897,19 @@ pub fn run_helper() -> io::Result<()> {
                         }
                     }
                 } else {
-                    server.ensure_owner(&xconn)?;
-                    if idle_attempts < 2 {
+                    if suspended {
+                        // Recovery probes are advisory and repeat every second;
+                        // they never decide a key or end the helper. Do not make
+                        // a synchronous owner query while the server is slow:
+                        // the watchdog must not turn a probe stall into an exit.
                         server.request(&xconn, server.idle_window);
-                        idle_attempts += 1;
+                        idle_attempts = 0;
+                    } else {
+                        server.ensure_owner(&xconn)?;
+                        if idle_attempts < 2 {
+                            server.request(&xconn, server.idle_window);
+                            idle_attempts += 1;
+                        }
                     }
                 }
                 next_check = Instant::now() + SELECTION_LIMIT;

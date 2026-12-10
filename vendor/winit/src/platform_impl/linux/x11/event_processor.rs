@@ -122,7 +122,22 @@ impl EventProcessor {
             let Some(message) = self.ime_event_receiver.as_mut().and_then(|rx| rx.try_recv().ok()) else { break };
             match message {
                 Message::Closed => super::ime_bridge::failed("helper exit"),
-                Message::SelectionTimedOut => super::ime_bridge::failed("XIM selection timed out"),
+                Message::SelectionTimedOut => {
+                    // The helper keeps its process and replays the ambiguous
+                    // keys locally. This is a temporary degraded mode, not a
+                    // launch-wide XIM failure: leave availability alone and
+                    // clear the preedit so the local keys land cleanly.
+                    self.is_composing = false;
+                    self.forwarded_pressed.clear();
+                    self.consumed_press_seen = false;
+                    self.xfiltered_modifiers.clear();
+                    if let Some(window) = self.active_window {
+                        callback(&self.target, Event::WindowEvent {
+                            window_id: mkwid(window),
+                            event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                        });
+                    }
+                },
                 Message::Ime(epoch, window, event) => {
                     if epoch == self.pending_keys.focus_epoch() || matches!(event, ImeEvent::Enabled | ImeEvent::Disabled) {
                         self.apply_ime(window, event, &mut callback);

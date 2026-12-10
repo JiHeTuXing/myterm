@@ -84,6 +84,8 @@ jobs:
         run: bash ci/x11-ime-start-stopped.sh target/release/myterm
       - name: XIM cold start with a missed selection reply
         run: IME_CASE=startup-selection bash ci/x11-ime.sh target/release/myterm
+      - name: XIM key-probe recovery without relaunching
+        run: IME_CASE=recover-selection bash ci/x11-ime.sh target/release/myterm
       - name: X11 focus and monitor refresh with delayed replies
         run: timeout 60s xvfb-run -a env MYTERM_PRIVATE_X11_TEST=1 cargo test --locked --test x11_responsiveness -- --ignored
 

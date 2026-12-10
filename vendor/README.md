@@ -125,9 +125,12 @@ second; idle timeouts and refusals are advisory and never end the helper. While
 the owner survives, the helper continues handling input and can receive a late
 reply. Merely owning a selection
 does not prove that the input method is answering. Ordinary unfiltered keys do not
-pay for a selection round trip. A key probe that times out still ends the helper
-and falls back to XKB. On failure, the UI dismisses preedit before
-replaying unconfirmed keys in order. Keys invalidated by a focus change are not
+pay for a selection round trip. A key probe that times out suspends XIM instead:
+accepted keys are replayed locally, subsequent keys dispatch locally, and
+one-second idle probes resume the desktop path without ending the helper. A
+helper process exit or a change of selection owner still falls back for the
+launch. On failure, the UI dismisses preedit before replaying unconfirmed keys
+in order. Keys invalidated by a focus change are not
 replayed into the new window, even on refocus to the same XID. The queue admits
 1024 press/release events before falling back to the local keyboard. The X event loop yields to redraws after 8 ms or 128
 events, checking the time between events. The helper watchdog gives a key selection

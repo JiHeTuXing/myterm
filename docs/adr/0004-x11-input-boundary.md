@@ -56,7 +56,7 @@ Xlib 可能在 `XFilterEvent` 内同步调用 IM 回调。同步回调和稍后�
 宽限默认 50ms，可用 `MYTERM_XIM_FORWARD_GRACE_MS` 调整（20–100ms，重启生效）。
 普通按键的 UI 回复期限为 200ms。需要探测 XIM 服务器时，helper 发出 `AwaitServer`，UI 给队首键单独的 2.5 秒期限。可在 `RUST_LOG=winit=debug` 日志中按 `await_server` 查找进入探测的按键序号。
 
-空闲期间，helper 每秒检查 selection owner，向独立的请求窗口异步请求 `LOCALES`。一秒后仍未收到回复就重试一次。两次都没有回复时，只要原 owner 仍在，helper 继续处理输入并接收迟到的回复；空闲探活超时或拒绝回复都不退出 helper。实际按键需要探活时，用另一个窗口发起全新的请求，最多等两秒。这样空闲探测的迟到回包无法确认按键。按键探活超时后，普通键盘接管，横幅显示失败原因和本地时间。
+空闲期间，helper 每秒检查 selection owner，向独立的请求窗口异步请求 `LOCALES`。一秒后仍未收到回复就重试一次。两次都没有回复时，只要原 owner 仍在，helper 继续处理输入并接收迟到的回复；空闲探活超时或拒绝回复都不退出 helper。实际按键需要探活时，用另一个窗口发起全新的请求，最多等两秒。这样空闲探测的迟到回包无法确认按键。按键探活超时后，helper 不退出：它把已经接受的键按原顺序以 `Dispatch` 回放，后续键直接走本地键盘，同时空闲探活每秒重试；服务器再次应答后重置 XIM 焦点并恢复桌面输入。只有 helper 进程退出、selection owner 变化或 UI 等待回复超时，才回退并显示失败原因和本地时间。
 
 ```text
                  push(key)
@@ -73,7 +73,10 @@ Sent(key, seq, deadline) ----------+
   |
   | no message until deadline
   v
-TimedOut / helper closed
+TimedOut (probe only)
+  |-- suspend XIM, replay accepted keys locally, retry idle probes
+  |-- on an idle reply: reset XIM focus and resume desktop input
+Helper closed / UI deadline
   |-- disable XIM, dismiss preedit, replay eligible keys in order
 ```
 
@@ -85,8 +88,8 @@ and must reach the shell.
 
 | 故障 | 旧行为 | 现在的行为 |
 | --- | --- | --- |
-| XIM server 停止响应 | UI 在 `XFilterEvent` 中卡死 | helper 被 watchdog 杀死，UI 收到失败并回放未确认键 |
-| XIM server 退出但 selection owner 未变 | 按键被永久过滤 | 周期探活 + 未确认键回放；首次粘贴不再被静默吞掉 |
+| XIM server 停止响应 | UI 在 `XFilterEvent` 中卡死 | 按键探活超时后 helper 暂停 XIM、本地回放并重试；helper 自身退出才回退 |
+| XIM server 退出但 selection owner 未变 | 按键被永久过滤 | 按键探活超时后暂停 XIM、本地回放；空闲探活恢复，首次粘贴不再被静默吞掉 |
 | 另一个客户端 grab server | 属性查询无期限等待 | `check_void` 在截止时间返回超时，窗口创建失败但不冻结事件循环 |
 | void 请求带 X error | 错误被忽略 | barrier 之后检查原请求，返回 `X11Error` |
 | 组词中断（`Ime::Disabled`） | 终端保留 preedit，后续按键全吞 | 清空 preedit，恢复本地键盘 |
@@ -105,6 +108,7 @@ and must reach the shell.
 | `ci/x11-ime.sh` | 首键、重复粘贴、XIM 停止/恢复、慢回复、跨窗口焦点、输入法退出、中文提交、组词中 STOP 后的回退 |
 | `ci/x11-ime-start-stopped.sh` | 启动时 XIM server 未运行 |
 | `IME_CASE=startup-selection ci/x11-ime.sh <binary>` | 连续 20 次冷启动，每次丢弃一次 `LOCALES` 回复，等过空闲重试后再检查 helper 存活、终端接收输入和失败日志 |
+| `IME_CASE=recover-selection ci/x11-ime.sh <binary>` | 停住 fcitx 让按键探活超时；验证 helper 不退出、按键本地回放、fcitx 恢复后自动恢复中文输入 |
 | `ci/x11-sync-calls.sh` | vendored X11 后端没有新增同步 XIM/Xlib 等待 |
 | `ci/x11-roundtrips.sh` | 空闲与持续重绘时没有应用发起的几何/属性/坐标查询 |
 
@@ -123,7 +127,8 @@ and must reach the shell.
 
 - 真实 UKUI、讯飞插件和原厂图形驱动仍需 72 小时现场观察；Xvfb 不能替代。
 - helper 本身仍是一个进程；它被杀死后，正在组词的内容只能丢弃并回放原键。
-- 实际按键的 selection 探活超时仍会使 helper 退出并让本次启动禁用输入法；空闲探活不会。要继续使用输入法只能重启 myterm，恢复 helper 不属于当前实现。
+- 实际按键的 selection 探活超时现在只暂停 XIM 并自动恢复；helper 进程退出、selection owner 变化或 UI 回复超时仍会使本次启动禁用输入法。
+- 暂停期间已接受的键按原顺序本地回放，可能丢失该键的组词结果（例如选词空格提交的「你好」）；服务器恢复后重新输入即可。
 - 已排队的旧 Forward/Commit 在焦点切换前按旧 epoch 投递；异步晚到、且已无对应未确认键的回调仍按当前 epoch 投递，焦点切回同一 XID 时存在窄窗口。
 - 预发的 8 个事件排在 Focus/Remove 请求之前；XIM 极慢时切焦或销毁窗口会等前面的按键处理完。回退回放也可能重复一个已由未匹配 Forward 投递、但 Reply 尚未到达的键（窗口很窄）。
 - `check_void` 的 250ms 是上限，不是实时保证；服务器恢复后，已排队的请求仍会执行。
