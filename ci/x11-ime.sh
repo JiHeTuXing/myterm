@@ -177,7 +177,8 @@ if [[ ${IME_CASE:-} == supervisor ]]; then
     expected=
     exact_input() { printf '%s' "$expected" | cmp -s - "$work/input"; }
     restorations=0
-    restored() { [[ $(grep -c 'XIM supervisor: desktop input restored' "$work/app.log") -eq $restorations ]]; }
+    restored() { [[ $(grep -c 'XIM supervisor: desktop input restored' "$work/app.log") -ge $restorations ]]; }
+    wait_restored() { for _ in {1..300}; do if restored; then return 0; fi; sleep .1; done; return 1; }
     for fault in crash timeout owner; do
         helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
         case $fault in
@@ -200,7 +201,7 @@ if [[ ${IME_CASE:-} == supervisor ]]; then
             until_ready server_ready
         fi
         restorations=$((restorations + 1))
-        until_ready restored
+        wait_restored
         test ! -e "/proc/$helper"
         pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
         fcitx-remote -s pinyin

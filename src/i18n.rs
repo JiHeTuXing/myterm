@@ -1000,6 +1000,8 @@ mod tests {
             "Dismiss",
             "Restarted after the window stopped responding",
             "Running without the desktop input method",
+            "Reconnecting to the desktop input method",
+            "Using local keyboard input while reconnecting to the desktop input method.",
             "Input method disabled for this launch",
             "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again.",
             "The terminal buffer is unavailable",

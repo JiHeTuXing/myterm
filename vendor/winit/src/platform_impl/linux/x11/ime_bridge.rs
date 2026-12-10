@@ -20,7 +20,10 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static NOTICE: Mutex<Option<XimNotice>> = Mutex::new(None);
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-const INIT_LIMIT: Duration = Duration::from_secs(5);
+/// Initial readiness budget. Every helper message refreshes it, because the
+/// helper's own startup and per-request watchdogs (3 s + 2 s each) can exceed a
+/// fixed post-spawn budget on a busy X server.
+const INIT_LIMIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy)]
 pub enum XimNotice {
@@ -174,7 +177,6 @@ enum Phase {
 
 pub(super) struct Bridge {
     helper: Option<Helper>,
-    retiring: Option<Child>,
     phase: Phase,
     waker: Ping,
     retry_delay: Duration,
@@ -273,7 +275,6 @@ impl Bridge {
         }
         let mut bridge = Self {
             helper: None,
-            retiring: None,
             phase: Phase::Backoff(Instant::now()),
             waker,
             retry_delay: FIRST_RETRY,
@@ -286,13 +287,6 @@ impl Bridge {
     }
 
     fn launch(&mut self) {
-        if let Some(child) = &mut self.retiring {
-            if matches!(child.try_wait(), Ok(None)) {
-                self.phase = Phase::Backoff(Instant::now() + self.retry_delay);
-                return;
-            }
-            self.retiring = None;
-        }
         let Ok(helper) = Helper::spawn(self.waker.clone()) else {
             self.phase = Phase::Failed("helper startup");
             return;
@@ -346,7 +340,14 @@ impl Bridge {
         if matches!(self.phase, Phase::Failed(_)) {
             return None;
         }
-        self.helper.as_mut()?.events.try_recv().ok()
+        let message = self.helper.as_mut()?.events.try_recv().ok()?;
+        if matches!(self.phase, Phase::Starting(_)) {
+            // A helper message is progress. The helper's own initialization and
+            // per-window context calls are allowed to take several seconds; a
+            // fixed spawn-time deadline would kill a healthy but busy XIM.
+            self.phase = Phase::Starting(Instant::now() + INIT_LIMIT);
+        }
+        Some(message)
     }
 
     pub fn ready(&mut self) {
@@ -425,14 +426,18 @@ impl Bridge {
             _ => (),
         }
         if let Phase::Failed(reason) = self.phase {
-            if let Some(child) = self.helper.take().and_then(|mut helper| helper.terminate()) {
-                self.retiring = Some(child);
+            if let Some(mut helper) = self.helper.take() {
+                // Reap on a worker instead of holding the killed child until
+                // the next launch: a large backoff must not leave a zombie or
+                // /proc entry behind.
+                reap_on_shutdown(helper.terminate());
             }
             self.phase = Phase::Backoff(Instant::now() + self.retry_delay);
             self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY);
-            if !std::mem::replace(&mut self.recovering, true) {
-                notify(XimNotice::Retrying(reason), reason);
-            }
+            self.recovering = true;
+            // Report every failed generation; a later failure may have a
+            // different reason than the one that started this cycle.
+            notify(XimNotice::Retrying(reason), reason);
             // Every failed generation must replay whatever the UI had
             // started for it. Returning the windows on retry failures too
             // keeps a key from being stranded across a failed replacement.
@@ -477,12 +482,6 @@ fn reap_on_shutdown(child: Option<Child>) {
 impl Drop for Helper {
     fn drop(&mut self) {
         reap_on_shutdown(self.terminate());
-    }
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        reap_on_shutdown(self.retiring.take());
     }
 }
 

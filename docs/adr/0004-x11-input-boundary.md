@@ -87,15 +87,16 @@ and must reach the shell.
 ## Helper supervisor
 
 The UI process owns the helper through `Bridge`. A generation moves through
-`Starting` (five-second readiness budget), `Ready`, `Failed(reason)` and
-`Backoff(at)`. On a failure the bridge drops the old IPC, clears preedit, replays
-the pending keys by focus epoch, and uses the local keyboard while retrying:
-first after 500 ms, doubling to 30 s; a helper that stays ready for 30 s resets
-the delay. A replacement receives the existing window, allowed, focus and spot
-state, then `CheckReady`; it is not `Ready` until XIM actually opened (no local
-fallback), the selection owner still matches, and the context traffic is
-queued. `Retrying` and `Restored` notices drive the banner. Startup probe
-failure, safe mode and configured IME disable still keep the bridge absent.
+`Starting` (eight-second readiness budget, refreshed by every helper message),
+`Ready`, `Failed(reason)` and `Backoff(at)`. On a failure the bridge drops the
+old IPC, clears preedit, replays the pending keys by focus epoch, and uses the
+local keyboard while retrying: first after 500 ms, doubling to 30 s; a helper
+that stays ready for 30 s resets the delay. A replacement receives the existing
+window, allowed, focus and spot state, then `CheckReady`; it is not `Ready`
+until XIM actually opened (no local fallback), the selection owner still
+matches, and the context traffic is queued. `Retrying` and `Restored` notices
+drive the banner. Startup probe failure, safe mode and configured IME disable
+still keep the bridge absent.
 
 ## Failure matrix
 
@@ -145,7 +146,7 @@ failure, safe mode and configured IME disable still keep the bridge absent.
 - 真实 UKUI、讯飞插件和原厂图形驱动仍需 72 小时现场观察；Xvfb 不能替代。
 - helper 本身仍是一个进程；它被杀死后，正在组词的内容只能丢弃并回放原键。
 - helper 退出、selection owner 变化或 UI 回复超时后，UI 丢弃这一代的 IPC，清除组词，并按焦点代次回放待处理按键。事件循环在空闲时也会重试。首次等待 500ms，连续失败时翻倍，最多 30 秒一次。新 helper 连续就绪 30 秒后，下一次故障从 500ms 起重试。
-- 替换进程在 5 秒内需要确认已打开输入法并处理完窗口、允许状态、焦点和候选位置的恢复请求。等待重连及初始化期间使用本地键盘。安全模式、配置禁用和启动探活失败沿用启动策略。可用 `IME_CASE=supervisor bash ci/x11-ime.sh <binary>` 在私有 X11 中验证三类运行期故障。
+- 替换进程在八秒内需要确认已打开输入法并处理完窗口、允许状态、焦点和候选位置的恢复请求，helper 的每条消息都会刷新这个期限。等待重连及初始化期间使用本地键盘。安全模式、配置禁用和启动探活失败沿用启动策略。可用 `IME_CASE=supervisor bash ci/x11-ime.sh <binary>` 在私有 X11 中验证三类运行期故障。
 - 暂停期间已接受的键按原顺序本地回放，可能丢失该键的组词结果（例如选词空格提交的「你好」）；恢复后到下一个键之间的迟到回调会被丢弃，服务器恢复后重新输入即可。
 - 已排队的旧 Forward/Commit 在焦点切换前按旧 epoch 投递；异步晚到、且已无对应未确认键的回调仍按当前 epoch 投递，焦点切回同一 XID 时存在窄窗口。
 - 预发的 8 个事件排在 Focus/Remove 请求之前；XIM 极慢时切焦或销毁窗口会等前面的按键处理完。回退回放也可能重复一个已由未匹配 Forward 投递、但 Reply 尚未到达的键（窗口很窄）。
