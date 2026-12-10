@@ -22,7 +22,7 @@ app_pid=
 printf 'session_encryption_prompted = true\n' >"$MYTERM_HOME/config.toml"
 printf '[[session]]\nname = "test-shell"\nprotocol = "local"\n' >"$MYTERM_HOME/sessions.toml"
 addons=fcitx-classic-ui,fcitx-x11,fcitx-xim,fcitx-keyboard,fcitx-xkb,fcitx-xkbdbus,fcitx-dbus,fcitx-ipc
-if [[ ${IME_CASE:-} == chinese* || ${IME_CASE:-} == recover-selection ]]; then
+if [[ ${IME_CASE:-} == chinese* || ${IME_CASE:-} == recover-selection || ${IME_CASE:-} == supervisor ]]; then
     addons+=,fcitx-pinyin
     mkdir -p "$XDG_CONFIG_HOME/fcitx"
     printf '[Profile]\nEnabledIMList=fcitx-keyboard-us:True,pinyin:True\n' >"$XDG_CONFIG_HOME/fcitx/profile"
@@ -39,6 +39,7 @@ cleanup() {
         ls "$work" >&2
         xwininfo -root -tree >&2
         tail -30 "$work/app.log" >&2 || true
+        if [[ -f $work/input && ${IME_CASE:-} == supervisor ]]; then od -An -tx1 "$work/input" >&2; fi
         if [[ -n ${IME_TEST_SCREEN:-} ]]; then import -window root "$IME_TEST_SCREEN" || true; fi
     fi
     if [[ -n $app_pid ]]; then kill "$app_pid" 2>/dev/null || true; fi
@@ -58,7 +59,7 @@ active_pinyin() {
             org.fcitx.Fcitx.InputMethod.GetCurrentIM | grep -q 'string "pinyin"'
 }
 until_ready server_ready
-if [[ ( ${IME_CASE:-} == chinese* || ${IME_CASE:-} == recover-selection ) && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
+if [[ $addons == *fcitx-pinyin && $(fcitx-remote -m pinyin) != *pinyin* ]]; then
     echo 'Private fcitx did not load the pinyin addon; install fcitx-pinyin and check its profile' >&2
     exit 1
 fi
@@ -102,12 +103,13 @@ if [[ ${IME_CASE:-} == startup-selection ]]; then
         wait "$app_pid" || true
         app_pid=
     done
-    if grep -Eq 'XIM helper exited|disabled for this launch' "$work/app.log"; then exit 1; fi
+    if grep -Eq 'XIM helper exited|XIM supervisor:' "$work/app.log"; then exit 1; fi
     echo "PASS: ${IME_STARTS:-20} cold starts with a missed selection reply and working keyboard"
     exit
 fi
 if [[ ${IME_CASE:-} == recover-selection ]]; then
     start_window -s test-shell
+    original_helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
     fcitx-remote -c
     xdotool type --delay 45 "stty -icanon -echo; cat >$work/recovered"
     xdotool key Return
@@ -128,7 +130,7 @@ while output.read_bytes() != b'a':
     time.sleep(.01)
 PY
     pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
-    if grep -q 'disabled for this launch' "$work/app.log"; then
+    if grep -q 'XIM supervisor:' "$work/app.log"; then
         echo 'selection timeout disabled the launch instead of suspending XIM' >&2
         exit 1
     fi
@@ -162,11 +164,57 @@ while output.read_bytes() != expected:
         sys.exit(f'expected {expected!r} after recovery, got {output.read_bytes()!r}')
     time.sleep(.01)
 PY
-    pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+    test "$(pgrep -P "$app_pid" -f -- '--xim-helper')" = "$original_helper"
     echo 'PASS: key probe timeout suspended XIM and recovered without relaunching'
     exit
 fi
 start_window -s test-shell
+if [[ ${IME_CASE:-} == supervisor ]]; then
+    fcitx-remote -c
+    xdotool type --delay 45 "stty -icanon -echo; cat >$work/input"
+    xdotool key Return
+    until_ready test -f "$work/input"
+    expected=
+    exact_input() { printf '%s' "$expected" | cmp -s - "$work/input"; }
+    restorations=0
+    restored() { [[ $(grep -c 'XIM supervisor: desktop input restored' "$work/app.log") -eq $restorations ]]; }
+    for fault in crash timeout owner; do
+        helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
+        case $fault in
+            crash) kill -KILL "$helper" ;;
+            timeout) kill -STOP "$helper" ;;
+            owner)
+                kill -KILL "$ime_pid"
+                wait "$ime_pid" || true
+                until_ready test ! -e "/proc/$helper"
+                ;;
+        esac
+        xdotool type --delay 2 abcdef
+        expected+=abcdef
+        until_ready exact_input
+        if [[ $fault == timeout ]]; then
+            until_ready grep -q 'XIM supervisor: key reply timeout' "$work/app.log"
+        elif [[ $fault == owner ]]; then
+            fcitx -D -s 0 --disable all --enable "$addons" >>"$work/fcitx.log" 2>&1 &
+            ime_pid=$!
+            until_ready server_ready
+        fi
+        restorations=$((restorations + 1))
+        until_ready restored
+        test ! -e "/proc/$helper"
+        pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+        fcitx-remote -s pinyin
+        fcitx-remote -o
+        until_ready active_pinyin
+        xdotool type --delay 45 nihao
+        xdotool key space
+        expected+=你好
+        until_ready exact_input
+        fcitx-remote -c
+        echo "PASS: $fault recovered in the same terminal with exact local input and Chinese commit"
+    done
+    exit
+fi
 if [[ ${IME_CASE:-} == latency ]]; then
     fcitx-remote -c
     xdotool type --delay 45 "stty -icanon -echo; cat >$work/input"
@@ -256,7 +304,6 @@ fi
 if [[ ${IME_CASE:-} == soak ]]; then
     duration=${SOAK_SECONDS:-600}
     [[ $duration =~ ^[1-9][0-9]*$ ]]
-    helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
     xdotool type --delay 45 "stty -icanon -echo; cat >$work/input"
     xdotool key Return
     until_ready test -f "$work/input"
@@ -296,7 +343,7 @@ if [[ ${IME_CASE:-} == soak ]]; then
         if (( now >= next_pause )); then
             kill -STOP "$ime_pid"; sleep .1; kill -CONT "$ime_pid"; next_pause=$((now + 120))
         fi
-        kill -0 "$app_pid"; kill -0 "$helper"
+        kill -0 "$app_pid"
         [[ -z $(find "$MYTERM_HOME" -name 'stall-*.txt' -print -quit) ]]
         sleep 1
     done
@@ -333,9 +380,8 @@ until_ready test -f "$work/first_paste"
 helper_stopped() { ! pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; }
 # A stopped fcitx can either suspend the helper (the recover-selection case
 # proves that path deterministically) or exceed the UI's AwaitServer deadline
-# on a slower machine. Both must keep the terminal usable; only the permanent
-# case logs the disabled banner.
-until_ready grep -Eq 'using local input until the server answers|disabled for this launch' "$work/app.log"
+# on a slower machine. Both must keep the terminal usable.
+until_ready grep -Eq 'using local input until the server answers|XIM supervisor:' "$work/app.log"
 type_marker fallback
 python3 -c 'print("a" * 10240, end="")' >"$work/payload"
 xclip -selection clipboard -i <"$work/payload" >/dev/null 2>&1
@@ -354,7 +400,11 @@ wait "$app_pid" || true
 app_pid=
 start_window --recover
 type_marker recovered
-if pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; then exit 1; fi
+if pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null; then
+    # The startup probe can pass while fcitx is stopped. The supervisor may
+    # then keep retrying; keys must still be local.
+    until_ready grep -q 'XIM supervisor:' "$work/app.log"
+fi
 echo 'PASS: keyboard input before/after XIM failure, repeated paste, recovery startup'
 kill "$app_pid"
 wait "$app_pid" || true
@@ -384,19 +434,18 @@ kill "$app_pid"
 wait "$app_pid" || true
 app_pid=
 SLOW_XIM_USEC=600000 LD_PRELOAD="$work/slow-xim.so" start_window -s test-shell
-pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+slow_helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
 xdotool type --delay 2 "echo abcdefghijklmnopqrstuvwx >$work/replayed"
 xdotool key Return
 until_ready test -s "$work/replayed"
 test "$(cat "$work/replayed")" = abcdefghijklmnopqrstuvwx
-helper_stopped
+until_ready test ! -e "/proc/$slow_helper"
 kill "$app_pid"
 wait "$app_pid" || true
 app_pid=
 start_window -s test-shell
-pgrep -P "$app_pid" -f -- '--xim-helper' >/dev/null
+idle_helper=$(pgrep -P "$app_pid" -f -- '--xim-helper')
 kill -KILL "$ime_pid"
-for _ in {1..30}; do helper_stopped && break; sleep .1; done
-helper_stopped
+until_ready test ! -e "/proc/$idle_helper"
 type_marker idle_exit
 echo 'PASS: slow input, ordered timeout replay and idle server exit'

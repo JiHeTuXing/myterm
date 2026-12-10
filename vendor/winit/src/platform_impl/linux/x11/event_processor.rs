@@ -52,7 +52,6 @@ const FALLBACK_GAP_MS: xlib::Time = 200;
 pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
-    pub(super) ime_event_receiver: Option<super::PeekableReceiver<Message>>,
     pub(super) pending_keys: super::ime_queue::KeyQueue<Key>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
@@ -86,6 +85,16 @@ pub struct EventProcessor {
 }
 
 impl EventProcessor {
+    pub(super) fn bridge(&self) -> Option<&RefCell<super::Bridge>> {
+        Self::window_target(&self.target).ime.as_ref()
+    }
+
+    fn fail_ime(&self, reason: &'static str) {
+        if let Some(bridge) = self.bridge() {
+            bridge.borrow_mut().fail(reason);
+        }
+    }
+
     pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
@@ -118,10 +127,13 @@ impl EventProcessor {
         }
 
         for _ in 0..128 {
-            if super::ime_bridge::unavailable() { break; }
-            let Some(message) = self.ime_event_receiver.as_mut().and_then(|rx| rx.try_recv().ok()) else { break };
+            let Some(message) = self.bridge().and_then(|ime| ime.borrow_mut().next_message()) else { break };
             match message {
-                Message::Closed => super::ime_bridge::failed("helper exit"),
+                Message::Ready => {
+                    self.bridge().unwrap().borrow_mut().ready();
+                    self.start_next_key();
+                },
+                Message::Closed => self.fail_ime("helper exit"),
                 Message::SelectionTimedOut => {
                     // The helper keeps its process and replays the ambiguous
                     // keys locally. This is a temporary degraded mode, not a
@@ -145,7 +157,7 @@ impl EventProcessor {
                 },
                 Message::Confirmed(seq) => {
                     if self.pending_keys.reply(seq, Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT).is_err() {
-                        super::ime_bridge::failed("unexpected key confirmation");
+                        self.fail_ime("unexpected key confirmation");
                         break;
                     }
                     self.start_next_key();
@@ -154,7 +166,7 @@ impl EventProcessor {
                     let provisional = matches!(decision, KeyDecision::AwaitServer);
                     let result = if provisional { self.pending_keys.inflight(seq) } else { self.pending_keys.reply(seq, Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) };
                     let Ok(key) = result else {
-                        super::ime_bridge::failed("unexpected key reply");
+                        self.fail_ime("unexpected key reply");
                         break;
                     };
                     if provisional
@@ -164,7 +176,7 @@ impl EventProcessor {
                             super::ime_bridge::AWAIT_SERVER_LIMIT,
                         )
                     {
-                        super::ime_bridge::failed("unexpected await-server reply");
+                        self.fail_ime("unexpected await-server reply");
                         break;
                     }
                     if let Some(key) = key {
@@ -187,14 +199,12 @@ impl EventProcessor {
                 }
             }
         }
-        let messages_pending = self.ime_event_receiver.as_mut().is_some_and(|rx| rx.has_incoming());
+        let messages_pending = self.bridge().is_some_and(|ime| ime.borrow_mut().has_pending());
         if self.pending_keys.timed_out(Instant::now(), messages_pending) {
-            super::ime_bridge::failed("key reply timeout");
+            self.fail_ime("key reply timeout");
         }
-        let wt = Self::window_target(&self.target);
-        let disabled = wt.ime.as_ref().map(|ime| ime.borrow_mut().flush()).unwrap_or_default();
-        if super::ime_bridge::unavailable() {
-            self.ime_event_receiver.take();
+        let disabled = self.bridge().and_then(|ime| ime.borrow_mut().flush());
+        if let Some(disabled) = disabled {
             self.xfiltered_modifiers.clear();
             self.is_composing = false;
             for window in disabled {
@@ -225,9 +235,11 @@ impl EventProcessor {
 
     fn start_next_key(&mut self) {
         let wt = Self::window_target(&self.target);
+        if !wt.ime.as_ref().is_some_and(|ime| ime.borrow().is_ready()) {
+            return;
+        }
         while let Some((seq, key)) = self.pending_keys.start(Instant::now(), super::ime_bridge::KEY_WAIT_LIMIT) {
             if !wt.ime.as_ref().is_some_and(|ime| ime.borrow_mut().send_key(seq, key)) {
-                super::ime_bridge::failed("key send failed");
                 break;
             }
         }
@@ -304,15 +316,12 @@ impl EventProcessor {
         // matter.
         if matches!(event_type, xlib::KeyPress | xlib::KeyRelease) {
             let key = Key::from(xev.as_ref());
-            if super::ime_bridge::unavailable() && self.ime_event_receiver.is_some() {
-                self.process_ime(&mut callback);
-            }
             let wt = Self::window_target(&self.target);
             let active = self.active_window == Some(key.window as u32);
             if !active { return; }
             if !self.pending_keys.is_empty() || wt.ime.as_ref().is_some_and(|ime| ime.borrow().is_ime_allowed(key.window)) {
                 if !self.pending_keys.push(key) {
-                    super::ime_bridge::failed("key queue full");
+                    self.fail_ime("key queue full");
                 } else {
                     self.start_next_key();
                 }

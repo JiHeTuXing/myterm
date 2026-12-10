@@ -187,7 +187,6 @@ impl<T: 'static> EventLoop<T> {
             .expect("Failed to call XInternAtoms when initializing drag and drop");
 
         let (ime_sender, ime_receiver) = mpsc::channel();
-        let (ime_event_sender, ime_event_receiver) = mpsc::sync_channel(256);
         // Input methods will open successfully without setting the locale, but it won't be
         // possible to actually commit pre-edit sequences.
         unsafe {
@@ -282,7 +281,7 @@ impl<T: 'static> EventLoop<T> {
         xmodmap.reload_from_x_connection(&xconn);
 
         let window_target = ActiveEventLoop {
-            ime: Bridge::start(ime_event_sender, waker.clone()).map(RefCell::new),
+            ime: Bridge::start(waker.clone()).map(RefCell::new),
             root,
             control_flow: Cell::new(ControlFlow::default()),
             exit: Cell::new(None),
@@ -315,7 +314,6 @@ impl<T: 'static> EventLoop<T> {
             randr_event_offset,
             ime_receiver,
             pending_keys: ime_queue::KeyQueue::new(),
-            ime_event_receiver: Some(PeekableReceiver::from_recv(ime_event_receiver)),
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
             xmodmap,
@@ -436,10 +434,7 @@ impl<T: 'static> EventLoop<T> {
 
     fn has_pending(&mut self) -> bool {
         self.event_processor.poll()
-            || (EventProcessor::window_target(&self.event_processor.target).ime.is_some()
-                && self.event_processor.ime_event_receiver.as_mut().is_some_and(|receiver| {
-                    ime_bridge::unavailable() || receiver.has_incoming()
-                }))
+            || self.event_processor.bridge().is_some_and(|ime| ime.borrow_mut().has_pending())
             || self.user_receiver.has_incoming()
             || self.redraw_receiver.has_incoming()
     }
@@ -468,6 +463,8 @@ impl<T: 'static> EventLoop<T> {
         };
 
         timeout = min_timeout(timeout, self.event_processor.pending_keys.deadline().map(|until| until.saturating_duration_since(start)));
+        let supervisor_deadline = self.event_processor.bridge().and_then(|ime| ime.borrow().deadline());
+        timeout = min_timeout(timeout, supervisor_deadline.map(|until| until.saturating_duration_since(start)));
         self.state.x11_readiness = Readiness::EMPTY;
         if let Err(error) =
             self.event_loop.dispatch(timeout, &mut self.state).map_err(std::io::Error::from)

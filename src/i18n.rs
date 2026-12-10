@@ -369,6 +369,9 @@ fn zh(key: &'static str) -> &'static str {
             "恢复的标签页会等你点击连接，不会自动拨号。",
         "Restarted after the window stopped responding" => "窗口无响应后已重启",
         "Running without the desktop input method" => "正在不使用桌面输入法的情况下运行",
+        "Reconnecting to the desktop input method" => "正在重连桌面输入法",
+        "Using local keyboard input while reconnecting to the desktop input method." =>
+            "正在自动重连桌面输入法，期间可以继续使用键盘输入。",
         "Input method disabled for this launch" => "本次启动已临时禁用输入法",
         "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again." =>
             "输入法没有响应，本次启动已临时禁用它。修复输入法后重启 myterm 即可恢复中文输入。",

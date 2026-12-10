@@ -105,6 +105,10 @@ impl Ime {
         self.inner.is_destroyed
     }
 
+    pub fn using_fallback(&self) -> bool {
+        self.inner.is_fallback
+    }
+
     // This pattern is used for various methods here:
     // Ok(_) indicates that nothing went wrong internally
     // Ok(true) indicates that the action was actually performed

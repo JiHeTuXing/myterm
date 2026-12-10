@@ -3654,15 +3654,32 @@ impl eframe::App for App {
         // Count UI-thread progress even when eframe skips drawing a frame.
         self.heartbeat.beat();
         #[cfg(target_os = "linux")]
-        if let Some(reason) = winit::platform::x11::take_xim_failure() {
+        if let Some(status) = winit::platform::x11::take_xim_notice() {
+            use winit::platform::x11::XimNotice;
             if self.terminal_owns_focus(ctx) {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.pane_mut().view.want_focus = true;
                 }
             }
-            let notice = self.recovery_notice.get_or_insert_with(Default::default);
-            notice.safe_mode = true;
-            notice.ime_failure = Some(format!("{} · {reason}", chrono::Local::now().format("%F %T")));
+            match status {
+                XimNotice::Restored => {
+                    if let Some(notice) = self.recovery_notice.as_mut() {
+                        notice.ime_failure = None;
+                        if !notice.restarted && !notice.safe_mode {
+                            self.recovery_notice = None;
+                        }
+                    }
+                }
+                XimNotice::Retrying(reason) => {
+                    self.recovery_notice.get_or_insert_with(Default::default).ime_failure =
+                        Some(format!("{} · {reason}", chrono::Local::now().format("%F %T")));
+                }
+                XimNotice::StartupUnavailable => {
+                    let notice = self.recovery_notice.get_or_insert_with(Default::default);
+                    notice.safe_mode = true;
+                    notice.ime_failure = Some(format!("{} · startup probe", chrono::Local::now().format("%F %T")));
+                }
+            }
             ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -4259,6 +4276,8 @@ impl RecoveryNotice {
                             let accent = theme::accent(ui);
                             let title = if self.restarted {
                                 tl!("Restarted after the window stopped responding")
+                            } else if self.ime_failure.is_some() && !self.safe_mode {
+                                tl!("Reconnecting to the desktop input method")
                             } else {
                                 tl!("Running without the desktop input method")
                             };
@@ -4288,13 +4307,16 @@ impl RecoveryNotice {
                                     .small()
                                     .color(theme::muted(ui)),
                                 ).wrap().selectable(false));
-                            } else {
+                            } else if self.safe_mode {
                                 ui.add(egui::Label::new(
                                     RichText::new(t!(
                                         "The input method did not answer. It is disabled for this launch; restart myterm after fixing it to use Chinese input again."
                                     ))
                                     .small(),
                                 ).wrap().selectable(false));
+                            }
+                            if self.ime_failure.is_some() && !self.safe_mode {
+                                ui.label(t!("Using local keyboard input while reconnecting to the desktop input method."));
                             }
                         });
                         dismiss

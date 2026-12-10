@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use calloop::ping::Ping;
@@ -17,9 +17,17 @@ use super::XConnection;
 use crate::event::ElementState;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static FAILED: AtomicBool = AtomicBool::new(false);
-static NOTICE: AtomicBool = AtomicBool::new(false);
-static FAILURE_REASON: OnceLock<&'static str> = OnceLock::new();
+static NOTICE: Mutex<Option<XimNotice>> = Mutex::new(None);
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+const INIT_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+pub enum XimNotice {
+    StartupUnavailable,
+    Retrying(&'static str),
+    Restored,
+}
 const SPOT_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EVENT: usize = 128 * 1024;
 /// How long the helper waits for a forwarded event after a filtered key
@@ -41,34 +49,24 @@ pub(super) const AWAIT_SERVER_LIMIT: Duration = Duration::from_millis(2500);
 pub fn configure(requested: bool, available: bool) {
     ENABLED.store(requested && available, Ordering::Release);
     if requested && !available {
-        failed("startup probe");
+        *NOTICE.lock().unwrap() = Some(XimNotice::StartupUnavailable);
     }
 }
-pub fn take_notice() -> Option<&'static str> {
-    if NOTICE.swap(false, Ordering::AcqRel) {
-        FAILURE_REASON.get().copied()
-    } else {
-        None
-    }
-}
-pub(crate) fn unavailable() -> bool {
-    FAILED.load(Ordering::Acquire)
+pub fn take_notice() -> Option<XimNotice> {
+    NOTICE.lock().unwrap().take()
 }
 
-pub(super) fn failed(reason: &'static str) {
-    if !FAILED.swap(true, Ordering::AcqRel) {
-        let _ = FAILURE_REASON.set(reason);
-        NOTICE.store(true, Ordering::Release);
-        let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(move || {
-            if let Ok(mut output) = std::fs::OpenOptions::new()
-                .append(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open("/proc/self/fd/2")
-            {
-                let _ = writeln!(output, "[myterm] desktop input method unavailable; disabled for this launch ({reason})");
-            }
-        });
-    }
+fn notify(notice: XimNotice, reason: &'static str) {
+    *NOTICE.lock().unwrap() = Some(notice);
+    let _ = std::thread::Builder::new().name("xim-notice".into()).spawn(move || {
+        if let Ok(mut output) = std::fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open("/proc/self/fd/2")
+        {
+            let _ = writeln!(output, "[myterm] XIM supervisor: {reason}");
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,6 +126,7 @@ impl Key {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    CheckReady,
     Create(Window),
     Remove(Window),
     Allow(Window, bool),
@@ -145,6 +144,7 @@ pub(super) enum KeyDecision {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Message {
+    Ready,
     Ime(u64, Window, ImeEvent),
     Reply { seq: u64, decision: KeyDecision, events: Vec<(Window, ImeEvent)> },
     Confirmed(u64),
@@ -159,9 +159,27 @@ struct Context {
     sent: Option<((i16, i16), Instant)>,
 }
 
-pub(super) struct Bridge {
+struct Helper {
     child: Option<Child>,
     socket: UnixDatagram,
+    events: super::PeekableReceiver<Message>,
+}
+
+enum Phase {
+    Starting(Instant),
+    Ready(Instant),
+    Failed(&'static str),
+    Backoff(Instant),
+}
+
+pub(super) struct Bridge {
+    helper: Option<Helper>,
+    retiring: Option<Child>,
+    phase: Phase,
+    waker: Ping,
+    retry_delay: Duration,
+    recovering: bool,
+    focused: Option<(Window, u64)>,
     windows: HashMap<Window, Context>,
 }
 
@@ -186,15 +204,9 @@ fn socket_pair() -> io::Result<(UnixDatagram, OwnedFd)> {
     })
 }
 
-impl Bridge {
-    pub fn start(sender: mpsc::SyncSender<Message>, waker: Ping) -> Option<Self> {
-        if !ENABLED.load(Ordering::Acquire) {
-            return None;
-        }
-        Self::spawn(sender, waker).map_err(|_| failed("helper startup")).ok()
-    }
-
-    fn spawn(sender: mpsc::SyncSender<Message>, waker: Ping) -> io::Result<Self> {
+impl Helper {
+    fn spawn(waker: Ping) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(256);
         let (socket, child_fd) = socket_pair()?;
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--xim-helper")
@@ -202,10 +214,10 @@ impl Bridge {
             .stdout(Stdio::piped())
             .spawn()?;
         let output = child.stdout.take().unwrap();
-        let bridge = Self {
+        let helper = Self {
             child: Some(child),
             socket,
-            windows: HashMap::new(),
+            events: super::PeekableReceiver::from_recv(receiver),
         };
         std::thread::Builder::new()
             .name("xim-events".into())
@@ -236,14 +248,11 @@ impl Bridge {
                 let _ = sender.send(Message::Closed);
                 waker.ping();
             })?;
-        Ok(bridge)
+        Ok(helper)
     }
 
-    fn send(&mut self, request: Request) -> bool {
-        if unavailable() {
-            return false;
-        }
-        let Ok(bytes) = serde_json::to_vec(&request) else { failed("encoding request"); return false };
+    fn send(&self, request: Request) -> bool {
+        let Ok(bytes) = serde_json::to_vec(&request) else { return false };
         let sent = loop {
             let sent = unsafe { libc::send(
                 self.socket.as_raw_fd(),
@@ -253,14 +262,117 @@ impl Bridge {
             ) };
             if sent >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { break sent; }
         };
-        if sent != bytes.len() as isize {
-            failed("helper socket");
+        sent == bytes.len() as isize
+    }
+}
+
+impl Bridge {
+    pub fn start(waker: Ping) -> Option<Self> {
+        if !ENABLED.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut bridge = Self {
+            helper: None,
+            retiring: None,
+            phase: Phase::Backoff(Instant::now()),
+            waker,
+            retry_delay: FIRST_RETRY,
+            recovering: false,
+            focused: None,
+            windows: HashMap::new(),
+        };
+        bridge.launch();
+        Some(bridge)
+    }
+
+    fn launch(&mut self) {
+        if let Some(child) = &mut self.retiring {
+            if matches!(child.try_wait(), Ok(None)) {
+                self.phase = Phase::Backoff(Instant::now() + self.retry_delay);
+                return;
+            }
+            self.retiring = None;
+        }
+        let Ok(helper) = Helper::spawn(self.waker.clone()) else {
+            self.phase = Phase::Failed("helper startup");
+            return;
+        };
+        self.helper = Some(helper);
+        self.phase = Phase::Starting(Instant::now() + INIT_LIMIT);
+        let mut requests = Vec::new();
+        for (&window, context) in &mut self.windows {
+            requests.push(Request::Create(window));
+            if context.allowed {
+                requests.push(Request::Allow(window, true));
+            }
+            context.sent = None;
+        }
+        for request in requests {
+            self.send(request);
+        }
+        if let Some((window, epoch)) = self.focused {
+            self.send(Request::Focus(window, true, epoch));
+        }
+        self.flush_spots();
+        self.send(Request::CheckReady);
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Backoff(at) | Phase::Starting(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    pub fn fail(&mut self, reason: &'static str) {
+        if matches!(self.phase, Phase::Ready(_) | Phase::Starting(_)) {
+            if matches!(self.phase, Phase::Ready(since) if since.elapsed() >= MAX_RETRY) {
+                self.retry_delay = FIRST_RETRY;
+            }
+            self.phase = Phase::Failed(reason);
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready(_))
+    }
+
+    pub fn has_pending(&mut self) -> bool {
+        matches!(self.phase, Phase::Failed(_))
+            || self.helper.as_mut().is_some_and(|helper| helper.events.has_incoming())
+    }
+
+    pub fn next_message(&mut self) -> Option<Message> {
+        if matches!(self.phase, Phase::Failed(_)) {
+            return None;
+        }
+        self.helper.as_mut()?.events.try_recv().ok()
+    }
+
+    pub fn ready(&mut self) {
+        if matches!(self.phase, Phase::Starting(_)) {
+            self.phase = Phase::Ready(Instant::now());
+            if std::mem::take(&mut self.recovering) {
+                notify(XimNotice::Restored, "desktop input restored");
+            }
+        }
+    }
+
+    fn send(&mut self, request: Request) -> bool {
+        if !matches!(self.phase, Phase::Ready(_) | Phase::Starting(_)) {
             return false;
         }
-        true
+        let sent = self.helper.as_ref().is_some_and(|helper| helper.send(request));
+        if !sent {
+            self.fail("helper socket");
+        }
+        sent
     }
 
     pub fn send_key(&mut self, seq: u64, key: Key) -> bool {
+        if !matches!(self.phase, Phase::Ready(_)) {
+            return false;
+        }
         self.send(Request::Key(seq, key))
     }
 
@@ -270,6 +382,9 @@ impl Bridge {
     }
     pub fn remove_context(&mut self, window: Window) {
         self.windows.remove(&window);
+        if self.focused.is_some_and(|(focused, _)| focused == window) {
+            self.focused = None;
+        }
         self.send(Request::Remove(window));
     }
     pub fn set_ime_allowed(&mut self, window: Window, allowed: bool) {
@@ -283,13 +398,18 @@ impl Bridge {
         }
     }
     pub fn is_ime_allowed(&self, window: Window) -> bool {
-        !unavailable()
+        matches!(self.phase, Phase::Ready(_))
             && self
                 .windows
                 .get(&window)
                 .is_some_and(|context| context.allowed)
     }
     pub fn focus(&mut self, window: Window, focus: bool, epoch: u64) {
+        if focus {
+            self.focused = Some((window, epoch));
+        } else if self.focused.is_some_and(|(focused, _)| focused == window) {
+            self.focused = None;
+        }
         self.send(Request::Focus(window, focus, epoch));
     }
     pub fn send_xim_spot(&mut self, window: Window, x: i16, y: i16) {
@@ -297,11 +417,31 @@ impl Bridge {
             context.spot = Some((x, y));
         }
     }
-    pub fn flush(&mut self) -> Vec<Window> {
-        if unavailable() {
-            self.stop();
-            return self.windows.drain().map(|(window, _)| window).collect();
+    pub fn flush(&mut self) -> Option<Vec<Window>> {
+        match self.phase {
+            Phase::Backoff(at) if Instant::now() >= at => self.launch(),
+            Phase::Starting(at) if Instant::now() >= at => self.fail("helper initialization timeout"),
+            Phase::Ready(_) | Phase::Starting(_) => self.flush_spots(),
+            _ => (),
         }
+        if let Phase::Failed(reason) = self.phase {
+            if let Some(child) = self.helper.take().and_then(|mut helper| helper.terminate()) {
+                self.retiring = Some(child);
+            }
+            self.phase = Phase::Backoff(Instant::now() + self.retry_delay);
+            self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY);
+            if !std::mem::replace(&mut self.recovering, true) {
+                notify(XimNotice::Retrying(reason), reason);
+            }
+            // Every failed generation must replay whatever the UI had
+            // started for it. Returning the windows on retry failures too
+            // keeps a key from being stranded across a failed replacement.
+            return Some(self.windows.keys().copied().collect());
+        }
+        None
+    }
+
+    fn flush_spots(&mut self) {
         let mut updates = Vec::new();
         for (&window, context) in &mut self.windows {
             let Some(spot) = context.spot else { continue };
@@ -317,21 +457,32 @@ impl Bridge {
         for update in updates {
             self.send(update);
         }
-        Vec::new()
     }
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = std::thread::Builder::new()
-                .name("xim-reap".into())
-                .spawn(move || child.wait());
-        }
+}
+
+impl Helper {
+    fn terminate(&mut self) -> Option<Child> {
+        let mut child = self.child.take()?;
+        let _ = child.kill();
+        Some(child)
+    }
+}
+
+fn reap_on_shutdown(child: Option<Child>) {
+    if let Some(mut child) = child {
+        let _ = std::thread::Builder::new().name("xim-reap".into()).spawn(move || child.wait());
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        reap_on_shutdown(self.terminate());
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.stop();
+        reap_on_shutdown(self.retiring.take());
     }
 }
 
@@ -647,6 +798,19 @@ pub fn run_helper() -> io::Result<()> {
             || (pending.len() == 1 && pending[0].accepts_release(request))));
         if let Some(request) = request {
             match request {
+                Request::CheckReady => {
+                    if ime.is_destroyed() {
+                        return Err(io::Error::other("desktop XIM unavailable"));
+                    }
+                    if let Some(server) = &server {
+                        server.ensure_owner(&xconn)?;
+                        if ime.using_fallback() {
+                            return Err(io::Error::other("desktop XIM unavailable"));
+                        }
+                    }
+                    write_message(&mut output, Message::Ready)?;
+                    output.flush()?;
+                }
                 Request::Create(window) => {
                     if suspended {
                         if suspended_requests.len() < 256 {

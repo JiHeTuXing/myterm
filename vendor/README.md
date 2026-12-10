@@ -129,9 +129,13 @@ pay for a selection round trip. A key probe that times out suspends XIM instead:
 accepted keys are replayed locally, subsequent keys dispatch locally, callbacks
 are drained while suspended and until the next key enters the resumed path, and
 one-second idle probes resume the desktop path without ending the helper. A
-helper process exit or a change of selection owner still falls back for the
-launch. On failure, the UI dismisses preedit before replaying unconfirmed keys
-in order. Keys invalidated by a focus change are not
+helper process exit, a change of selection owner, or a UI reply timeout replaces
+the helper through a supervisor: the old IPC is dropped, pending keys are
+replayed locally, and retries back off from 500 ms to 30 s. A replacement
+receives the existing windows, allowed states, focus and spots, and reports
+Ready only after XIM opens and the selection owner still matches. The UI
+dismisses preedit before replaying unconfirmed keys in order. Keys invalidated
+by a focus change are not
 replayed into the new window, even on refocus to the same XID. The queue admits
 1024 press/release events before falling back to the local keyboard. The X event loop yields to redraws after 8 ms or 128
 events, checking the time between events. The helper watchdog gives a key selection
