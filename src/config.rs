@@ -2468,6 +2468,43 @@ impl Store {
         true
     }
 
+    /// Move a session to a new position, optionally filing it under the folder
+    /// of the session it was dropped on.
+    ///
+    /// `insert_before` is a gap index in the old list (`0..=len`). Sessions are
+    /// one flat list on disk; the tree groups by `folder`, and keeping the
+    /// target's folder is what makes dropping onto another bookmark mean
+    /// "follow it into that folder" instead of merely reordering a hidden
+    /// backing list.
+    pub fn reorder_session(
+        &mut self,
+        from: usize,
+        insert_before: usize,
+        folder: Option<&str>,
+    ) -> bool {
+        let len = self.sessions.len();
+        if from >= len {
+            return false;
+        }
+        let mut to = insert_before.min(len);
+        if from < to {
+            to -= 1;
+        }
+        let target_folder = folder.map(|folder| folder.trim_matches('/').to_string());
+        let folder_changed = target_folder
+            .as_ref()
+            .is_some_and(|folder| self.sessions[from].folder.trim_matches('/') != folder);
+        if to == from && !folder_changed {
+            return false;
+        }
+        let mut session = self.sessions.remove(from);
+        if let Some(folder) = target_folder {
+            session.folder = folder;
+        }
+        self.sessions.insert(to.min(self.sessions.len()), session);
+        true
+    }
+
     /// Every folder that exists, whether or not a session is filed in it.
     ///
     /// Both sources are needed: a stored folder may be empty (that is the
@@ -4123,6 +4160,31 @@ scp_direction = "download"
         // Dropping on the blank panel takes it back to the top level.
         assert!(store.move_session(0, ""));
         assert!(store.sessions[0].folder.is_empty());
+    }
+
+    /// A drop on another bookmark moves the dragged one to that gap and into
+    /// the target's folder, which is what the tree shows.
+    #[test]
+    fn reordering_a_session_takes_the_target_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load_from(dir.path(), false);
+        for name in ["first", "second", "third"] {
+            let mut session = Session::new(Protocol::Ssh);
+            session.name = name.to_string();
+            store.sessions.push(session);
+        }
+        store.sessions[0].folder = "Ops".to_string();
+        store.sessions[2].folder = "Ops".to_string();
+        let names = |store: &Store| -> Vec<String> {
+            store.sessions.iter().map(|s| s.name.clone()).collect()
+        };
+
+        // `second` is dropped after `third`: highest gap, Ops folder.
+        assert!(store.reorder_session(1, 3, Some("Ops")));
+        assert_eq!(names(&store), ["first", "third", "second"]);
+        assert_eq!(store.sessions[2].folder, "Ops");
+        // Dropping it back in the same gap and folder is not a change.
+        assert!(!store.reorder_session(2, 3, Some("Ops")));
     }
 
     /// Deleting a folder takes its stored entry with it, and a rename moves it.

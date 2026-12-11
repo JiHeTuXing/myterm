@@ -28,6 +28,10 @@ pub struct Actions {
     /// A session was dragged onto a folder: `(session, destination path)`. An
     /// empty path means the top level.
     pub move_to: Option<(usize, String)>,
+    /// A session was dragged onto another session: `(session, gap index,
+    /// destination folder)`. The gap is in the old flat list; the folder is
+    /// the target row's folder, so dropping across folders also re-files it.
+    pub reorder: Option<(usize, usize, String)>,
     pub open_settings: bool,
 }
 
@@ -294,12 +298,13 @@ impl Sidebar {
             };
             let on = live.iter().any(|target| *target == session.target());
             let tip = format!(
-                "{}\n{}:{}\n{}\n{}",
+                "{}\n{}:{}\n{}\n{}\n{}",
                 session.target(),
                 session.host,
                 session.port,
                 t!("Double-click to connect"),
-                t!("Drag onto a folder to file it")
+                t!("Drag onto a folder to file it"),
+                t!("Drag to reorder")
             );
             // One response carries both gestures. Asking for `drag` with a
             // second `ui.interact` on the same rect looked harmless and was
@@ -317,6 +322,20 @@ impl Sidebar {
             .on_hover_text(tip);
             if response.dragged() || response.drag_started() {
                 response.dnd_set_drag_payload(index);
+            }
+            if let Some(moved) = dropped_session(&response) {
+                if moved != index {
+                    let pointer_y = ui
+                        .ctx()
+                        .pointer_latest_pos()
+                        .map_or(response.rect.center().y, |pos| pos.y);
+                    let before = pointer_y < response.rect.center().y;
+                    actions.reorder = Some((
+                        moved,
+                        if before { index } else { index + 1 },
+                        session.folder.clone(),
+                    ));
+                }
             }
             if response.double_clicked() {
                 actions.connect.push(index);

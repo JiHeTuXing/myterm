@@ -931,6 +931,9 @@ pub struct App {
     ctx: Option<Context>,
     tabs: Vec<Tab>,
     active: usize,
+    /// The tab held by a drag in either strip. Indices are positions in
+    /// `self.tabs` for this frame; the reorder is applied when the drag ends.
+    tab_drag: Option<usize>,
     sidebar: Sidebar,
     queue: Queue,
     prompter: Prompter,
@@ -1190,6 +1193,7 @@ impl App {
             ctx: Some(cc.egui_ctx.clone()),
             tabs: Vec::new(),
             active: 0,
+            tab_drag: None,
             sidebar: Sidebar::default(),
             queue: Queue::new(),
             prompter,
@@ -5706,6 +5710,14 @@ impl App {
                 self.dirty = true;
             }
         }
+        if let Some((from, insert_before, folder)) = actions.reorder {
+            if self
+                .store
+                .reorder_session(from, insert_before, Some(&folder))
+            {
+                self.dirty = true;
+            }
+        }
         if actions.open_settings {
             self.show_settings = true;
         }
@@ -6417,6 +6429,61 @@ impl App {
         };
     }
 
+    /// Move one tab to `insert_before`, a gap index in the current list.
+    ///
+    /// The active tab follows the move; an unrelated active tab keeps its
+    /// identity while its index is remapped around the removed slot.
+    fn reorder_tab(&mut self, from: usize, insert_before: usize) {
+        let len = self.tabs.len();
+        if from >= len {
+            return;
+        }
+        let mut to = insert_before.min(len);
+        if from < to {
+            to -= 1;
+        }
+        if to == from {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = remap_after_move(self.active, from, to);
+        // Confirmations hold tab positions, not identities. Moving another tab
+        // around one must not make its dialog act on a neighbour.
+        if let Some(index) = self.confirm_close.as_mut() {
+            *index = remap_after_move(*index, from, to);
+        }
+        if let Some(index) = self.confirm_restart_tab.as_mut() {
+            *index = remap_after_move(*index, from, to);
+        }
+        self.dirty = true;
+    }
+
+    /// Finish a tab drag after the strip has collected its row rectangles.
+    fn finish_tab_drag(&mut self, ui: &Ui, rects: &[(usize, Rect)], horizontal: bool) {
+        let Some(from) = self.tab_drag else {
+            return;
+        };
+        let released = ui.input(|i| i.pointer.any_released() || !i.pointer.any_down());
+        let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+            if released {
+                self.tab_drag = None;
+            }
+            return;
+        };
+        let Some(target) = tab_insertion_index(rects, pointer, horizontal) else {
+            if released {
+                self.tab_drag = None;
+            }
+            return;
+        };
+        draw_tab_insert_line(ui, rects, target, horizontal, theme::accent(ui));
+        if released {
+            self.tab_drag = None;
+            self.reorder_tab(from, target);
+        }
+    }
+
     /// An empty strip that only drags the window.
     ///
     /// The tab strip as a column, beside the session list.
@@ -6434,6 +6501,7 @@ impl App {
         let (good, warn, bad, idle) = theme::tones(ui);
         let mut select = None;
         let mut menu_action = None;
+        let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -6463,9 +6531,13 @@ impl App {
                         news,
                         compact,
                     );
+                    tab_rects.push((index, response.rect));
+                    if response.drag_started() {
+                        self.tab_drag = Some(index);
+                    }
                     if close_button.clicked() {
                         menu_action = Some((index, TabMenuAction::CloseTabHere));
-                    } else if response.clicked() {
+                    } else if self.tab_drag.is_none() && response.clicked() {
                         select = Some(index);
                     }
                     let menu = |ui: &mut Ui, action: &mut Option<(usize, TabMenuAction)>| {
@@ -6480,10 +6552,11 @@ impl App {
                 } else {
                     theme::ghost(ui, t!("+ New session")).on_hover_text(t!("New session"))
                 };
-                if new_session.clicked() {
+                if self.tab_drag.is_none() && new_session.clicked() {
                     select = Some(usize::MAX);
                 }
             });
+        self.finish_tab_drag(ui, &tab_rects, false);
 
         if select == Some(usize::MAX) {
             self.open_new_bookmark(Protocol::Ssh);
@@ -6531,6 +6604,7 @@ impl App {
         let mut select = None;
         let mut menu_action = None;
         let mut tab_drag_maximize = false;
+        let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
         egui::Frame::new()
             .fill(surface)
             .inner_margin(Margin {
@@ -6582,9 +6656,13 @@ impl App {
                                     views,
                                     news,
                                 );
+                                tab_rects.push((index, response.rect));
+                                if response.drag_started() {
+                                    self.tab_drag = Some(index);
+                                }
                                 if close_button.clicked() {
                                     menu_action = Some((index, TabMenuAction::CloseTabHere));
-                                } else if response.clicked() {
+                                } else if self.tab_drag.is_none() && response.clicked() {
                                     select = Some(index);
                                 }
                                 let menu =
@@ -6595,9 +6673,10 @@ impl App {
                                 close_button.context_menu(|ui| menu(ui, &mut menu_action));
                                 response.context_menu(|ui| menu(ui, &mut menu_action));
                             }
-                            if theme::ghost(ui, t!("+"))
-                                .on_hover_text(t!("New session"))
-                                .clicked()
+                            if self.tab_drag.is_none()
+                                && theme::ghost(ui, t!("+"))
+                                    .on_hover_text(t!("New session"))
+                                    .clicked()
                             {
                                 select = Some(usize::MAX);
                             }
@@ -6609,18 +6688,21 @@ impl App {
                         used_width =
                             (viewport.left() + ui.min_rect().width()).min(viewport.right());
                     });
+                self.finish_tab_drag(ui, &tab_rects, true);
                 // The empty tail of the row drags the window. Registered outside
                 // the scroll area: a scroll area claims drags for scrolling, so a
                 // strip inside it never sees the press. It starts where the tabs
                 // stopped, so clicking a title still switches tabs and only the
                 // blank at the end moves the window.
-                let row = Rect::from_min_max(
-                    Pos2::new(used_width, strip_top),
-                    Pos2::new(ui.max_rect().right(), strip_top + 29.0),
-                );
-                let dragged = caption::drag_named(ui, row, "tab-bar-drag");
-                if dragged.maximize {
-                    tab_drag_maximize = true;
+                if self.tab_drag.is_none() {
+                    let row = Rect::from_min_max(
+                        Pos2::new(used_width, strip_top),
+                        Pos2::new(ui.max_rect().right(), strip_top + 29.0),
+                    );
+                    let dragged = caption::drag_named(ui, row, "tab-bar-drag");
+                    if dragged.maximize {
+                        tab_drag_maximize = true;
+                    }
                 }
                 theme::hairline(ui);
             });
@@ -8190,7 +8272,8 @@ fn side_tab_row(
     let (accent, muted, text) = (theme::accent(ui), theme::muted(ui), v.text_color());
     let height = 28.0;
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let close = Rect::from_min_size(
         Pos2::new(rect.right() - 20.0, rect.center().y - 8.5),
         Vec2::splat(17.0),
@@ -8345,6 +8428,90 @@ fn browser_switch(ui: &mut Ui, dock_shown: bool) -> bool {
         .clicked()
 }
 
+/// Where an active tab index lands after `from` is moved to `to`.
+///
+/// `to` is the moved tab's final index after its old slot has been removed.
+fn remap_after_move(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// The gap index a pointer names in a tab strip.
+///
+/// `rects` are `(tab index, screen rectangle)` in display order. A pointer
+/// before a tab's centre inserts before it; past the last tab inserts after
+/// it. Leaving the strip's narrow band cancels the drop instead of moving a
+/// tab because the pointer happened to end somewhere else in the window.
+fn tab_insertion_index(rects: &[(usize, Rect)], pointer: Pos2, horizontal: bool) -> Option<usize> {
+    let (first_index, first) = *rects.first()?;
+    let (last_index, last) = *rects.last()?;
+    if horizontal {
+        if pointer.y < first.top() || pointer.y > last.bottom() {
+            return None;
+        }
+        if pointer.x < first.left() {
+            return Some(first_index);
+        }
+        for (index, rect) in rects {
+            if pointer.x < rect.center().x {
+                return Some(*index);
+            }
+        }
+        Some(last_index + 1)
+    } else {
+        if pointer.x < first.left() || pointer.x > last.right() {
+            return None;
+        }
+        if pointer.y < first.top() {
+            return Some(first_index);
+        }
+        for (index, rect) in rects {
+            if pointer.y < rect.center().y {
+                return Some(*index);
+            }
+        }
+        Some(last_index + 1)
+    }
+}
+
+/// Paint the insertion marker at a gap in a tab strip.
+fn draw_tab_insert_line(
+    ui: &Ui,
+    rects: &[(usize, Rect)],
+    target: usize,
+    horizontal: bool,
+    accent: Color32,
+) {
+    let (Some((_, first)), Some((_, last))) = (rects.first(), rects.last()) else {
+        return;
+    };
+    let stroke = egui::Stroke::new(2.0, accent);
+    if horizontal {
+        let x = rects
+            .get(target)
+            .map_or(last.right() + 1.0, |(_, rect)| rect.left() - 1.0);
+        ui.painter().line_segment(
+            [Pos2::new(x, first.top()), Pos2::new(x, last.bottom())],
+            stroke,
+        );
+    } else {
+        let y = rects
+            .get(target)
+            .map_or(last.bottom() + 1.0, |(_, rect)| rect.top() - 1.0);
+        ui.painter().line_segment(
+            [Pos2::new(first.left(), y), Pos2::new(last.right(), y)],
+            stroke,
+        );
+    }
+}
+
 fn tab_button(
     ui: &mut Ui,
     label: &str,
@@ -8369,7 +8536,7 @@ fn tab_button(
         .size()
         .x;
     let width = (wanted + 58.0).clamp(112.0, 232.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click_and_drag());
     let close = Rect::from_min_size(
         Pos2::new(rect.right() - 22.0, rect.center().y - 9.0),
         Vec2::splat(17.0),
@@ -8833,6 +9000,14 @@ impl App {
                             );
                         } else {
                             self.store.remove(index);
+                            self.dirty = true;
+                        }
+                    }
+                    if let Some((from, insert_before, folder)) = actions.reorder {
+                        if self
+                            .store
+                            .reorder_session(from, insert_before, Some(&folder))
+                        {
                             self.dirty = true;
                         }
                     }
@@ -9923,6 +10098,110 @@ fn terminal_context_menu(response: &egui::Response, split: bool) -> Option<Termi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tab_drop_reorders_at_the_pointer() {
+        use super::*;
+        let (mut app, _dir) = test_app();
+        let ctx = app.ctx.clone().unwrap();
+        for host in ["a.example", "b.example", "c.example"] {
+            let mut session = app.store.config.new_session(Protocol::Ssh);
+            session.host = host.to_string();
+            app.new_tab(session);
+        }
+        app.active = 1;
+        app.confirm_close = Some(1);
+        app.confirm_restart_tab = Some(2);
+        app.tab_drag = Some(0);
+        assert_eq!(app.tabs.len(), 3);
+        let rects = [
+            (
+                0,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 30.0)),
+            ),
+            (
+                1,
+                Rect::from_min_max(Pos2::new(103.0, 0.0), Pos2::new(203.0, 30.0)),
+            ),
+            (
+                2,
+                Rect::from_min_max(Pos2::new(206.0, 0.0), Pos2::new(306.0, 30.0)),
+            ),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(295.0, 15.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(295.0, 15.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.finish_tab_drag(ui, &rects, true));
+        output.textures_delta.clear();
+
+        let hosts: Vec<&str> = app
+            .tabs
+            .iter()
+            .map(|tab| tab.session.host.as_str())
+            .collect();
+        assert_eq!(hosts, ["b.example", "c.example", "a.example"]);
+        assert_eq!(app.active, 0, "the active tab kept its identity");
+        assert_eq!(app.confirm_close, Some(0), "the close dialog followed its tab");
+        assert_eq!(
+            app.confirm_restart_tab,
+            Some(1),
+            "the restart dialog followed its tab"
+        );
+        assert!(app.tab_drag.is_none(), "the finished drag was not cleared");
+    }
+
+    #[test]
+    fn a_tab_drop_outside_the_strip_does_not_reorder() {
+        use super::*;
+        let rects = [(
+            0,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 30.0)),
+        )];
+        assert_eq!(
+            tab_insertion_index(&rects, Pos2::new(50.0, 200.0), true),
+            None
+        );
+        assert_eq!(
+            tab_insertion_index(&rects, Pos2::new(500.0, 15.0), true),
+            Some(1)
+        );
+        assert_eq!(
+            tab_insertion_index(&rects, Pos2::new(500.0, 200.0), false),
+            None
+        );
+        let rows = [
+            (
+                0,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 28.0)),
+            ),
+            (
+                1,
+                Rect::from_min_max(Pos2::new(0.0, 31.0), Pos2::new(100.0, 59.0)),
+            ),
+        ];
+        assert_eq!(
+            tab_insertion_index(&rows, Pos2::new(50.0, 10.0), false),
+            Some(0)
+        );
+        assert_eq!(
+            tab_insertion_index(&rows, Pos2::new(50.0, 40.0), false),
+            Some(1)
+        );
+        assert_eq!(
+            tab_insertion_index(&rows, Pos2::new(50.0, 70.0), false),
+            Some(2)
+        );
+    }
+
     /// A connection that times out while its dialog is open must not leave the
     /// dialog (and every later prompt behind it) on screen for ever.
     #[test]
@@ -10512,6 +10791,7 @@ mod tests {
             ctx: Some(ctx.clone()),
             tabs: Vec::new(),
             active: 0,
+            tab_drag: None,
             sidebar: Sidebar::default(),
             queue: Queue::new(),
             prompter,

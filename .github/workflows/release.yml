@@ -183,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish pre-release
+    name: Publish release
     if: github.event_name != 'pull_request'
     needs: [windows-x64, linux-amd64, linux-arm64]
     runs-on: ubuntu-latest
@@ -207,7 +207,24 @@ jobs:
           test -f Cargo.toml || { echo "Cargo.toml missing: the checkout step is required" >&2; exit 1; }
           version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           test -n "$version" || { echo "could not read the version" >&2; exit 1; }
-          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          # 0.x and semver pre-releases stay automated pre-release builds. A
+          # stable version (1.0.0 and later) is published under its own tag and
+          # flagged as a formal release, which is what makes GitHub show it as
+          # "Latest" instead of another build of the day.
+          case "$version" in
+            0.*|*-*)
+              tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+              release_name="myterm ${version} (automated build ${GITHUB_RUN_NUMBER})"
+              release_body="Automated build: Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line; keep the matching one next to the installed binary when symbolising."
+              prerelease=true
+              ;;
+            *)
+              tag="v${version}"
+              release_name="myterm ${version}"
+              release_body="Stable release: drag tabs, bookmarks and sessions to reorder them; dropping a bookmark on another one files it in that folder; file-manager column rules now stop at the header. Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line."
+              prerelease=false
+              ;;
+          esac
           echo "files to publish:"
           ls -lh dist
           # A checksum file is useful only if it covers exactly the assets in
@@ -226,7 +243,7 @@ jobs:
           seen="$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "${api}/releases?per_page=100" \
-            | grep -oE "\"tag_name\": *\"v${version}-build\\.[0-9]*\"" | wc -l || true)"
+            | grep -oE "\"tag_name\": *\"${tag//./\\.}\"" | wc -l || true)"
           if [ "$seen" -gt 0 ]; then
             echo "::warning title=Version not iterated::${version} has ${seen} earlier release(s). Bump version in Cargo.toml and Cargo.lock before shipping."
           fi
@@ -244,8 +261,8 @@ jobs:
             # pointed at `main` while the artefacts were built from `lite` -
             # the download and the source it claims to come from disagreed.
             # Pin the tag to the commit this run actually built.
-            body="$(printf '{"tag_name":"%s","target_commitish":"%s","name":"myterm %s (automated build %s)","prerelease":true,"body":"Automated build: Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line; keep the matching one next to the installed binary when symbolising."}' \
-              "$tag" "$GITHUB_SHA" "$version" "$GITHUB_RUN_NUMBER")"
+            body="$(printf '{"tag_name":"%s","target_commitish":"%s","name":"%s","prerelease":%s,"body":"%s"}' \
+              "$tag" "$GITHUB_SHA" "$release_name" "$prerelease" "$release_body")"
             created="$(curl -sS -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \

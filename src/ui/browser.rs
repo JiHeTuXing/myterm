@@ -2294,6 +2294,13 @@ impl Browser {
             TableBuilder::new(ui).id_salt("remote-files").reset();
             self.applied_generation[0] = self.seed_generation;
         }
+        // `egui_extras` draws each resizable column's rule from the top of the
+        // table to the bottom, which put a vertical line through every file
+        // row. The table has no switch for that, so the rules are suppressed
+        // for the table and drawn back across the header band only.
+        let rule = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        let mut header_cells: Vec<Rect> = Vec::new();
         let mut table = TableBuilder::new(ui)
             // Separate salts: two tables in one window would otherwise share
             // one dragged-column state and move together.
@@ -2317,30 +2324,33 @@ impl Browser {
             .header(24.0, |mut row| {
                 let mut sort = self.sort_remote;
                 for column in &visible {
-                    row.col(|ui| match column {
-                        BrowserColumn::Name => {
-                            if sort_head(ui, t!("Name"), SortKey::Name, sort) {
-                                sort = sort.clicked(SortKey::Name);
+                    row.col(|ui| {
+                        match column {
+                            BrowserColumn::Name => {
+                                if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                                    sort = sort.clicked(SortKey::Name);
+                                }
+                            }
+                            BrowserColumn::Size => {
+                                if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                                    sort = sort.clicked(SortKey::Size);
+                                }
+                            }
+                            BrowserColumn::Modified => {
+                                if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                                    sort = sort.clicked(SortKey::Modified);
+                                }
+                            }
+                            other => {
+                                ui.label(
+                                    RichText::new(tr(other.label()))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(muted),
+                                );
                             }
                         }
-                        BrowserColumn::Size => {
-                            if sort_head(ui, t!("Size"), SortKey::Size, sort) {
-                                sort = sort.clicked(SortKey::Size);
-                            }
-                        }
-                        BrowserColumn::Modified => {
-                            if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
-                                sort = sort.clicked(SortKey::Modified);
-                            }
-                        }
-                        other => {
-                            ui.label(
-                                RichText::new(tr(other.label()))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(muted),
-                            );
-                        }
+                        header_cells.push(ui.max_rect());
                     });
                 }
                 if sort != self.sort_remote {
@@ -2460,6 +2470,8 @@ impl Browser {
                 });
             });
 
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = rule;
+        table_header_rules(ui, &header_cells);
         self.note_dragged_columns(ui, &widths, &visible, squeezed, 0);
 
         // Below the last row the pane belongs to the folder itself, so a
@@ -2530,6 +2542,11 @@ impl Browser {
             TableBuilder::new(ui).id_salt("local-files").reset();
             self.applied_generation[1] = self.seed_generation;
         }
+        // See the remote table: the full-height column rules are replaced by
+        // header-only separators.
+        let rule = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        let mut header_cells: Vec<Rect> = Vec::new();
         let mut table = TableBuilder::new(ui)
             .id_salt("local-files")
             .resizable(true)
@@ -2545,30 +2562,33 @@ impl Browser {
             .header(24.0, |mut row| {
                 let mut sort = self.sort_local;
                 for column in &visible {
-                    row.col(|ui| match column {
-                        BrowserColumn::Name => {
-                            if sort_head(ui, t!("Name"), SortKey::Name, sort) {
-                                sort = sort.clicked(SortKey::Name);
+                    row.col(|ui| {
+                        match column {
+                            BrowserColumn::Name => {
+                                if sort_head(ui, t!("Name"), SortKey::Name, sort) {
+                                    sort = sort.clicked(SortKey::Name);
+                                }
+                            }
+                            BrowserColumn::Size => {
+                                if sort_head(ui, t!("Size"), SortKey::Size, sort) {
+                                    sort = sort.clicked(SortKey::Size);
+                                }
+                            }
+                            BrowserColumn::Modified => {
+                                if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
+                                    sort = sort.clicked(SortKey::Modified);
+                                }
+                            }
+                            other => {
+                                ui.label(
+                                    RichText::new(tr(other.label()))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(muted),
+                                );
                             }
                         }
-                        BrowserColumn::Size => {
-                            if sort_head(ui, t!("Size"), SortKey::Size, sort) {
-                                sort = sort.clicked(SortKey::Size);
-                            }
-                        }
-                        BrowserColumn::Modified => {
-                            if sort_head(ui, t!("Modified"), SortKey::Modified, sort) {
-                                sort = sort.clicked(SortKey::Modified);
-                            }
-                        }
-                        other => {
-                            ui.label(
-                                RichText::new(tr(other.label()))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(muted),
-                            );
-                        }
+                        header_cells.push(ui.max_rect());
                     });
                 }
                 if sort != self.sort_local {
@@ -2661,6 +2681,8 @@ impl Browser {
                 });
             });
 
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = rule;
+        table_header_rules(ui, &header_cells);
         self.note_dragged_columns(ui, &widths, &visible, squeezed, 1);
 
         // The space under the list is the folder's own.
@@ -3088,6 +3110,26 @@ fn cell(ui: &mut Ui, tag: &str, index: usize, draw: impl FnOnce(&mut Ui)) -> egu
     let response = ui.interact(rect, ui.id().with(("cell", tag, index)), Sense::click());
     draw(ui);
     response
+}
+
+/// Draw the separators between column headings only.
+///
+/// `egui_extras` has no header-only mode: its resizable-column rules run the
+/// full height of the table. The browser hides those rules and calls this with
+/// the header cell rectangles, so a squeezed or hidden column moves its rule
+/// with the heading instead of leaving a grid over the file list.
+fn table_header_rules(ui: &Ui, cells: &[Rect]) {
+    let (Some(first), Some(last)) = (cells.first(), cells.last()) else {
+        return;
+    };
+    let stroke = egui::Stroke::new(1.0, theme::border(ui));
+    let top = first.top();
+    let bottom = last.bottom();
+    for pair in cells.windows(2) {
+        let x = (pair[0].right() + pair[1].left()) * 0.5;
+        ui.painter()
+            .line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], stroke);
+    }
 }
 
 /// What a click on a row means, given the modifiers and the current selection.
@@ -3944,6 +3986,34 @@ mod tests {
             raw.events.clear();
         }
         (shapes, colours.0, colours.1)
+    }
+
+    /// `egui_extras` draws a resizable column's rule down the whole table, so
+    /// every file row looked as if it had vertical borders. The browser hides
+    /// those rules and paints short ones across the header; this pins the
+    /// difference because it is invisible to any check on the listing itself.
+    #[test]
+    fn column_rules_stop_at_the_header() {
+        let (shapes, _, _) = painted(None);
+        let mut rules = 0;
+        for shape in &shapes {
+            let Shape::LineSegment { points, stroke } = shape else {
+                continue;
+            };
+            if (points[0].x - points[1].x).abs() > 0.01
+                || stroke.width <= 0.0
+                || stroke.color.a() == 0
+            {
+                continue;
+            }
+            let height = (points[1].y - points[0].y).abs();
+            assert!(
+                height <= 25.0,
+                "a column rule ran {height} points down the file list"
+            );
+            rules += 1;
+        }
+        assert!(rules >= 2, "the header separators disappeared");
     }
 
     /// Reading a local folder does not happen on the calling thread.

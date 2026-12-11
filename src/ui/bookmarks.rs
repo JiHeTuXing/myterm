@@ -7,7 +7,7 @@
 //! complaint this window answers. It also gives a plain, sortable view for a
 //! long list where the tree's folders get in the way.
 
-use egui::{RichText, ScrollArea};
+use egui::{RichText, ScrollArea, Sense};
 
 use crate::config::{Protocol, Session};
 use crate::i18n::tr;
@@ -31,6 +31,9 @@ pub struct Actions {
     pub new_session: Option<Protocol>,
     /// Create a folder, with the parent path as the value.
     pub new_folder: Option<String>,
+    /// A bookmark was dragged onto another one: `(session, gap index,
+    /// destination folder)` in the unfiltered session list.
+    pub reorder: Option<(usize, usize, String)>,
     /// The window's close box, or `Esc`.
     pub close: bool,
 }
@@ -139,8 +142,21 @@ pub fn window(
                 .show(ui, |ui| {
                     for (index, session) in rows {
                         let on = live.iter().any(|target| *target == session.target());
-                        theme::card_with(ui, 10).show(ui, |ui| {
+                        let card = theme::card_with(ui, 10).show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                if needle.is_empty() {
+                                    let grip = ui.add(
+                                        egui::Label::new(
+                                            RichText::new("\u{2630}").size(12.0).color(muted),
+                                        )
+                                        .sense(Sense::click_and_drag()),
+                                    );
+                                    if grip.drag_started() {
+                                        grip.dnd_set_drag_payload(index);
+                                    }
+                                    grip.on_hover_cursor(egui::CursorIcon::Grab)
+                                        .on_hover_text(t!("Drag to reorder"));
+                                }
                                 ui.label(
                                     RichText::new(session.protocol.icon())
                                         .size(13.0)
@@ -196,6 +212,22 @@ pub fn window(
                                 );
                             });
                         });
+                        if needle.is_empty() {
+                            if let Some(moved) = card.response.dnd_release_payload::<usize>() {
+                                if *moved != index {
+                                    let pointer_y = ui
+                                        .ctx()
+                                        .pointer_latest_pos()
+                                        .map_or(card.response.rect.center().y, |pos| pos.y);
+                                    let before = pointer_y < card.response.rect.center().y;
+                                    actions.reorder = Some((
+                                        *moved,
+                                        if before { index } else { index + 1 },
+                                        session.folder.clone(),
+                                    ));
+                                }
+                            }
+                        }
                         ui.add_space(4.0);
                     }
                 });
