@@ -304,7 +304,7 @@ impl Sidebar {
                 session.port,
                 t!("Double-click to connect"),
                 t!("Drag onto a folder to file it"),
-                t!("Drag to reorder")
+                t!("Drag to reorder; dropping on another bookmark also moves it into that folder")
             );
             // One response carries both gestures. Asking for `drag` with a
             // second `ui.interact` on the same rect looked harmless and was

@@ -334,7 +334,8 @@ fn zh(key: &'static str) -> &'static str {
         "New bookmark...\tCtrl+Shift+N" => "新建书签…\tCtrl+Shift+N",
         "Shell" => "Shell",
         "Drag onto a folder to file it" => "拖到文件夹上即可归类",
-        "Drag to reorder" => "拖动以重新排序",
+        "Drag to reorder; dropping on another bookmark also moves it into that folder" =>
+            "拖动以重新排序；拖到另一个书签上会同时归入其文件夹",
         "Session properties" => "书签属性",
         "Edit session" => "编辑书签",
         "Reconnect" => "重新连接",

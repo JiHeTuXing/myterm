@@ -916,6 +916,25 @@ struct WorkspaceRunner {
     data: Arc<Mutex<WorkspaceRunData>>,
 }
 
+/// Which strip a tab drag started in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabStrip {
+    Top,
+    Side,
+}
+
+/// The tab held by a drag, and the strip that owns it.
+///
+/// The auto-collapsing side bar draws its compact strip and the expanded
+/// overlay in the same frame; without the owner both would try to finish the
+/// same drag, and the compact strip (drawn first) would clear it before the
+/// overlay could use the rows the pointer is actually over.
+#[derive(Clone, Copy)]
+struct TabDrag {
+    from: usize,
+    strip: TabStrip,
+}
+
 /// The application.
 pub struct App {
     #[cfg(windows)]
@@ -933,7 +952,7 @@ pub struct App {
     active: usize,
     /// The tab held by a drag in either strip. Indices are positions in
     /// `self.tabs` for this frame; the reorder is applied when the drag ends.
-    tab_drag: Option<usize>,
+    tab_drag: Option<TabDrag>,
     sidebar: Sidebar,
     queue: Queue,
     prompter: Prompter,
@@ -1426,6 +1445,8 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn new_tab(&mut self, session: Session) -> usize {
+        // A drag index is only meaningful for the tab list it started in.
+        self.tab_drag = None;
         let scrollback = self.store.config.scrollback;
         let show_sidebar_default = self.store.config.show_sidebar;
         // Read before the tab is built: `fresh_browser` needs `&self`, and the
@@ -2737,6 +2758,8 @@ impl App {
         // whichever tab is in that slot now, so it is dropped with the tab it
         // was asked about.
         self.confirm_close = None;
+        // The drag index points into the list that just changed.
+        self.tab_drag = None;
         // Keep the open dialogs bound to the same session, even when the
         // user closes an earlier tab while deciding what to do.
         let remaining_index = |target: usize| match target.cmp(&index) {
@@ -6456,14 +6479,45 @@ impl App {
         if let Some(index) = self.confirm_restart_tab.as_mut() {
             *index = remap_after_move(*index, from, to);
         }
-        self.dirty = true;
+        if let Some(NamePrompt {
+            kind: NameKind::RenameTab(index),
+            ..
+        }) = self.name_prompt.as_mut()
+        {
+            *index = remap_after_move(*index, from, to);
+        }
+        // Tab order lives in the layout autosave, keyed on the tab order
+        // itself, so this must not dirty config.toml or sessions.toml.
     }
 
     /// Finish a tab drag after the strip has collected its row rectangles.
-    fn finish_tab_drag(&mut self, ui: &Ui, rects: &[(usize, Rect)], horizontal: bool) {
-        let Some(from) = self.tab_drag else {
+    ///
+    /// `compact` is the auto-collapsed side strip. When the expanded overlay
+    /// is showing, that overlay is the strip under the pointer and has to be
+    /// the one that reads the drop; the compact strip runs first and must not
+    /// clear the drag with its much narrower row rectangles.
+    fn finish_tab_drag(
+        &mut self,
+        ui: &Ui,
+        rects: &[(usize, Rect)],
+        horizontal: bool,
+        strip: TabStrip,
+        compact: bool,
+    ) {
+        let Some(drag) = self.tab_drag else {
             return;
         };
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.tab_drag = None;
+            return;
+        }
+        if drag.strip != strip {
+            return;
+        }
+        if compact && self.tab_side_hovered {
+            return;
+        }
+        let from = drag.from;
         let released = ui.input(|i| i.pointer.any_released() || !i.pointer.any_down());
         let Some(pointer) = ui.ctx().pointer_latest_pos() else {
             if released {
@@ -6496,6 +6550,7 @@ impl App {
     /// change what the strip tells you.
     fn tab_side_bar(&mut self, ui: &mut Ui, compact: bool) {
         if self.tabs.is_empty() {
+            self.tab_drag = None;
             return;
         }
         let (good, warn, bad, idle) = theme::tones(ui);
@@ -6533,7 +6588,10 @@ impl App {
                     );
                     tab_rects.push((index, response.rect));
                     if response.drag_started() {
-                        self.tab_drag = Some(index);
+                        self.tab_drag = Some(TabDrag {
+                            from: index,
+                            strip: TabStrip::Side,
+                        });
                     }
                     if close_button.clicked() {
                         menu_action = Some((index, TabMenuAction::CloseTabHere));
@@ -6556,7 +6614,7 @@ impl App {
                     select = Some(usize::MAX);
                 }
             });
-        self.finish_tab_drag(ui, &tab_rects, false);
+        self.finish_tab_drag(ui, &tab_rects, false, TabStrip::Side, compact);
 
         if select == Some(usize::MAX) {
             self.open_new_bookmark(Protocol::Ssh);
@@ -6597,6 +6655,7 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut Ui) {
         if self.tabs.is_empty() {
+            self.tab_drag = None;
             return;
         }
         let (good, warn, bad, idle) = theme::tones(ui);
@@ -6658,7 +6717,10 @@ impl App {
                                 );
                                 tab_rects.push((index, response.rect));
                                 if response.drag_started() {
-                                    self.tab_drag = Some(index);
+                                    self.tab_drag = Some(TabDrag {
+                                        from: index,
+                                        strip: TabStrip::Top,
+                                    });
                                 }
                                 if close_button.clicked() {
                                     menu_action = Some((index, TabMenuAction::CloseTabHere));
@@ -6688,7 +6750,7 @@ impl App {
                         used_width =
                             (viewport.left() + ui.min_rect().width()).min(viewport.right());
                     });
-                self.finish_tab_drag(ui, &tab_rects, true);
+                self.finish_tab_drag(ui, &tab_rects, true, TabStrip::Top, false);
                 // The empty tail of the row drags the window. Registered outside
                 // the scroll area: a scroll area claims drags for scrolling, so a
                 // strip inside it never sees the press. It starts where the tabs
@@ -10111,7 +10173,15 @@ mod tests {
         app.active = 1;
         app.confirm_close = Some(1);
         app.confirm_restart_tab = Some(2);
-        app.tab_drag = Some(0);
+        app.name_prompt = Some(NamePrompt {
+            title: "Rename tab".to_string(),
+            value: "x".to_string(),
+            kind: NameKind::RenameTab(2),
+        });
+        app.tab_drag = Some(TabDrag {
+            from: 0,
+            strip: TabStrip::Top,
+        });
         assert_eq!(app.tabs.len(), 3);
         let rects = [
             (
@@ -10140,7 +10210,16 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut output = ctx.run_ui(raw, |ui| app.finish_tab_drag(ui, &rects, true));
+        let mut output = ctx.run_ui(raw, |ui| {
+            // A strip that did not start the drag must leave it alone: the
+            // auto-collapsed side bar draws two strips in one frame.
+            app.finish_tab_drag(ui, &rects, true, TabStrip::Side, false);
+            assert!(
+                app.tab_drag.is_some(),
+                "a non-owning strip finished the drag"
+            );
+            app.finish_tab_drag(ui, &rects, true, TabStrip::Top, false);
+        });
         output.textures_delta.clear();
 
         let hosts: Vec<&str> = app
@@ -10155,6 +10234,13 @@ mod tests {
             app.confirm_restart_tab,
             Some(1),
             "the restart dialog followed its tab"
+        );
+        assert!(
+            matches!(
+                app.name_prompt.as_ref().map(|prompt| &prompt.kind),
+                Some(NameKind::RenameTab(1))
+            ),
+            "the rename prompt followed its tab"
         );
         assert!(app.tab_drag.is_none(), "the finished drag was not cleared");
     }

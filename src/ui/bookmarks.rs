@@ -155,7 +155,9 @@ pub fn window(
                                         grip.dnd_set_drag_payload(index);
                                     }
                                     grip.on_hover_cursor(egui::CursorIcon::Grab)
-                                        .on_hover_text(t!("Drag to reorder"));
+                                        .on_hover_text(t!(
+                                            "Drag to reorder; dropping on another bookmark also moves it into that folder"
+                                        ));
                                 }
                                 ui.label(
                                     RichText::new(session.protocol.icon())

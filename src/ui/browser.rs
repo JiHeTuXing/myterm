@@ -2297,7 +2297,9 @@ impl Browser {
         // `egui_extras` draws each resizable column's rule from the top of the
         // table to the bottom, which put a vertical line through every file
         // row. The table has no switch for that, so the rules are suppressed
-        // for the table and drawn back across the header band only.
+        // for the table and drawn back across the header band only. The
+        // resize grab itself still spans the table; only the idle rule is
+        // hidden.
         let rule = ui.visuals().widgets.noninteractive.bg_stroke;
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         let mut header_cells: Vec<Rect> = Vec::new();
