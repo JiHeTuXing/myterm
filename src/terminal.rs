@@ -565,10 +565,12 @@ pub struct ExportCursor {
 
 impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
+        let rows = rows.max(2);
+        let cols = cols.max(2);
         Self {
             parser: vt100::Parser::new_with_callbacks(
-                rows.max(1),
-                cols.max(1),
+                rows,
+                cols,
                 effective_scrollback(scrollback, cols),
                 TermCallbacks::default(),
             ),
@@ -785,9 +787,11 @@ impl Emulator {
     /// shell over, and a new shell's screen has to be empty: the old prompt and
     /// whatever ran before it belong to the session that just ended.
     pub fn reset_screen(&mut self, rows: u16, cols: u16, scrollback: usize) {
+        let rows = rows.max(2);
+        let cols = cols.max(2);
         self.parser = vt100::Parser::new_with_callbacks(
-            rows.max(1),
-            cols.max(1),
+            rows,
+            cols,
             effective_scrollback(scrollback, cols),
             TermCallbacks::default(),
         );
@@ -2640,6 +2644,146 @@ mod colors {
             emu.screen().contents().contains("visible-after-osc"),
             "output after a broken OSC never reached the screen"
         );
+    }
+
+    #[test]
+    fn shrinking_across_a_wide_character_does_not_leave_an_orphan() {
+        let mut emu = Emulator::new(4, 10, 0);
+        // Put a wide character in columns 8-9 (0-based 8 and 9).
+        emu.feed("\x1b[1;9H中".as_bytes());
+        // Shrinking to 9 columns cuts off its continuation.
+        emu.resize(4, 9);
+        // Writing at the final column used to unwrap the missing continuation.
+        emu.feed("\x1b[1;9Hx".as_bytes());
+        assert_eq!(
+            emu.screen().cell(0, 8).map(vt100::Cell::contents),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn shrinking_keeps_a_wide_character_that_still_fits() {
+        let mut emu = Emulator::new(4, 10, 0);
+        // Columns 7-8 (0-based) survive a shrink to 9 columns.
+        emu.feed("\x1b[1;8H中".as_bytes());
+        emu.resize(4, 9);
+        let base = emu.screen().cell(0, 7).expect("wide base survived");
+        let continuation = emu.screen().cell(0, 8).expect("continuation survived");
+        assert!(base.is_wide());
+        assert!(continuation.is_wide_continuation());
+    }
+
+    #[test]
+    fn the_alternate_screen_is_also_cleaned_at_a_wide_boundary() {
+        let mut emu = Emulator::new(4, 10, 0);
+        emu.feed(b"\x1b[?1049h\x1b[1;9H");
+        emu.feed("中".as_bytes());
+        emu.resize(4, 9);
+        emu.feed(b"\x1b[1;9Hx");
+        assert_eq!(
+            emu.screen().cell(0, 8).map(vt100::Cell::contents),
+            Some("x")
+        );
+    }
+
+    fn assert_wide_boundaries(emu: &Emulator) {
+        let (rows, cols) = emu.size();
+        assert!(rows >= 2 && cols >= 2);
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = emu
+                    .screen()
+                    .cell(row, col)
+                    .unwrap_or_else(|| panic!("missing cell {row},{col}"));
+                if cell.is_wide() {
+                    assert!(col + 1 < cols, "wide base at the right edge ({row},{col})");
+                    let next = emu
+                        .screen()
+                        .cell(row, col + 1)
+                        .expect("wide continuation exists");
+                    assert!(
+                        next.is_wide_continuation(),
+                        "wide base without continuation ({row},{col})"
+                    );
+                }
+                if cell.is_wide_continuation() {
+                    assert!(col > 0, "continuation in column zero ({row},{col})");
+                    let prev = emu.screen().cell(row, col - 1).expect("wide base exists");
+                    assert!(
+                        prev.is_wide(),
+                        "continuation without wide base ({row},{col})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Random terminal traffic interleaved with resizes must never leave a
+    /// half wide character behind. This is the invariant behind the crash in
+    /// `screen.rs:948`; the exact regression is above, this catches siblings.
+    #[test]
+    fn random_writes_and_resizes_keep_wide_pairs_intact() {
+        let tokens = [
+            "中",
+            "文",
+            "🙂",
+            "a",
+            " ",
+            "\x1b[1;1H",
+            "\x1b[1;2H",
+            "\x1b[1;5H",
+            "\x1b[2;10H",
+            "\x1b[1;20H",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\r",
+            "\n",
+            "\x1b[1K",
+            "\x1b[2J",
+            "\x1b[1P",
+            "\x1b[1@",
+            "\x1b[2L",
+            "\x1b[2M",
+            "e\u{301}",
+            "\u{200b}",
+        ];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut random = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        let mut emu = Emulator::new(6, 10, 100);
+        for step in 0..1_500 {
+            if step % 7 == 0 {
+                let rows = 2 + (random() % 8) as u16;
+                let cols = 2 + (random() % 15) as u16;
+                emu.resize(rows, cols);
+            } else if step % 11 == 0 {
+                let (rows, cols) = emu.size();
+                let row = 1 + (random() % usize::from(rows));
+                let sequence = format!("\x1b[{row};{cols}H中");
+                emu.feed(sequence.as_bytes());
+            } else {
+                let token = tokens[random() % tokens.len()];
+                emu.feed(token.as_bytes());
+            }
+            assert_wide_boundaries(&emu);
+            if step % 13 == 0 {
+                let _ = emu.screen().contents();
+                let _ = emu.screen().state_formatted();
+            }
+        }
+    }
+
+    #[test]
+    fn a_combining_mark_after_truncating_a_wide_cell_does_not_panic() {
+        let mut emu = Emulator::new(4, 10, 0);
+        emu.feed("\x1b[1;9H中".as_bytes());
+        emu.resize(4, 9);
+        emu.feed("\x1b[1;9He\u{301}".as_bytes());
+        assert_wide_boundaries(&emu);
     }
 
     #[test]

@@ -228,8 +228,18 @@ program entered and left between two draws.
 **4. OSC 8 parameter overflow.** A target that reaches vte's 16-parameter
 limit is rejected rather than stored truncated.
 
-Only `src/screen.rs`, `src/grid.rs`, `src/cell.rs` and `src/perform.rs`
-changed. Removing this: delete `vendor/vt100`, drop the patch entry, rebuild,
-and expect wide-window scrollback memory to exceed the budget again and OSC 8
-links to be ignored. The upstream crate is MIT licensed; its `LICENSE` is kept
-alongside the source.
+**5. Wide-character boundary cleanup on resize.** `Row::resize` and
+`Row::truncate` now clear a trailing wide-cell base (or orphan continuation)
+left after the other half is cut off, and `Row`/`Screen::text` guard their
+cell access instead of unwrapping a missing neighbour. A wide character at the
+last columns used to leave an orphan when a panel was narrowed; the next write
+at that column panicked in `screen.rs`. The `Row` boundary tests and randomized
+resize/write invariant tests live in `src/terminal.rs`. `Emulator::new` and
+`reset_screen` also enforce the same minimum 2x2 size as `resize`.
+
+`src/screen.rs`, `src/grid.rs`, `src/row.rs`, `src/cell.rs` and
+`src/perform.rs` changed. Removing this: delete `vendor/vt100`, drop the patch
+entry, rebuild, and expect wide-window scrollback memory to exceed the budget
+again, OSC 8 links to be ignored, and resize across a wide character to panic
+again. The upstream crate is MIT licensed; its `LICENSE` is kept alongside the
+source.

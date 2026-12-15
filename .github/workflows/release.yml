@@ -221,7 +221,7 @@ jobs:
             *)
               tag="v${version}"
               release_name="myterm ${version}"
-              release_body="Stable release: drag tabs, bookmarks and sessions to reorder them; dropping a bookmark on another one files it in that folder; file-manager column rules now stop at the header. Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line."
+              release_body="Stable release ${version}: fixes a crash when narrowing a terminal cuts a wide character at the right edge, and writes panic reports under the profile's crash directory. Windows x64 zip, Linux deb (amd64/arm64). The .debug files map the addresses in a UI stall report (crash/stall-*.txt) to file and line."
               prerelease=false
               ;;
           esac

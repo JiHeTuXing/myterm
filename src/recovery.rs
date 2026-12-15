@@ -536,10 +536,75 @@ pub fn arm() {
     if std::env::var_os("MYTERM_RECOVER_DROP_PRELOAD").is_some() {
         unsafe { std::env::remove_var("LD_PRELOAD") };
     }
+    // Resolve the crash-report directory before a panic can run the hook;
+    // the hook itself should not have to touch the environment or create
+    // directories on a possibly wedged home mount.
+    let _ = PANIC_DIR.set(store_dir().join("crash"));
     #[cfg(unix)]
     build_restart_argv();
     install_x_io_handler();
     install_panic_handler();
+}
+
+/// Crash reports go beside the profile data, not into the desktop session log.
+static PANIC_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn format_panic_report(message: &str, location: &str, thread: &str, backtrace: &str) -> String {
+    format!(
+        "myterm {}\nbuild {}\ncommit {}\nlocation {location}\nthread {thread}\nmessage {message}\n\n{backtrace}\n",
+        crate::config::APP_VERSION,
+        crate::config::APP_BUILD,
+        crate::config::APP_COMMIT,
+    )
+}
+
+/// Write a report into `dir`, returning the file it created. Kept separate
+/// from the hook so it can be tested without actually panicking.
+fn write_panic_report_to(
+    dir: &std::path::Path,
+    report: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("panic-{stamp}-{}.log", std::process::id()));
+    std::fs::write(&path, report)?;
+    Ok(path)
+}
+
+fn write_panic_report(info: &std::panic::PanicHookInfo<'_>) {
+    let payload = info.payload();
+    let message = if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "<non-string panic>".to_string()
+    };
+    let location = info
+        .location()
+        .map(|location| {
+            format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            )
+        })
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let report = format_panic_report(&message, &location, &thread, &backtrace);
+    let dir = PANIC_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| store_dir().join("crash"));
+    let _ = write_panic_report_to(&dir, &report);
 }
 
 /// Exec the recovery build if the UI thread panics mid-recovery.
@@ -552,6 +617,7 @@ pub fn arm() {
 fn install_panic_handler() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        write_panic_report(info);
         previous(info);
         if RECOVERING.load(Ordering::SeqCst) {
             restart_now();
@@ -1270,6 +1336,29 @@ mod tests {
         assert!(!text.iter().any(|arg| arg == "--password"));
         assert!(!text.iter().any(|arg| arg == "--safe-mode"));
         assert_eq!(text, ["myterm", "--host", "example"]);
+    }
+
+    /// A panic report has to be readable without the desktop session log.
+    #[test]
+    fn a_panic_report_names_the_version_and_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = format_panic_report(
+            "called Option::unwrap() on a None value",
+            "vendor/vt100/src/screen.rs:948:22",
+            "main",
+            "backtrace",
+        );
+        let path = write_panic_report_to(dir.path(), &report).unwrap();
+        assert!(path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("panic-") && name.ends_with(".log")));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(&format!("myterm {}", crate::config::APP_VERSION)));
+        assert!(text.contains("message called Option::unwrap() on a None value"));
+        assert!(text.contains("vendor/vt100/src/screen.rs:948:22"));
+        assert!(text.contains("thread main"));
+        assert!(text.contains("backtrace"));
     }
 
     /// The publish rate limit lets the first frame through and then waits.

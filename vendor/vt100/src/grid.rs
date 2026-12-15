@@ -17,6 +17,10 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(size: Size, scrollback_len: usize) -> Self {
+        let size = Size {
+            rows: size.rows.max(1),
+            cols: size.cols.max(1),
+        };
         Self {
             size,
             pos: Pos::default(),
@@ -64,6 +68,10 @@ impl Grid {
     }
 
     pub fn set_size(&mut self, size: Size) {
+        let size = Size {
+            rows: size.rows.max(1),
+            cols: size.cols.max(1),
+        };
         if size.cols != self.size.cols {
             for row in &mut self.rows {
                 row.wrap(false);
@@ -323,25 +331,17 @@ impl Grid {
         if prev_pos != Some(self.pos) && self.pos.col >= self.size.cols {
             let mut pos = Pos {
                 row: self.pos.row,
-                col: self.size.cols - 1,
+                col: self.size.cols.saturating_sub(1),
             };
-            if self
+            let continuation = self
                 .drawing_cell(pos)
-                // we assume self.pos.row is always valid, and self.size.cols
-                // - 1 is always a valid column
-                .unwrap()
-                .is_wide_continuation()
-            {
+                .is_some_and(|cell| cell.is_wide_continuation());
+            if continuation && self.size.cols >= 2 {
                 pos.col = self.size.cols - 2;
             }
-            let cell =
-                // we assume self.pos.row is always valid, and self.size.cols
-                // - 2 must be a valid column because self.size.cols - 1 is
-                // always valid and we just checked that the cell at
-                // self.size.cols - 1 is a wide continuation character, which
-                // means that the first half of the wide character must be
-                // before it
-                self.drawing_cell(pos).unwrap();
+            let Some(cell) = self.drawing_cell(pos) else {
+                return;
+            };
             if cell.has_contents() {
                 if let Some(prev_pos) = prev_pos {
                     crate::term::MoveFromTo::new(prev_pos, pos)
@@ -364,28 +364,16 @@ impl Grid {
                 let mut found = false;
                 for i in (0..self.pos.row).rev() {
                     pos.row = i;
-                    pos.col = self.size.cols - 1;
-                    if self
+                    pos.col = self.size.cols.saturating_sub(1);
+                    let continuation = self
                         .drawing_cell(pos)
-                        // i is always less than self.pos.row, which we assume
-                        // to be always valid, so it must also be valid.
-                        // self.size.cols - 1 is always a valid col.
-                        .unwrap()
-                        .is_wide_continuation()
-                    {
+                        .is_some_and(|cell| cell.is_wide_continuation());
+                    if continuation && self.size.cols >= 2 {
                         pos.col = self.size.cols - 2;
                     }
-                    let cell = self
-                        .drawing_cell(pos)
-                        // i is always less than self.pos.row, which we assume
-                        // to be always valid, so it must also be valid.
-                        // self.size.cols - 2 is valid because self.size.cols
-                        // - 1 is always valid, and col gets set to
-                        // self.size.cols - 2 when the cell at self.size.cols
-                        // - 1 is a wide continuation character, meaning that
-                        // the first half of the wide character must be before
-                        // it
-                        .unwrap();
+                    let Some(cell) = self.drawing_cell(pos) else {
+                        continue;
+                    };
                     if cell.has_contents() {
                         if let Some(prev_pos) = prev_pos {
                             if prev_pos.row != i
@@ -433,7 +421,7 @@ impl Grid {
                 if !found {
                     pos = Pos {
                         row: self.pos.row,
-                        col: self.size.cols - 1,
+                        col: self.size.cols.saturating_sub(1),
                     };
                     if let Some(prev_pos) = prev_pos {
                         crate::term::MoveFromTo::new(prev_pos, pos)
@@ -444,11 +432,9 @@ impl Grid {
                     contents.push(b' ');
                     // we know that the cell has no contents, but it still may
                     // have drawing attributes (background color, etc)
-                    let end_cell = self
-                        .drawing_cell(pos)
-                        // we assume self.pos.row is always valid, and
-                        // self.size.cols - 1 is always a valid column
-                        .unwrap();
+                    let Some(end_cell) = self.drawing_cell(pos) else {
+                        return;
+                    };
                     end_cell
                         .attrs()
                         .write_escape_code_diff(contents, &prev_attrs);
@@ -542,7 +528,7 @@ impl Grid {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for _ in 0..(count.min(size.cols - pos.col)) {
+        for _ in 0..(count.min(size.cols.saturating_sub(pos.col))) {
             row.remove(pos.col);
         }
         row.resize(size.cols, crate::Cell::new());
@@ -692,7 +678,7 @@ impl Grid {
     }
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
-        if self.pos.col > self.size.cols - width {
+        if width > self.size.cols || self.pos.col > self.size.cols - width {
             let mut prev_pos = self.pos;
             self.pos.col = 0;
             let scrolled = self.row_inc_scroll(1);

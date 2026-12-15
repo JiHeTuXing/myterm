@@ -42,37 +42,72 @@ impl Row {
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        if usize::from(i) > self.cells.len() {
+            return;
+        }
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
+        if usize::from(i) >= self.cells.len() {
+            return;
+        }
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        let wide = self.cells[usize::from(i)].is_wide();
+        let index = usize::from(i);
+        let Some(cell) = self.cells.get(index) else {
+            return;
+        };
+        let wide = cell.is_wide();
         self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
-        if i == self.cols() - if wide { 2 } else { 1 } {
-            self.wrapped = false;
+        if let Some(cell) = self.cells.get_mut(index) {
+            cell.clear(attrs);
+            let end = self
+                .cells
+                .len()
+                .saturating_sub(if wide { 2 } else { 1 });
+            if index == end {
+                self.wrapped = false;
+            }
         }
     }
 
     pub fn truncate(&mut self, len: u16) {
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
-        let last_cell = &mut self.cells[usize::from(len) - 1];
-        if last_cell.is_wide() {
-            last_cell.clear(*last_cell.attrs());
-        }
+        self.normalize_wide_boundary();
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
+        self.normalize_wide_boundary();
+    }
+
+    /// Clear a wide cell left without its other half at the right edge.
+    ///
+    /// A valid row may end in a wide continuation only when the cell before it
+    /// is the matching wide base. Anything else is a half-character that the
+    /// next write would try to pair with a column that does not exist.
+    fn normalize_wide_boundary(&mut self) {
+        let len = self.cells.len();
+        if len == 0 {
+            return;
+        }
+        let last = len - 1;
+        let last_is_wide = self.cells[last].is_wide();
+        let last_is_continuation = self.cells[last].is_wide_continuation();
+        let orphan_continuation = last_is_continuation
+            && (len < 2 || !self.cells[last - 1].is_wide());
+        if last_is_wide || orphan_continuation {
+            let attrs = *self.cells[last].attrs();
+            self.cells[last].clear(attrs);
+        }
     }
 
     pub fn wrap(&mut self, wrap: bool) {
@@ -84,15 +119,24 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
-        let cell = &self.cells[usize::from(col)];
-        let other = if cell.is_wide() {
-            &mut self.cells[usize::from(col + 1)]
-        } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
-        } else {
+        let index = usize::from(col);
+        let Some(cell) = self.cells.get(index) else {
             return;
         };
-        other.clear(*other.attrs());
+        let (is_wide, is_continuation) = (cell.is_wide(), cell.is_wide_continuation());
+        if is_wide {
+            if let Some(next) = self.cells.get_mut(index + 1) {
+                if next.is_wide_continuation() {
+                    next.clear(*next.attrs());
+                }
+            }
+        } else if is_continuation && index > 0 {
+            if let Some(prev) = self.cells.get_mut(index - 1) {
+                if prev.is_wide() {
+                    prev.clear(*prev.attrs());
+                }
+            }
+        }
     }
 
     pub fn write_contents(
@@ -120,13 +164,15 @@ impl Row {
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
             if cell.has_contents() {
-                for _ in 0..(col - prev_col) {
+                let gap = col.saturating_sub(prev_col);
+                for _ in 0..gap {
                     contents.push(' ');
                 }
-                prev_col += col - prev_col;
+                prev_col = prev_col.saturating_add(gap);
 
                 contents.push_str(cell.contents());
-                prev_col += if cell.is_wide() { 2 } else { 1 };
+                prev_col =
+                    prev_col.saturating_add(if cell.is_wide() { 2 } else { 1 });
             }
         }
         if prev_col == start && wrapping {
@@ -159,7 +205,9 @@ impl Row {
         });
         let mut prev_attrs = prev_attrs.unwrap_or_default();
 
-        let first_cell = &self.cells[usize::from(start)];
+        let Some(first_cell) = self.cells.get(usize::from(start)) else {
+            return (prev_pos, prev_attrs);
+        };
         if wrapping && first_cell == &default_cell {
             let default_attrs = default_cell.attrs();
             if &prev_attrs != default_attrs {
@@ -214,7 +262,7 @@ impl Row {
                         attrs.write_escape_code_diff(contents, &prev_attrs);
                         prev_attrs = *attrs;
                     }
-                    crate::term::EraseChar::new(pos.col - prev_col)
+                    crate::term::EraseChar::new(pos.col.saturating_sub(prev_col))
                         .write_buf(contents);
                     erase = None;
                 }
@@ -227,7 +275,7 @@ impl Row {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
                             || prev_pos.col
-                                < self.cols() - u16::from(cell.is_wide())
+                                < self.cols().saturating_sub(u16::from(cell.is_wide()))
                             || pos.col != 0
                         {
                             crate::term::MoveFromTo::new(prev_pos, pos)
@@ -241,7 +289,8 @@ impl Row {
                         prev_attrs = *attrs;
                     }
 
-                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
+                    prev_pos.col =
+                        prev_pos.col.saturating_add(if cell.is_wide() { 2 } else { 1 });
                     let cell_contents = cell.contents();
                     contents.extend(cell_contents.as_bytes());
                 } else if erase.is_none() {
@@ -295,14 +344,18 @@ impl Row {
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
 
-        let first_cell = &self.cells[usize::from(start)];
-        let prev_first_cell = &prev.cells[usize::from(start)];
+        let Some(first_cell) = self.cells.get(usize::from(start)) else {
+            return (prev_pos, prev_attrs);
+        };
+        let Some(prev_first_cell) = prev.cells.get(usize::from(start)) else {
+            return (prev_pos, prev_attrs);
+        };
         if wrapping
             && !prev_wrapping
             && first_cell == prev_first_cell
             && prev_pos.row + 1 == row
             && prev_pos.col
-                >= self.cols() - u16::from(prev_first_cell.is_wide())
+                >= self.cols().saturating_sub(u16::from(prev_first_cell.is_wide()))
         {
             let first_cell_attrs = first_cell.attrs();
             if &prev_attrs != first_cell_attrs {
@@ -371,7 +424,7 @@ impl Row {
                         attrs.write_escape_code_diff(contents, &prev_attrs);
                         prev_attrs = *attrs;
                     }
-                    crate::term::EraseChar::new(pos.col - prev_col)
+                    crate::term::EraseChar::new(pos.col.saturating_sub(prev_col))
                         .write_buf(contents);
                     erase = None;
                 }
@@ -384,7 +437,7 @@ impl Row {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
                             || prev_pos.col
-                                < self.cols() - u16::from(cell.is_wide())
+                                < self.cols().saturating_sub(u16::from(cell.is_wide()))
                             || pos.col != 0
                         {
                             crate::term::MoveFromTo::new(prev_pos, pos)
@@ -398,7 +451,8 @@ impl Row {
                         prev_attrs = *attrs;
                     }
 
-                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
+                    prev_pos.col =
+                        prev_pos.col.saturating_add(if cell.is_wide() { 2 } else { 1 });
                     contents.extend(cell.contents().as_bytes());
                 } else if erase.is_none() {
                     erase = Some((pos.col, attrs));
@@ -438,17 +492,19 @@ impl Row {
         // drawing the next line can just start writing and be wrapped.
         if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped)
         {
-            let end_pos = if self.cells[usize::from(self.cols() - 1)]
-                .is_wide_continuation()
-            {
+            let Some(last_cell) = self.cells.last() else {
+                return (prev_pos, prev_attrs);
+            };
+            let cols = self.cols();
+            let end_pos = if last_cell.is_wide_continuation() && cols >= 2 {
                 crate::grid::Pos {
                     row,
-                    col: self.cols() - 2,
+                    col: cols - 2,
                 }
             } else {
                 crate::grid::Pos {
                     row,
-                    col: self.cols() - 1,
+                    col: cols.saturating_sub(1),
                 }
             };
             crate::term::MoveFromTo::new(prev_pos, end_pos)
@@ -457,7 +513,9 @@ impl Row {
             if !self.wrapped {
                 crate::term::EraseChar::new(1).write_buf(contents);
             }
-            let end_cell = &self.cells[usize::from(end_pos.col)];
+            let Some(end_cell) = self.cells.get(usize::from(end_pos.col)) else {
+                return (prev_pos, prev_attrs);
+            };
             if end_cell.has_contents() {
                 let attrs = end_cell.attrs();
                 if &prev_attrs != attrs {
