@@ -101,14 +101,15 @@ impl Screen {
             .set_size(crate::grid::Size { rows, cols });
     }
 
-    /// Change how many scrollback rows this screen keeps.
+    /// Change how many scrollback rows the normal screen keeps.
     ///
     /// Used by the front-end when the column count changes: the byte budget is
     /// fixed, so a wider window must keep fewer rows. Rows already allocated
-    /// are not resized, but the oldest are dropped here.
+    /// are not resized, but the oldest are dropped here. The alternate screen
+    /// deliberately has no scrollback; a full-screen program's previous page
+    /// is not history the user can go back through.
     pub fn set_scrollback_len(&mut self, len: usize) {
         self.grid.set_scrollback_len(len);
-        self.alternate_grid.set_scrollback_len(len);
     }
 
     /// Returns the current size of the terminal.
@@ -363,28 +364,29 @@ impl Screen {
         start: u16,
         width: u16,
     ) -> impl Iterator<Item = Vec<u8>> + 'a {
-        self.grid()
-            .visible_rows()
-            .zip(prev.grid().visible_rows())
-            .enumerate()
-            .map(move |(i, (row, prev_row))| {
-                // number of rows in a grid is stored in a u16 (see Size), so
-                // visible_rows can never return enough rows to overflow here
-                let i = i.try_into().unwrap();
-                let mut contents = vec![];
-                row.write_contents_diff(
-                    &mut contents,
-                    prev_row,
-                    start,
-                    width,
-                    i,
-                    false,
-                    false,
-                    crate::grid::Pos { row: i, col: start },
-                    crate::attrs::Attrs::default(),
-                );
-                contents
-            })
+        let row_count = usize::from(self.grid().size().rows.max(prev.grid().size().rows));
+        let blank_width = self.grid().size().cols.max(prev.grid().size().cols);
+        let blank_row = crate::row::Row::new(blank_width);
+        (0..row_count).map(move |index| {
+            // number of rows in a grid is stored in a u16 (see Size), so
+            // visible_rows can never iterate enough rows to overflow here
+            let i: u16 = index.try_into().unwrap();
+            let row = self.grid().visible_row(i).unwrap_or(&blank_row);
+            let prev_row = prev.grid().visible_row(i).unwrap_or(&blank_row);
+            let mut contents = vec![];
+            row.write_contents_diff(
+                &mut contents,
+                prev_row,
+                start,
+                width,
+                i,
+                false,
+                false,
+                crate::grid::Pos { row: i, col: start },
+                crate::attrs::Attrs::default(),
+            );
+            contents
+        })
     }
 
     /// Returns terminal escape sequences sufficient to set the current
@@ -727,6 +729,8 @@ impl Screen {
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
+        self.alternate_grid.set_scrollback(0);
+        self.alternate_grid.set_scrollback_len(0);
     }
 
     fn exit_alternate_grid(&mut self) {

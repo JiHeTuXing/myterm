@@ -72,9 +72,22 @@ impl Grid {
             rows: size.rows.max(1),
             cols: size.cols.max(1),
         };
-        if size.cols != self.size.cols {
+        let cols_changed = size.cols != self.size.cols;
+        let rows_shrank = size.rows < self.size.rows;
+        if cols_changed {
             for row in &mut self.rows {
                 row.wrap(false);
+            }
+            for row in &mut self.scrollback {
+                row.wrap(false);
+            }
+        }
+        if cols_changed && size.cols < self.size.cols {
+            // Scrollback never reflows. Clip its rows to the new width too,
+            // otherwise a wide character at the new right edge would have its
+            // continuation outside the visible width.
+            for row in &mut self.scrollback {
+                row.truncate(size.cols);
             }
         }
 
@@ -83,10 +96,20 @@ impl Grid {
         }
 
         self.size = size;
-        for row in &mut self.rows {
-            row.resize(size.cols, crate::Cell::new());
+        if cols_changed {
+            for row in &mut self.rows {
+                row.resize(size.cols, crate::Cell::new());
+            }
         }
         self.rows.resize(usize::from(size.rows), self.new_row());
+        if rows_shrank {
+            // A removed bottom row may have been the continuation of a wrapped
+            // logical line. The new bottom row cannot still claim to wrap into
+            // a row that no longer exists.
+            if let Some(row) = self.rows.last_mut() {
+                row.wrap(false);
+            }
+        }
 
         if self.scroll_bottom >= size.rows {
             self.scroll_bottom = size.rows - 1;
@@ -183,14 +206,23 @@ impl Grid {
     }
 
     pub fn visible_cell(&self, pos: Pos) -> Option<&crate::Cell> {
+        if pos.row >= self.size.rows || pos.col >= self.size.cols {
+            return None;
+        }
         self.visible_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
     pub fn drawing_cell(&self, pos: Pos) -> Option<&crate::Cell> {
+        if pos.row >= self.size.rows || pos.col >= self.size.cols {
+            return None;
+        }
         self.drawing_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
     pub fn drawing_cell_mut(&mut self, pos: Pos) -> Option<&mut crate::Cell> {
+        if pos.row >= self.size.rows || pos.col >= self.size.cols {
+            return None;
+        }
         self.drawing_row_mut(pos.row)
             .and_then(|r| r.get_mut(pos.col))
     }
@@ -284,17 +316,20 @@ impl Grid {
         let mut prev_pos = prev.pos;
         let mut wrapping = false;
         let mut prev_wrapping = false;
-        for (i, (row, prev_row)) in
-            self.visible_rows().zip(prev.visible_rows()).enumerate()
-        {
+        let row_count = usize::from(self.size.rows.max(prev.size.rows));
+        let width = self.size.cols.max(prev.size.cols);
+        let blank_row = crate::row::Row::new(width);
+        for index in 0..row_count {
             // we limit the number of cols to a u16 (see Size), so
             // visible_rows() can never return more rows than will fit
-            let i = i.try_into().unwrap();
+            let i: u16 = index.try_into().unwrap();
+            let row = self.visible_row(i).unwrap_or(&blank_row);
+            let prev_row = prev.visible_row(i).unwrap_or(&blank_row);
             let (new_pos, new_attrs) = row.write_contents_diff(
                 contents,
                 prev_row,
                 0,
-                self.size.cols,
+                width,
                 i,
                 wrapping,
                 prev_wrapping,
@@ -503,22 +538,23 @@ impl Grid {
     pub fn insert_cells(&mut self, count: u16) {
         let size = self.size;
         let pos = self.pos;
+        let count = count.min(size.cols.saturating_sub(pos.col));
         let wide = pos.col < size.cols
             && self
                 .drawing_cell(pos)
-                // we assume self.pos.row is always valid, and we know we are
-                // not off the end of a row because we just checked pos.col <
-                // size.cols
-                .unwrap()
-                .is_wide_continuation();
+                .is_some_and(|cell| cell.is_wide_continuation());
         let row = self.current_row_mut();
         for _ in 0..count {
             if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(false);
+                if let Some(cell) = row.get_mut(pos.col) {
+                    cell.set_wide_continuation(false);
+                }
             }
             row.insert(pos.col, crate::Cell::new());
             if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(true);
+                if let Some(cell) = row.get_mut(pos.col) {
+                    cell.set_wide_continuation(true);
+                }
             }
         }
         row.truncate(size.cols);
@@ -668,7 +704,7 @@ impl Grid {
 
     pub fn col_tab(&mut self) {
         self.pos.col -= self.pos.col % 8;
-        self.pos.col += 8;
+        self.pos.col = self.pos.col.saturating_add(8);
         self.col_clamp();
     }
 
@@ -679,17 +715,27 @@ impl Grid {
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
         if width > self.size.cols || self.pos.col > self.size.cols - width {
-            let mut prev_pos = self.pos;
+            let old_row = self.pos.row;
+            let pushes_scrollback =
+                self.scrollback_len > 0 && !self.scroll_region_active();
             self.pos.col = 0;
             let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
             let new_pos = self.pos;
-            self.drawing_row_mut(prev_pos.row)
-                // we assume self.pos.row is always valid, and so prev_pos.row
-                // must be valid because it is always less than or equal to
-                // self.pos.row
-                .unwrap()
-                .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+            if old_row < scrolled {
+                // The old row moved into scrollback (or out of a scroll region
+                // that does not keep history). On a one-row screen that row is
+                // the one that has to carry the wrapped flag.
+                if pushes_scrollback {
+                    if let Some(row) = self.scrollback.back_mut() {
+                        row.wrap(wrap);
+                    }
+                }
+            } else {
+                let target = old_row - scrolled;
+                if let Some(row) = self.drawing_row_mut(target) {
+                    row.wrap(wrap && target + 1 == new_pos.row);
+                }
+            }
         }
     }
 

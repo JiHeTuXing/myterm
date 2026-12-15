@@ -81,32 +81,62 @@ impl Row {
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
         self.normalize_wide_boundary();
+        self.debug_check_invariants();
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
         self.normalize_wide_boundary();
+        self.debug_check_invariants();
     }
 
-    /// Clear a wide cell left without its other half at the right edge.
+    /// Clear any wide cell left without its pair, in particular at the new
+    /// right edge after a resize.
     ///
     /// A valid row may end in a wide continuation only when the cell before it
     /// is the matching wide base. Anything else is a half-character that the
     /// next write would try to pair with a column that does not exist.
     fn normalize_wide_boundary(&mut self) {
         let len = self.cells.len();
-        if len == 0 {
-            return;
+        for index in (0..len).rev() {
+            let cell = &self.cells[index];
+            let wide = cell.is_wide();
+            let continuation = cell.is_wide_continuation();
+            let orphan_continuation = continuation
+                && (index == 0 || !self.cells[index - 1].is_wide());
+            let orphan_wide = wide
+                && (index + 1 >= len || !self.cells[index + 1].is_wide_continuation());
+            if orphan_continuation || orphan_wide {
+                let attrs = *self.cells[index].attrs();
+                self.cells[index].clear(attrs);
+            }
         }
-        let last = len - 1;
-        let last_is_wide = self.cells[last].is_wide();
-        let last_is_continuation = self.cells[last].is_wide_continuation();
-        let orphan_continuation = last_is_continuation
-            && (len < 2 || !self.cells[last - 1].is_wide());
-        if last_is_wide || orphan_continuation {
-            let attrs = *self.cells[last].attrs();
-            self.cells[last].clear(attrs);
+    }
+
+    /// The row invariant checked after resize/truncate: a wide base is always
+    /// followed by its continuation and a continuation always follows its
+    /// base. Other mutators preserve it by construction. This is debug-only;
+    /// release keeps the checks out of the hot terminal path.
+    fn debug_check_invariants(&self) {
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.is_wide() {
+                debug_assert!(
+                    self.cells
+                        .get(index + 1)
+                        .is_some_and(crate::Cell::is_wide_continuation)
+                );
+                debug_assert!(!cell.is_wide_continuation());
+            }
+            if cell.is_wide_continuation() {
+                debug_assert!(
+                    index > 0
+                        && self
+                            .cells
+                            .get(index - 1)
+                            .is_some_and(crate::Cell::is_wide)
+                );
+            }
         }
     }
 
@@ -343,13 +373,22 @@ impl Row {
         mut prev_attrs: crate::attrs::Attrs,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
+        let default_cell = crate::Cell::new();
 
-        let Some(first_cell) = self.cells.get(usize::from(start)) else {
+        let start_index = usize::from(start);
+        if self.cells.get(start_index).is_none()
+            && prev.cells.get(start_index).is_none()
+        {
             return (prev_pos, prev_attrs);
-        };
-        let Some(prev_first_cell) = prev.cells.get(usize::from(start)) else {
-            return (prev_pos, prev_attrs);
-        };
+        }
+        let first_cell = self
+            .cells
+            .get(start_index)
+            .unwrap_or(&default_cell);
+        let prev_first_cell = prev
+            .cells
+            .get(start_index)
+            .unwrap_or(&default_cell);
         if wrapping
             && !prev_wrapping
             && first_cell == prev_first_cell
@@ -382,21 +421,20 @@ impl Row {
         }
 
         let mut erase: Option<(u16, &crate::attrs::Attrs)> = None;
-        for (col, (cell, prev_cell)) in self
-            .cells()
-            .zip(prev.cells())
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
+        let end_index = start_index
+            .saturating_add(usize::from(width))
+            .min(self.cells.len().max(prev.cells.len()));
+        for col_index in start_index..end_index {
+            // we limit the number of cols to a u16 (see Size)
+            let col: u16 = col_index.try_into().unwrap();
+            let cell = self.cells.get(col_index).unwrap_or(&default_cell);
+            let prev_cell = prev.cells.get(col_index).unwrap_or(&default_cell);
             if prev_was_wide {
                 prev_was_wide = false;
                 continue;
             }
             prev_was_wide = cell.is_wide();
 
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
             let pos = crate::grid::Pos { row, col };
 
             if let Some((prev_col, attrs)) = erase {
@@ -523,7 +561,8 @@ impl Row {
                     prev_attrs = *attrs;
                 }
                 contents.extend(end_cell.contents().as_bytes());
-                prev_pos.col += if end_cell.is_wide() { 2 } else { 1 };
+                prev_pos.col =
+                    prev_pos.col.saturating_add(if end_cell.is_wide() { 2 } else { 1 });
             }
         }
 

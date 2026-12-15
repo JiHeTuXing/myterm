@@ -429,7 +429,9 @@ pub fn respond(
     match query {
         Query::CursorPosition => {
             let (row, col) = screen.cursor_position();
-            format!("\x1b[{};{}R", row + 1, col + 1).into_bytes()
+            let (_, cols) = screen.size();
+            let col = col.min(cols.saturating_sub(1));
+            format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1).into_bytes()
         }
         Query::Status => b"\x1b[0n".to_vec(),
         // VT220 with sixel, underline, stretchy and rectangular selection.
@@ -473,6 +475,17 @@ fn osc_color(code: u8, rgb: [u8; 3]) -> Vec<u8> {
 /// 1000 columns would be ~640 MB. The byte budget is the real limit; the
 /// configured line count is an upper bound that is reduced for wide windows.
 pub const SCROLLBACK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// The single minimum-size rule for the Emulator's grid.
+///
+/// Two columns are the smallest width that can hold one wide character. Two
+/// rows are the UI's minimum usable height: `fit` and the session defaults
+/// already use it, and a one-row pane cannot show a prompt plus a wrapped
+/// line. The same rule is used when a grid is created, reset and resized so
+/// those paths cannot disagree about what a legal size is.
+fn minimum_size(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.max(2), cols.max(2))
+}
 
 /// Clamp a requested scrollback line count to [`SCROLLBACK_BUDGET_BYTES`].
 pub fn effective_scrollback(requested: usize, cols: u16) -> usize {
@@ -565,8 +578,7 @@ pub struct ExportCursor {
 
 impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
-        let rows = rows.max(2);
-        let cols = cols.max(2);
+        let (rows, cols) = minimum_size(rows, cols);
         Self {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -787,8 +799,7 @@ impl Emulator {
     /// shell over, and a new shell's screen has to be empty: the old prompt and
     /// whatever ran before it belong to the session that just ended.
     pub fn reset_screen(&mut self, rows: u16, cols: u16, scrollback: usize) {
-        let rows = rows.max(2);
-        let cols = cols.max(2);
+        let (rows, cols) = minimum_size(rows, cols);
         self.parser = vt100::Parser::new_with_callbacks(
             rows,
             cols,
@@ -844,7 +855,7 @@ impl Emulator {
     /// Resize the grid; returns the new size actually applied.
     pub fn resize(&mut self, rows: u16, cols: u16) -> (u16, u16) {
         let (cur_rows, cur_cols) = self.parser.screen().size();
-        let (rows, cols) = (rows.max(2), cols.max(2));
+        let (rows, cols) = minimum_size(rows, cols);
         if (cur_rows, cur_cols) != (rows, cols) {
             self.parser.screen_mut().set_size(rows, cols);
             // The budget is fixed, but a new column count changes how many
@@ -1769,6 +1780,9 @@ pub fn encode_mouse(
     }
 
     let (rows, cols) = (row.saturating_add(1), col.saturating_add(1));
+    let legacy_button = button
+        .checked_add(32)
+        .and_then(|value| u8::try_from(value).ok());
     let mut out = Vec::with_capacity(24);
     match state.mouse_encoding {
         MouseProtocolEncoding::Sgr => {
@@ -1779,18 +1793,25 @@ pub fn encode_mouse(
             out.extend_from_slice(format!("\x1b[<{button};{cols};{rows}{suffix}").as_bytes());
         }
         MouseProtocolEncoding::Utf8 => {
+            let Some(button) = legacy_button else {
+                return None;
+            };
             out.extend_from_slice(b"\x1b[M");
-            out.push(32 + button as u8);
+            out.push(button);
             push_utf8_coord(&mut out, cols);
             push_utf8_coord(&mut out, rows);
         }
         MouseProtocolEncoding::Default => {
-            // The legacy byte encoding cannot express coordinates > 223.
+            // The legacy byte encoding cannot express coordinates or button
+            // fields above 223.
             if cols > 223 || rows > 223 {
                 return None;
             }
+            let Some(button) = legacy_button else {
+                return None;
+            };
             out.extend_from_slice(b"\x1b[M");
-            out.push(32 + button as u8);
+            out.push(button);
             out.push(32 + cols as u8);
             out.push(32 + rows as u8);
         }
@@ -2647,12 +2668,26 @@ mod colors {
     }
 
     #[test]
+    fn terminal_minimum_size_is_consistent() {
+        let emu = Emulator::new(1, 1, 0);
+        assert_eq!(emu.size(), (2, 2));
+        let mut emu = Emulator::new(4, 10, 0);
+        emu.reset_screen(1, 1, 0);
+        assert_eq!(emu.size(), (2, 2));
+        assert_eq!(emu.resize(1, 1), (2, 2));
+        assert_eq!(emu.resize(1500, 1500), (1500, 1500));
+    }
+
+    #[test]
     fn shrinking_across_a_wide_character_does_not_leave_an_orphan() {
         let mut emu = Emulator::new(4, 10, 0);
         // Put a wide character in columns 8-9 (0-based 8 and 9).
         emu.feed("\x1b[1;9H中".as_bytes());
         // Shrinking to 9 columns cuts off its continuation.
         emu.resize(4, 9);
+        let cleared = emu.screen().cell(0, 8).expect("last cell exists");
+        assert!(!cleared.is_wide(), "the orphan wide base survived resize");
+        assert!(!cleared.has_contents(), "the orphan base still had text");
         // Writing at the final column used to unwrap the missing continuation.
         emu.feed("\x1b[1;9Hx".as_bytes());
         assert_eq!(
@@ -2679,6 +2714,11 @@ mod colors {
         emu.feed(b"\x1b[?1049h\x1b[1;9H");
         emu.feed("中".as_bytes());
         emu.resize(4, 9);
+        let cleared = emu.screen().cell(0, 8).expect("last cell exists");
+        assert!(
+            !cleared.is_wide(),
+            "the alternate grid kept the orphan base"
+        );
         emu.feed(b"\x1b[1;9Hx");
         assert_eq!(
             emu.screen().cell(0, 8).map(vt100::Cell::contents),
@@ -2690,11 +2730,15 @@ mod colors {
         let (rows, cols) = emu.size();
         assert!(rows >= 2 && cols >= 2);
         for row in 0..rows {
+            let mut missing = false;
             for col in 0..cols {
-                let cell = emu
-                    .screen()
-                    .cell(row, col)
-                    .unwrap_or_else(|| panic!("missing cell {row},{col}"));
+                let Some(cell) = emu.screen().cell(row, col) else {
+                    // Scrollback rows may be narrower than a widened screen;
+                    // a shorter row must be a contiguous suffix, not a hole.
+                    missing = true;
+                    continue;
+                };
+                assert!(!missing, "cell {row},{col} appears after a hole");
                 if cell.is_wide() {
                     assert!(col + 1 < cols, "wide base at the right edge ({row},{col})");
                     let next = emu
@@ -2765,6 +2809,8 @@ mod colors {
                 let row = 1 + (random() % usize::from(rows));
                 let sequence = format!("\x1b[{row};{cols}H中");
                 emu.feed(sequence.as_bytes());
+            } else if step % 17 == 0 {
+                emu.scroll(if step % 2 == 0 { 1 } else { -1 });
             } else {
                 let token = tokens[random() % tokens.len()];
                 emu.feed(token.as_bytes());
@@ -2773,6 +2819,9 @@ mod colors {
             if step % 13 == 0 {
                 let _ = emu.screen().contents();
                 let _ = emu.screen().state_formatted();
+                let _ = emu.screen().contents_formatted();
+                let (_, cols) = emu.size();
+                let _ = emu.screen().rows_formatted(0, cols).count();
             }
         }
     }
@@ -2783,7 +2832,305 @@ mod colors {
         emu.feed("\x1b[1;9H中".as_bytes());
         emu.resize(4, 9);
         emu.feed("\x1b[1;9He\u{301}".as_bytes());
+        assert_eq!(
+            emu.screen().cell(0, 8).map(vt100::Cell::contents),
+            Some("e\u{301}")
+        );
         assert_wide_boundaries(&emu);
+    }
+
+    #[test]
+    fn a_narrowed_screen_clips_old_wide_cells_in_scrollback() {
+        let mut emu = Emulator::new(4, 10, 100);
+        for _ in 0..8 {
+            emu.feed("        中\r\n".as_bytes());
+        }
+        assert!(emu.history_len() > 0, "the test did not produce scrollback");
+        emu.resize(4, 9);
+        emu.scroll(100);
+        assert_wide_boundaries(&emu);
+        for row in 0..emu.size().0 {
+            if let Some(cell) = emu.screen().cell(row, 8) {
+                assert!(
+                    !cell.is_wide(),
+                    "scrollback kept an orphan wide base on row {row}"
+                );
+            }
+        }
+        let _ = emu.screen().contents_formatted();
+    }
+
+    #[test]
+    fn narrowing_keeps_a_wide_pair_inside_the_new_width_in_scrollback() {
+        let mut emu = Emulator::new(4, 10, 100);
+        let line = format!("{}中\r\n", " ".repeat(7));
+        for _ in 0..8 {
+            emu.feed(line.as_bytes());
+        }
+        assert!(emu.history_len() > 0, "the test did not produce scrollback");
+        emu.resize(4, 9);
+        emu.scroll(100);
+        assert_wide_boundaries(&emu);
+        let kept = (0..emu.size().0).any(|row| {
+            emu.screen().cell(row, 7).is_some_and(vt100::Cell::is_wide)
+                && emu
+                    .screen()
+                    .cell(row, 8)
+                    .is_some_and(vt100::Cell::is_wide_continuation)
+        });
+        assert!(kept, "a wide pair that still fits was lost from scrollback");
+    }
+
+    #[test]
+    fn a_one_row_screen_wraps_without_overflow() {
+        let mut parser = vt100::Parser::new(1, 4, 5);
+        parser.process(b"abcdefg");
+        assert_eq!(parser.screen().cursor_position(), (0, 3));
+        parser.screen_mut().set_scrollback(1);
+        assert!(
+            parser.screen().row_wrapped(0),
+            "the row pushed into scrollback lost its wrap flag"
+        );
+    }
+
+    #[test]
+    fn a_tab_near_the_maximum_column_does_not_overflow() {
+        let mut parser = vt100::Parser::new(2, 65530, 0);
+        parser.process(b"\x1b[1;65529H\t");
+        assert_eq!(parser.screen().cursor_position(), (0, 65529));
+    }
+
+    #[test]
+    fn a_height_only_resize_keeps_wrap_metadata() {
+        let mut parser = vt100::Parser::new(4, 10, 0);
+        parser.process(b"abcdefghijklmno");
+        assert_eq!(parser.screen().contents(), "abcdefghijklmno");
+        parser.screen_mut().set_size(5, 10);
+        assert_eq!(
+            parser.screen().contents(),
+            "abcdefghijklmno",
+            "changing only rows broke the wrapped logical line"
+        );
+        assert!(parser.screen().row_wrapped(0));
+    }
+
+    #[test]
+    fn shrinking_rows_clears_a_wrap_into_a_removed_row() {
+        let mut parser = vt100::Parser::new(2, 4, 0);
+        parser.process(b"abcdef");
+        assert!(parser.screen().row_wrapped(0));
+        parser.screen_mut().set_size(1, 4);
+        assert!(
+            !parser.screen().row_wrapped(0),
+            "the new bottom row still wrapped into a removed row"
+        );
+        parser.screen_mut().set_size(2, 4);
+        parser.process(b"\x1b[2;1Hxy");
+        assert_eq!(parser.screen().contents(), "abcd\nxy");
+    }
+
+    #[test]
+    fn changing_columns_clears_scrollback_wrap_flags() {
+        let mut parser = vt100::Parser::new(1, 4, 5);
+        parser.process(b"abcdefg");
+        parser.screen_mut().set_scrollback(1);
+        assert!(parser.screen().row_wrapped(0));
+        parser.screen_mut().set_size(1, 5);
+        assert!(
+            !parser.screen().row_wrapped(0),
+            "a width change left a stale scrollback wrap flag"
+        );
+    }
+
+    #[test]
+    fn a_one_row_screen_without_scrollback_wraps() {
+        let mut parser = vt100::Parser::new(1, 4, 0);
+        parser.process(b"abcde");
+        assert_eq!(parser.screen().cursor_position(), (0, 1));
+        assert_eq!(parser.screen().contents(), "e");
+    }
+
+    #[test]
+    fn a_cursor_query_clamps_pending_wrap_and_max_width() {
+        let palette = PaletteRgb {
+            foreground: [0xd5, 0xd8, 0xdc],
+            background: [0x14, 0x17, 0x1a],
+        };
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process(b"\x1b[1;10Hx");
+        assert_eq!(
+            respond(Query::CursorPosition, parser.screen(), (8, 16), &palette),
+            b"\x1b[1;10R"
+        );
+        let mut wide = vt100::Parser::new(2, 65535, 0);
+        wide.process(b"\x1b[1;65535Hx");
+        assert_eq!(
+            respond(Query::CursorPosition, wide.screen(), (8, 16), &palette),
+            b"\x1b[1;65535R"
+        );
+    }
+
+    #[test]
+    fn encode_mouse_rejects_button_fields_that_do_not_fit_legacy_bytes() {
+        let state = TermState {
+            mouse_mode: MouseProtocolMode::Press,
+            mouse_encoding: MouseProtocolEncoding::Utf8,
+            ..TermState::default()
+        };
+        assert!(encode_mouse(
+            state,
+            MouseReport::Press { button: 224 },
+            1,
+            1,
+            Mods::default()
+        )
+        .is_none());
+        let default = TermState {
+            mouse_encoding: MouseProtocolEncoding::Default,
+            ..state
+        };
+        assert!(encode_mouse(
+            default,
+            MouseReport::Press { button: 224 },
+            1,
+            1,
+            Mods::default()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rows_diff_emits_text_where_the_previous_screen_had_no_cells() {
+        let mut parser = vt100::Parser::new(2, 4, 0);
+        parser.process(b"abcd");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(2, 10);
+        parser.process(b"\x1b[1;7HXY");
+        let diff: Vec<Vec<u8>> = parser.screen().rows_diff(&prev, 6, 2).collect();
+        assert!(
+            diff.iter()
+                .any(|row| row.windows(2).any(|window| window == b"XY")),
+            "rows_diff dropped the new text: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn rows_diff_covers_rows_added_by_growing_the_screen() {
+        let mut parser = vt100::Parser::new(2, 4, 0);
+        parser.process(b"ab");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(4, 4);
+        parser.process(b"\x1b[3;1Hcd");
+        let diff: Vec<Vec<u8>> = parser.screen().rows_diff(&prev, 0, 4).collect();
+        assert_eq!(diff.len(), 4, "rows_diff skipped the added rows");
+        assert!(
+            diff.iter()
+                .any(|row| row.windows(2).any(|window| window == b"cd")),
+            "rows_diff dropped the added rows: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn contents_diff_clears_cells_that_a_narrowed_screen_no_longer_has() {
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process(b"abcdefghij");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(2, 4);
+        let diff = parser.screen().contents_diff(&prev);
+        assert!(!diff.is_empty(), "narrowing produced an empty diff");
+        let mut target = vt100::Parser::new(2, 10, 0);
+        target.process(&prev.contents_formatted());
+        target.process(&diff);
+        assert_eq!(target.screen().contents(), "abcd");
+    }
+
+    #[test]
+    fn rows_diff_reports_cells_that_a_narrowed_screen_no_longer_has() {
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process(b"abcdefghij");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(2, 4);
+        let diff: Vec<Vec<u8>> = parser.screen().rows_diff(&prev, 0, 10).collect();
+        assert_eq!(diff.len(), 2);
+        assert!(
+            diff[0].windows(2).any(|window| window == b"ij")
+                || diff[0].windows(3).any(|window| window == b"\x1b[K")
+                || diff[0].windows(3).any(|window| window == b"0K")
+                || diff[0].windows(3).any(|window| window == b"1K")
+                || diff[0].windows(3).any(|window| window == b"2K"),
+            "rows_diff did not clear the removed columns: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn the_alternate_screen_has_no_scrollback() {
+        let mut parser = vt100::Parser::new(3, 4, 100);
+        parser.screen_mut().set_scrollback_len(100);
+        parser.process(b"\x1b[?1049h");
+        parser.process(b"old1\r\nold2\r\nold3\r\nold4\r\nold5\r\n");
+        parser.screen_mut().set_scrollback(100);
+        assert_eq!(
+            parser.screen().scrollback(),
+            0,
+            "alternate-screen output became scrollback"
+        );
+    }
+
+    #[test]
+    fn contents_diff_covers_rows_added_by_growing_the_screen() {
+        let mut parser = vt100::Parser::new(2, 4, 0);
+        parser.process(b"ab");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(4, 4);
+        parser.process(b"\x1b[3;1Hcd");
+        let diff = parser.screen().contents_diff(&prev);
+        assert!(
+            diff.windows(2).any(|window| window == b"cd"),
+            "new rows were omitted from contents_diff: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn contents_diff_clears_rows_removed_by_shrinking() {
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        parser.process(b"a\r\nb\r\nc\r\nd");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(2, 4);
+        let diff = parser.screen().contents_diff(&prev);
+        let mut target = vt100::Parser::new(4, 4, 0);
+        target.process(&prev.contents_formatted());
+        target.process(&diff);
+        assert_eq!(target.screen().contents(), "a\nb");
+    }
+
+    #[test]
+    fn rows_diff_covers_rows_removed_by_shrinking() {
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        parser.process(b"a\r\nb\r\nc\r\nd");
+        let prev = parser.screen().clone();
+        parser.screen_mut().set_size(2, 4);
+        let diff: Vec<Vec<u8>> = parser.screen().rows_diff(&prev, 0, 4).collect();
+        assert_eq!(diff.len(), 4, "rows_diff skipped the removed rows");
+        assert!(
+            diff[2..].iter().any(|row| !row.is_empty()),
+            "removed rows were not cleared: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrowed_screen_does_not_expose_cells_beyond_its_width() {
+        let mut emu = Emulator::new(4, 10, 100);
+        for _ in 0..10 {
+            emu.feed("abcdefghij\r\n".as_bytes());
+        }
+        emu.resize(4, 9);
+        emu.scroll(100);
+        for row in 0..emu.size().0 {
+            assert!(
+                emu.screen().cell(row, 9).is_none(),
+                "a cell past the current width leaked into row {row}"
+            );
+        }
     }
 
     #[test]

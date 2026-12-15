@@ -212,6 +212,8 @@ memory bound).
 **1. Scrollback can be trimmed after a resize.** `Screen::set_scrollback_len`
 and `Grid::set_scrollback_len` are new. The crate counts scrollback by rows and
 only resizes the visible rows on `set_size`; new rows use the new column count.
+A narrower resize additionally clips existing scrollback rows and clears stale
+wrap flags (see section 5).
 A 64 MB budget therefore has to lower the row count when the window becomes
 wider, and the original public API had no setter.
 
@@ -231,11 +233,17 @@ limit is rejected rather than stored truncated.
 **5. Wide-character boundary cleanup on resize.** `Row::resize` and
 `Row::truncate` now clear a trailing wide-cell base (or orphan continuation)
 left after the other half is cut off, and `Row`/`Screen::text` guard their
-cell access instead of unwrapping a missing neighbour. A wide character at the
-last columns used to leave an orphan when a panel was narrowed; the next write
-at that column panicked in `screen.rs`. The `Row` boundary tests and randomized
-resize/write invariant tests live in `src/terminal.rs`. `Emulator::new` and
-`reset_screen` also enforce the same minimum 2x2 size as `resize`.
+cell access and size arithmetic instead of unwrapping a missing neighbour.
+Debug builds also validate the row wide-pair invariant after resize/truncate.
+`Grid` cell accessors return `None` outside the current grid size, and
+narrowing a grid truncates scrollback rows to the new width and clears stale
+wrap flags, so old history cannot expose or paint a half-wide character past
+the new edge. The alternate screen has no scrollback.
+A wide character at the last columns used to leave an orphan when a panel was
+narrowed; the next write at that column panicked in `screen.rs`. The `Row`
+boundary tests and randomized resize/write invariant tests live in
+`src/terminal.rs`. `Emulator::new`, `reset_screen` and `resize` share the same
+2x2 minimum-size rule.
 
 `src/screen.rs`, `src/grid.rs`, `src/row.rs`, `src/cell.rs` and
 `src/perform.rs` changed. Removing this: delete `vendor/vt100`, drop the patch
