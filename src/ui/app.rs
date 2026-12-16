@@ -132,6 +132,11 @@ pub struct Pane {
     pub probed_at: Option<std::time::Instant>,
     /// The in-flight probe, whose answer arrives on a later frame.
     probe_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>,
+    /// Worker behind `probe_rx`, aborted if the view loses focus or closes.
+    probe_abort: Option<tokio::task::AbortHandle>,
+    /// Consecutive probes without a unique answer, and the next retry time.
+    probe_failures: u32,
+    probe_retry_at: Option<std::time::Instant>,
     /// A directory command was committed; wait for the shell's prompt before
     /// asking /proc. Cleared by a fresh OSC 7 report.
     cwd_check: Option<CwdCheck>,
@@ -199,6 +204,9 @@ impl Pane {
             probed_cwd: None,
             probed_at: None,
             probe_rx: None,
+            probe_abort: None,
+            probe_failures: 0,
+            probe_retry_at: None,
             cwd_check: None,
             prefer_probe: false,
             follow_checked: false,
@@ -234,6 +242,38 @@ impl Pane {
         self.force_probe = false;
         self.probe_fallback_osc7 = false;
     }
+
+    fn clear_probe(&mut self) {
+        self.probe_rx = None;
+        if let Some(abort) = self.probe_abort.take() {
+            abort.abort();
+        }
+    }
+
+    fn reset_probe_backoff(&mut self) {
+        self.probe_failures = 0;
+        self.probe_retry_at = None;
+    }
+
+    fn finish_probe(&mut self, answer: Option<String>) {
+        self.probe_rx = None;
+        self.probe_abort = None;
+        if answer.is_some() {
+            self.reset_probe_backoff();
+            self.probed_cwd = answer;
+        } else {
+            self.probe_failures = self.probe_failures.saturating_add(1);
+            self.probe_retry_at =
+                Some(std::time::Instant::now() + probe_retry_delay(self.probe_failures));
+            self.probed_cwd = None;
+        }
+    }
+}
+
+/// Backoff after a /proc probe that could not return a unique directory.
+fn probe_retry_delay(failures: u32) -> std::time::Duration {
+    let exponent = failures.saturating_sub(1).min(3);
+    std::time::Duration::from_secs((5u64 << exponent).min(30))
 }
 
 impl Drop for Pane {
@@ -247,6 +287,9 @@ impl Drop for Pane {
             if let Some(backend) = slot.take() {
                 backend.close();
             }
+        }
+        if let Some(abort) = self.probe_abort.take() {
+            abort.abort();
         }
     }
 }
@@ -1645,8 +1688,10 @@ impl App {
                         }
                         Err(err) => {
                             if handles.is_current(token) {
-                                *handles.status.lock().unwrap() =
-                                    Status::Failed(format!("{err:#}"));
+                                let mut status = handles.status.lock().unwrap();
+                                if !matches!(*status, Status::Failed(_)) {
+                                    *status = Status::Failed(format!("{err:#}"));
+                                }
                             }
                         }
                     }
@@ -1841,7 +1886,16 @@ impl App {
                                 wake = true;
                             }
                             Ok(TermEvent::Closed { exit }) => {
-                                *pane.status.lock().unwrap() = Status::Closed(exit);
+                                // A transport error may already have been
+                                // recorded by `poll_connections`; the channel
+                                // ending is a consequence, not a better
+                                // explanation. Do not overwrite the cause.
+                                {
+                                    let mut status = pane.status.lock().unwrap();
+                                    if !matches!(*status, Status::Failed(_)) {
+                                        *status = Status::Closed(exit);
+                                    }
+                                }
                                 pane.pending_input.lock().unwrap().clear();
                                 // A shell that has exited has no backend left
                                 // to drive. Taking it here releases the daemon
@@ -2647,7 +2701,10 @@ impl App {
                 }
                 Err(err) => {
                     if pane.is_current(token) {
-                        *pane.status.lock().unwrap() = Status::Failed(format!("{err:#}"));
+                        let mut status = pane.status.lock().unwrap();
+                        if !matches!(*status, Status::Failed(_)) {
+                            *status = Status::Failed(format!("{err:#}"));
+                        }
                     }
                 }
             }
@@ -3817,6 +3874,9 @@ impl eframe::App for App {
         if self.background_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        if let Some(at) = self.follow_retry_at() {
+            ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+        }
         if self.queue.active() > 0 && !self.show_transfers {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -4536,6 +4596,15 @@ fn tab_number(key: egui::Key) -> Option<Shortcut> {
 }
 
 impl App {
+    /// When the active view's cwd-probe backoff expires, if following is on.
+    fn follow_retry_at(&self) -> Option<std::time::Instant> {
+        let tab = self.tabs.get(self.active)?;
+        if !tab.show_browser || !tab.follow_cwd_enabled() || !tab.is_live() {
+            return None;
+        }
+        tab.pane().probe_retry_at
+    }
+
     /// Whether a worker or transfer still has an answer to deliver.
     ///
     /// Browser dialogs, local reads, drop checks and transfers all finish on
@@ -4656,6 +4725,7 @@ impl App {
             // card can appear and a split cannot open a shell on the corpse;
             // ask the actor to hang up, and drop the remote listing/dialog
             // state that belonged to it.
+            let reason = slot.as_ref().and_then(Connection::error);
             if let Some(dead) = tab.conn.lock().unwrap().take() {
                 let _ = runtime.spawn(async move {
                     dead.close().await;
@@ -4666,11 +4736,18 @@ impl App {
             }
             for pane in &mut tab.panes {
                 let mut status = pane.status.lock().unwrap();
-                if status.is_live() {
+                // A shell channel can report its own close before this poll
+                // runs. That event has no reason, so upgrade it when the
+                // transport knows why it died; a real exit code stays.
+                let unexplained_close = matches!(*status, Status::Closed(None)) && reason.is_some();
+                if status.is_live() || unexplained_close {
                     // A transport that was killed outright leaves every shell
                     // on it waiting for a message that will never come, and a
                     // file browser with nothing left to list.
-                    *status = Status::Closed(None);
+                    *status = match &reason {
+                        Some(err) => Status::Failed(err.clone()),
+                        None => Status::Closed(None),
+                    };
                     ended = true;
                 }
             }
@@ -5105,7 +5182,8 @@ impl App {
                         for pane in &mut tab.panes {
                             pane.follow_checked = false;
                             pane.cwd_check = None;
-                            pane.probe_rx = None;
+                            pane.clear_probe();
+                            pane.reset_probe_backoff();
                             pane.force_probe = false;
                             pane.probed_cwd = None;
                             pane.prefer_probe = false;
@@ -5234,7 +5312,8 @@ impl App {
             pane.bell_seen = 0;
             pane.probed_cwd = None;
             pane.probed_at = None;
-            pane.probe_rx = None;
+            pane.clear_probe();
+            pane.reset_probe_backoff();
             pane.cwd_check = None;
             pane.prefer_probe = false;
             pane.follow_checked = false;
@@ -7708,7 +7787,8 @@ impl App {
                 pane.cwd_check = None;
                 pane.prefer_probe = false;
                 pane.probe_fallback_osc7 = false;
-                pane.probe_rx = None;
+                pane.clear_probe();
+                pane.reset_probe_backoff();
                 pane.probed_cwd = None;
             }
             if let Some(browser) = tab.browser.as_mut() {
@@ -7756,7 +7836,7 @@ impl App {
             .and_then(|tab| tab.panes.get_mut(pane))
         {
             pane.cwd_check = None;
-            pane.probe_rx = None;
+            pane.clear_probe();
             pane.force_probe = false;
             pane.probed_cwd = None;
             pane.prefer_probe = false;
@@ -7791,11 +7871,12 @@ impl App {
         let follow_on = show && running && self.tabs[index].follow_cwd_enabled();
         if !follow_on {
             // Nothing can advance follow until the dock, the connection or the
-            // switch comes back. Do not leave a check/force flag that asks the
-            // UI for frames for ever.
+            // switch comes back. Do not leave a check/force/retry flag that
+            // asks the UI for frames for ever.
             let pane = &mut self.tabs[index].panes[pane];
             pane.cwd_check = None;
-            pane.probe_rx = None;
+            pane.clear_probe();
+            pane.reset_probe_backoff();
             pane.force_probe = false;
             pane.probed_cwd = None;
             pane.prefer_probe = false;
@@ -7815,6 +7896,7 @@ impl App {
                 // A new OSC 7 report is fresher than the /proc snapshot taken
                 // after an older cd. Let the report win again.
                 pane.prefer_probe = false;
+                pane.reset_probe_backoff();
                 // A reset screen also advances the tick. Treat it like a new
                 // shell: a no-OSC7 shell gets its one initial lookup again.
                 pane.follow_checked = false;
@@ -7859,11 +7941,15 @@ impl App {
         // set: the forced call starts the worker and clears the flag, so the
         // answer would otherwise never be read (the browser stayed on the old
         // directory even though the probe had returned the new one).
-        let (force, in_flight) = {
+        let (force, in_flight, retry_due) = {
             let pane = &self.tabs[index].panes[pane];
-            (pane.force_probe, pane.probe_rx.is_some())
+            (
+                pane.force_probe,
+                pane.probe_rx.is_some(),
+                pane.probe_retry_at.is_some_and(|at| now >= at),
+            )
         };
-        if follow_on && (force || in_flight) {
+        if follow_on && (force || in_flight || retry_due) {
             self.poll_probed_cwd(index, pane, force);
         }
 
@@ -7926,7 +8012,7 @@ impl App {
             {
                 Some(Ok(answer)) => Some(answer),
                 Some(Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)) => {
-                    self.tabs[index].panes[pane].probe_rx = None;
+                    self.tabs[index].panes[pane].finish_probe(None);
                     return;
                 }
                 Some(Err(tokio::sync::mpsc::error::TryRecvError::Empty)) => return,
@@ -7935,14 +8021,34 @@ impl App {
             let Some(answer) = received else {
                 return;
             };
-            self.tabs[index].panes[pane].probe_rx = None;
             // An answer of `None` is also an answer: the server declined to
             // confirm a directory. Keeping the old `/a` left follow on a path
             // the shell had left.
-            self.tabs[index].panes[pane].probed_cwd = answer;
+            self.tabs[index].panes[pane].finish_probe(answer);
             return;
         }
         let now = std::time::Instant::now();
+        let Some(conn) = self.tabs[index].conn.lock().unwrap().clone() else {
+            // No connection to ask yet. Keep (or arm) a retry instead of
+            // consuming the pending force/retry state with no probe.
+            let pane = &mut self.tabs[index].panes[pane];
+            pane.force_probe = false;
+            if pane.probe_retry_at.is_none_or(|at| now >= at) {
+                pane.probe_retry_at =
+                    Some(now + std::time::Duration::from_secs(5));
+            }
+            return;
+        };
+        if let Some(at) = self.tabs[index].panes[pane].probe_retry_at {
+            if now < at {
+                self.tabs[index].panes[pane].force_probe = false;
+                return;
+            }
+            // The backoff window expired: retry even without a fresh user
+            // action, otherwise one failed probe strands follow mode for the
+            // rest of the session.
+            self.tabs[index].panes[pane].probe_retry_at = None;
+        }
         if !force
             && self.tabs[index].panes[pane]
                 .probed_at
@@ -7953,13 +8059,10 @@ impl App {
         self.tabs[index].panes[pane].force_probe = false;
         self.tabs[index].panes[pane].probed_at = Some(now);
         log::debug!("starting cwd probe (force={force})");
-        let Some(conn) = self.tabs[index].conn.lock().unwrap().clone() else {
-            return;
-        };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.tabs[index].panes[pane].probe_rx = Some(rx);
         let ctx = self.ctx.clone();
-        self.runtime.clone().spawn(async move {
+        let task = self.runtime.clone().spawn(async move {
             let mut paths = conn.probe_cwd().await;
             // Two sessions for the same user: do not guess which shell is ours.
             let cwd = if paths.len() == 1 { paths.pop() } else { None };
@@ -7970,6 +8073,7 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        self.tabs[index].panes[pane].probe_abort = Some(task.abort_handle());
     }
 
     fn scp_pane(&mut self, ui: &mut Ui, index: usize, queue: &Queue) {
@@ -10493,9 +10597,9 @@ mod tests {
     /// switched itself off for good the moment the user reconnected, which is
     /// exactly what the user reported after restarting the server.
     ///
-    /// The probe is observed through `probed_at`, which `poll_probed_cwd` sets
-    /// before it needs a connection: with no transport the probe cannot run, but
-    /// the decision to ask has still been made.
+    /// The probe decision is observed through `probe_retry_at`: with no
+    /// transport the probe cannot run yet, but the retry stays scheduled
+    /// until a connection is published.
     #[test]
     fn follow_the_terminal_survives_a_reconnect() {
         let (mut app, _dir) = test_app();
@@ -10510,8 +10614,8 @@ mod tests {
         // A fresh shell has reported nothing, so the fallback is due.
         app.follow_cwd_tick(0);
         assert!(
-            app.tabs[0].panes[0].probed_at.is_some(),
-            "a shell that has not reported a directory must be probed"
+            app.tabs[0].panes[0].probe_retry_at.is_some(),
+            "a shell that has not reported a directory must schedule a probe"
         );
 
         // The first shell reports its directory; the fallback stands down.
@@ -10537,9 +10641,10 @@ mod tests {
             assert!(!emu.cwd_reported, "the new shell has reported nothing");
         }
         app.tabs[0].panes[0].probed_at = None;
+        app.tabs[0].panes[0].probe_retry_at = None;
         app.follow_cwd_tick(0);
         assert!(
-            app.tabs[0].panes[0].probed_at.is_some(),
+            app.tabs[0].panes[0].probe_retry_at.is_some(),
             "after a reconnect the fallback must run again"
         );
     }
@@ -10580,7 +10685,7 @@ mod tests {
         app.tabs[0].panes[0].probed_at = None;
         app.follow_cwd_tick(0);
         assert!(
-            app.tabs[0].panes[0].probed_at.is_some(),
+            app.tabs[0].panes[0].probe_retry_at.is_some(),
             "the cd fallback was disabled by the old OSC 7 report"
         );
         assert!(app.tabs[0].panes[0].prefer_probe);
@@ -10610,7 +10715,7 @@ mod tests {
         app.tabs[0].panes[0].probed_at = None;
         app.follow_cwd_tick(0);
         assert!(
-            app.tabs[0].panes[0].probed_at.is_some(),
+            app.tabs[0].panes[0].probe_retry_at.is_some(),
             "an old report was trusted without verification"
         );
         assert!(app.tabs[0].panes[0].probe_fallback_osc7);
@@ -10647,6 +10752,116 @@ mod tests {
             app.tabs[0].panes[0].probe_rx.is_none(),
             "the consumed receiver must not stay in flight"
         );
+    }
+
+    #[test]
+    fn a_failed_cwd_probe_backs_off_and_success_resets_it() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(None).unwrap();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        app.follow_cwd_tick(0);
+        assert_eq!(app.tabs[0].panes[0].probe_failures, 1);
+        assert!(app.tabs[0].panes[0].probe_retry_at.is_some());
+        assert!(app.tabs[0].panes[0].probed_cwd.is_none());
+        assert!(app.tabs[0].panes[0].probe_rx.is_none());
+
+        // A forced probe is suppressed during the backoff window.
+        app.tabs[0].panes[0].force_probe = true;
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(!app.tabs[0].panes[0].force_probe);
+        assert!(
+            app.tabs[0].panes[0].probed_at.is_none(),
+            "a probe ran during the backoff window"
+        );
+
+        // A successful answer clears the backoff.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Some("/tmp".to_string())).unwrap();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        app.follow_cwd_tick(0);
+        assert_eq!(app.tabs[0].panes[0].probed_cwd.as_deref(), Some("/tmp"));
+        assert_eq!(app.tabs[0].panes[0].probe_failures, 0);
+        assert!(app.tabs[0].panes[0].probe_retry_at.is_none());
+    }
+
+    #[test]
+    fn an_expired_cwd_probe_backoff_retries_without_another_key_press() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(None).unwrap();
+        app.tabs[0].panes[0].probe_rx = Some(rx);
+        app.follow_cwd_tick(0);
+        assert!(
+            app.follow_retry_at().is_some(),
+            "backoff must schedule a wake"
+        );
+
+        // Move the retry deadline into the past: the next tick retries the
+        // probe even though no new force flag or user action arrived.
+        *app.tabs[0].conn.lock().unwrap() = Some(Connection::test_dead());
+        app.tabs[0].panes[0].follow_checked = true;
+        app.tabs[0].panes[0].force_probe = false;
+        app.tabs[0].panes[0].probe_retry_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.tabs[0].panes[0].probed_at = None;
+        app.follow_cwd_tick(0);
+        assert!(app.tabs[0].panes[0].probe_retry_at.is_none());
+        assert!(app.tabs[0].panes[0].probed_at.is_some());
+        assert!(
+            app.tabs[0].panes[0].probe_rx.is_some(),
+            "the expired backoff did not start a new probe"
+        );
+    }
+
+    #[test]
+    fn a_cwd_probe_retry_waits_for_a_connection_instead_of_being_consumed() {
+        let (mut app, _dir) = test_app();
+        let mut session = app.store.config.new_session(Protocol::Ssh);
+        session.host = "10.0.0.1".into();
+        app.new_tab(session);
+        app.set_follow_everywhere(true);
+        app.tabs[0].show_browser = true;
+        app.ensure_browser(0);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Running;
+        app.tabs[0].panes[0].probe_retry_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+
+        app.follow_cwd_tick(0);
+        assert!(
+            app.tabs[0].panes[0]
+                .probe_retry_at
+                .is_some_and(|at| at > std::time::Instant::now()),
+            "a retry with no connection must stay scheduled, not be cleared"
+        );
+        assert!(app.tabs[0].panes[0].probe_rx.is_none());
+        assert!(app.tabs[0].panes[0].probed_at.is_none());
+    }
+
+    #[test]
+    fn probe_retry_delay_grows_to_thirty_seconds() {
+        assert_eq!(probe_retry_delay(1), std::time::Duration::from_secs(5));
+        assert_eq!(probe_retry_delay(2), std::time::Duration::from_secs(10));
+        assert_eq!(probe_retry_delay(3), std::time::Duration::from_secs(20));
+        assert_eq!(probe_retry_delay(4), std::time::Duration::from_secs(30));
+        assert_eq!(probe_retry_delay(9), std::time::Duration::from_secs(30));
     }
 
     /// Follow-the-terminal is a setting, not a per-pane flag: turning it on in
@@ -10848,6 +11063,58 @@ mod tests {
                 Status::Closed(_)
             ),
             "a dead transport closes the tab"
+        );
+    }
+
+    #[test]
+    fn a_lost_transport_keeps_its_real_error_visible() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Sftp));
+        let dead = crate::ssh::client::Connection::test_dead_with_error(Some("KeepaliveTimeout"));
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Running;
+        *app.tabs[0].conn.lock().unwrap() = Some(dead);
+        assert!(app.poll_connections());
+        assert!(
+            matches!(
+                &*app.tabs[0].pane().status.lock().unwrap(),
+                Status::Failed(reason) if reason == "KeepaliveTimeout"
+            ),
+            "the UI must show why the transport died: {:?}",
+            *app.tabs[0].pane().status.lock().unwrap()
+        );
+
+        // If the shell channel's own close event arrived first, the poll still
+        // upgrades the generic notice to the transport's reason.
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Sftp));
+        let dead = crate::ssh::client::Connection::test_dead_with_error(Some("ConnectionReset"));
+        *app.tabs[0].pane().status.lock().unwrap() = Status::Closed(None);
+        *app.tabs[0].conn.lock().unwrap() = Some(dead);
+        app.poll_connections();
+        assert!(
+            matches!(
+                &*app.tabs[0].pane().status.lock().unwrap(),
+                Status::Failed(reason) if reason == "ConnectionReset"
+            ),
+            "a generic close must not hide the transport error"
+        );
+    }
+
+    #[test]
+    fn a_shell_close_event_does_not_overwrite_a_transport_failure() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        *app.tabs[0].panes[0].status.lock().unwrap() = Status::Failed("ConnectionReset".into());
+        tx.blocking_send(TermEvent::Closed { exit: None }).unwrap();
+        app.pump_term_output();
+        assert!(
+            matches!(
+                &*app.tabs[0].panes[0].status.lock().unwrap(),
+                Status::Failed(reason) if reason == "ConnectionReset"
+            ),
+            "a channel ending after the transport error must keep the cause"
         );
     }
 

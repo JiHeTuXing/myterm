@@ -4,7 +4,7 @@ Patched copies of dependencies, and nothing else. Every change is listed here
 with the reason, so an upgrade can be merged by hand instead of by diff-reading
 each crate.
 
-All five are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
+All six are wired in through `[patch.crates-io]` in `Cargo.toml`. Nothing
 here touches `/home/lmz/vendor`, which is the offline registry for the whole
 machine.
 
@@ -206,6 +206,44 @@ still refuse to treat a truncated list as complete. Removing this: delete
 `vendor/russh-sftp`, drop the patch entry, and restore the `sftp::list` cap in
 `src/ssh/sftp.rs` to the upstream whole-directory `read_dir` (which loses the
 memory bound).
+
+## `russh` 0.64.1
+
+**1. `ChannelOpener` and global requests.** `Handle::channel_opener()` returns a
+clonable sender for opening session and direct-tcpip channels, plus
+`tcpip_forward`/`cancel_tcpip_forward`, from a detached task. myterm uses it so
+a slow or unanswered `CHANNEL_OPEN` or forward request can time out without
+disconnecting the whole SSH connection, and channel opens no longer block the
+connection actor. `ChannelOpener` keeps a cleanup guard for a still-pending
+open; if its future is dropped, `Client::Session` receives
+`Msg::ChannelOpenCancel` and removes the pending entries from both channel maps
+(closing the channel if confirmation had already arrived).
+
+**2. Late confirmation cleanup and sender-map bookkeeping.** When a server
+confirms a channel after its opener future was dropped, `client/encrypted.rs`
+sends `CHANNEL_CLOSE` and removes the channel instead of leaving it open on the
+server. A confirmation for an already-cancelled pending id is likewise closed
+rather than treated as a protocol error (`Inconsistent`) that killed the whole
+connection. Normal client- and server-initiated `close()` calls remove the
+sender entry from `Session.channels`, and the `CHANNEL_CLOSE` handlers remove it
+even when the protocol-side channel was already removed by the local close.
+
+**3. Cancellation-safe confirmation window updates.** `WindowSizeRef` uses a
+`std::sync::Mutex` instead of `tokio::sync::Mutex` across `channels/mod.rs`,
+`channels/io/tx.rs`, `client/{mod,encrypted,session}.rs` and
+`server/{session,encrypted}.rs`. Its critical sections never await; the old
+async lock could be dropped between receiving `ChannelMsg::Open` and handing the
+returned `Channel` to its owner. The late-open cancellation/confirmation cleanup
+is on the client side, which is what myterm opens; server-side outbound-channel
+confirmation handling is otherwise left upstream-compatible.
+
+Removing this: delete `vendor/russh`, revert the `ChannelOpener`/reply-closed
+usage in `src/ssh/client.rs` back to `Handle`-based opens, and drop the `russh`
+entry in `[patch.crates-io]`; then rebuild. Expect slow channel opens and
+forward requests to block the connection loop or tear down the whole connection
+again, and late channel confirmations to leak server-side channels. The
+upstream crate is Apache-2.0 licensed; the repository's `LICENSE` is kept
+alongside the source.
 
 ## `vt100` 0.16.2
 

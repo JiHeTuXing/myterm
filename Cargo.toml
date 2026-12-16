@@ -1,6 +1,6 @@
 [package]
 name = "myterm"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "myterm: a lightweight SSH/SFTP client for Linux desktops"
 
@@ -103,10 +103,12 @@ opt-level = 2
 lto = "thin"
 codegen-units = 16
 
-# The glow renderer is what runs on Kylin V10, and upstream's EGL fallback does
-# not reach EGL there (see vendor/README.md). One line is changed in a vendored
-# copy; everything else comes from crates.io.
+# Patched dependencies live under vendor/ and are listed in vendor/README.md.
+# The glow renderer, for example, needs one line changed because upstream's EGL
+# fallback does not reach EGL on Kylin V10; the other crates carry the bounded
+# timeout and protocol fixes described there.
 [patch.crates-io]
+russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }
 eframe = { path = "vendor/eframe" }
 egui-winit = { path = "vendor/egui-winit" }

@@ -209,6 +209,49 @@ impl Delta {
     }
 }
 
+/// Delay before the next probe after `penalty` failures or slow samples.
+///
+/// The probe runs on the active tab only. On a loaded host and a slow link,
+/// hammering a full shell probe every two seconds adds load and repeatedly
+/// opens exec channels. Back off to at most eight intervals, then reset on a
+/// healthy fast sample.
+fn probe_delay(interval: Duration, penalty: u32) -> Duration {
+    interval.saturating_mul(penalty.clamp(1, 8))
+}
+
+/// Backoff state for one monitor loop. Kept separate from the tokio loop so
+/// failure and slow-sample sequences can be tested without a live SSH server.
+#[derive(Default)]
+struct ProbeBackoff {
+    misses: u32,
+    slow: u32,
+}
+
+impl ProbeBackoff {
+    fn reset(&mut self) {
+        self.misses = 0;
+        self.slow = 0;
+    }
+
+    /// Record a successful probe and return the delay until the next one.
+    fn success(&mut self, probe_time: Duration, interval: Duration) -> Duration {
+        self.misses = 0;
+        if probe_time >= interval {
+            self.slow = (self.slow + 1).min(8);
+        } else {
+            self.slow = 0;
+        }
+        probe_delay(interval, 1 + self.slow)
+    }
+
+    /// Record a failed probe and return the delay until the next one.
+    fn failure(&mut self, interval: Duration) -> Duration {
+        self.misses = self.misses.saturating_add(1);
+        self.slow = 0;
+        probe_delay(interval, self.misses)
+    }
+}
+
 /// A running host monitor. Cloning is cheap: every clone drives the same task.
 #[derive(Clone)]
 pub struct Monitor {
@@ -251,7 +294,7 @@ impl Monitor {
         tokio::spawn(async move {
             let mut delta = Delta::default();
             let mut at = Instant::now();
-            let mut misses = 0u32;
+            let mut backoff = ProbeBackoff::default();
             loop {
                 if stop.load(Ordering::Relaxed) || !conn.is_alive() {
                     break;
@@ -260,16 +303,20 @@ impl Monitor {
                     tokio::time::sleep(interval).await;
                     delta = Delta::default();
                     at = Instant::now();
+                    backoff.reset();
                     continue;
                 }
+                let started = Instant::now();
                 match conn.exec(PROBE).await {
                     Ok(result) => {
                         let now = Instant::now();
                         let elapsed = now.duration_since(at).as_secs_f64().max(0.25);
+                        let probe_time = started.elapsed();
                         at = now;
                         let snapshot = delta.apply(&result.stdout_text(), elapsed);
                         *info.lock().unwrap() = Some(snapshot);
-                        misses = 0;
+                        repaint();
+                        tokio::time::sleep(backoff.success(probe_time, interval)).await;
                     }
                     Err(err) => {
                         // A busy connection refuses execs fast ("too many
@@ -279,14 +326,10 @@ impl Monitor {
                         // the session; the loop already ends when the
                         // connection does, so back off instead.
                         log::debug!("host monitor probe failed: {err}");
-                        misses = misses.saturating_add(1);
                         repaint();
-                        tokio::time::sleep(interval.saturating_mul(misses.min(8))).await;
-                        continue;
+                        tokio::time::sleep(backoff.failure(interval)).await;
                     }
                 }
-                repaint();
-                tokio::time::sleep(interval).await;
             }
             *info.lock().unwrap() = None;
             // The loop ends when the transport does, and that is exactly the
@@ -569,5 +612,38 @@ deploy   pts/2        2026-10-11 09:10 (192.0.2.5)
         );
         assert_eq!(info.disks.len(), 1);
         assert_eq!(info.disks[0].mount, "/");
+    }
+
+    #[test]
+    fn probe_backoff_grows_and_caps() {
+        let base = Duration::from_secs(2);
+        assert_eq!(probe_delay(base, 0), Duration::from_secs(2));
+        assert_eq!(probe_delay(base, 3), Duration::from_secs(6));
+        assert_eq!(probe_delay(base, 99), Duration::from_secs(16));
+    }
+
+    #[test]
+    fn probe_backoff_tracks_slow_samples_and_failures_separately() {
+        let base = Duration::from_secs(2);
+        let fast = Duration::from_millis(100);
+        let slow = Duration::from_secs(3);
+        let mut backoff = ProbeBackoff::default();
+
+        // Slow samples grow the delay and a fast success resets it.
+        assert_eq!(backoff.success(slow, base), Duration::from_secs(4));
+        assert_eq!(backoff.success(slow, base), Duration::from_secs(6));
+        assert_eq!(backoff.success(fast, base), Duration::from_secs(2));
+        assert_eq!(backoff.success(fast, base), Duration::from_secs(2));
+
+        // Failures grow independently up to eight intervals, and success
+        // clears the failure count.
+        assert_eq!(backoff.failure(base), Duration::from_secs(2));
+        assert_eq!(backoff.failure(base), Duration::from_secs(4));
+        for _ in 0..10 {
+            backoff.failure(base);
+        }
+        assert_eq!(backoff.failure(base), Duration::from_secs(16));
+        assert_eq!(backoff.success(fast, base), Duration::from_secs(2));
+        assert_eq!(backoff.failure(base), Duration::from_secs(2));
     }
 }
