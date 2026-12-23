@@ -423,6 +423,10 @@ pub struct Output {
     /// The bytes this widget just wrote to its own shell, so a tab that
     /// broadcasts its input can repeat them in its other views.
     pub typed: Vec<u8>,
+    /// Input bytes (typing, paste, or mouse report) were accepted for the
+    /// shell this frame; the owner can let the shell's response paint
+    /// immediately.
+    pub input_sent: bool,
     /// A URL was clicked: the grid must not also treat the press as the start
     /// of a selection.
     pub link_clicked: bool,
@@ -456,9 +460,13 @@ pub struct Output {
 /// applies to a view's pending input.
 const MAX_PENDING_INPUT: usize = 16 * 1024 * 1024;
 
-fn send(backend: &Arc<Mutex<Option<Backend>>>, pending: &Arc<Mutex<Vec<u8>>>, bytes: Vec<u8>) {
+fn send(
+    backend: &Arc<Mutex<Option<Backend>>>,
+    pending: &Arc<Mutex<Vec<u8>>>,
+    bytes: Vec<u8>,
+) -> bool {
     if bytes.is_empty() {
-        return;
+        return false;
     }
     // Keep the backend lock while appending: the installer takes the same
     // order (backend, then pending). If the lock were dropped here, input
@@ -467,14 +475,15 @@ fn send(backend: &Arc<Mutex<Option<Backend>>>, pending: &Arc<Mutex<Vec<u8>>>, by
     let slot = backend.lock().unwrap();
     if let Some(b) = slot.as_ref() {
         b.send(bytes);
-        return;
+        return true;
     }
     let mut pending = pending.lock().unwrap();
     if pending.len().saturating_add(bytes.len()) > MAX_PENDING_INPUT {
         log::warn!("terminal input is waiting for a backend; dropping the excess");
-        return;
+        return false;
     }
     pending.extend_from_slice(&bytes);
+    true
 }
 
 /// Scroll back to the live prompt, then write.
@@ -483,9 +492,9 @@ fn type_into(
     backend: &Arc<Mutex<Option<Backend>>>,
     pending: &Arc<Mutex<Vec<u8>>>,
     bytes: Vec<u8>,
-) {
+) -> bool {
     emu.lock().unwrap().scroll_to_bottom();
-    send(backend, pending, bytes);
+    send(backend, pending, bytes)
 }
 
 /// Handle a key that the suggestion list owns, when it is open.
@@ -1560,7 +1569,9 @@ pub fn show(
     // for two seconds.
     if let Some(text) = st.poll_clipboard() {
         st.note_paste();
-        type_into(emu, backend, pending, InputEncoder(term_state).paste(&text));
+        if type_into(emu, backend, pending, InputEncoder(term_state).paste(&text)) {
+            out.input_sent = true;
+        }
     }
 
     // ---- pointer --------------------------------------------------------
@@ -1609,7 +1620,7 @@ pub fn show(
                 if term_state.mouse_mode != MouseProtocolMode::None {
                     st.reported_button = Some(MOUSE_LEFT);
                     st.last_cell = Some(cell);
-                    type_report(
+                    out.input_sent |= type_report(
                         backend,
                         pending,
                         &term_state,
@@ -1636,7 +1647,7 @@ pub fn show(
                     if term_state.mouse_mode != MouseProtocolMode::None {
                         st.reported_button = Some(button);
                         st.last_cell = Some(cell);
-                        type_report(
+                        out.input_sent |= type_report(
                             backend,
                             pending,
                             &term_state,
@@ -1655,7 +1666,7 @@ pub fn show(
             if let Some(button) = st.reported_button {
                 if st.last_cell != Some(cell) {
                     st.last_cell = Some(cell);
-                    type_report(
+                    out.input_sent |= type_report(
                         backend,
                         pending,
                         &term_state,
@@ -1674,7 +1685,7 @@ pub fn show(
         let mods = mods_of(&modifiers);
         if let Some(button) = st.reported_button.take() {
             if let Some(cell) = st.last_cell.take() {
-                type_report(
+                out.input_sent |= type_report(
                     backend,
                     pending,
                     &term_state,
@@ -1756,7 +1767,7 @@ pub fn show(
                             MOUSE_WHEEL_DOWN
                         };
                         for _ in 0..lines.unsigned_abs().min(16) {
-                            type_report(
+                            out.input_sent |= type_report(
                                 backend,
                                 pending,
                                 &term_state,
@@ -1862,7 +1873,10 @@ pub fn show(
         st.pick_moved = false;
         bytes.extend_from_slice(line.as_bytes());
         st.line.push_str(&line);
-        type_into(emu, backend, pending, bytes.clone());
+        let sent = type_into(emu, backend, pending, bytes.clone());
+        if sent {
+            out.input_sent = true;
+        }
         if style.report_input {
             out.typed = bytes;
         }
@@ -2449,9 +2463,11 @@ fn type_report(
     report: MouseReport,
     (row, col): (u16, u16),
     mods: Mods,
-) {
+) -> bool {
     if let Some(bytes) = encode_mouse(*state, report, row, col, mods) {
-        send(backend, pending, bytes);
+        send(backend, pending, bytes)
+    } else {
+        false
     }
 }
 
@@ -2481,7 +2497,10 @@ fn keyboard(
     let bytes = keyboard_events(&mut events, emu, st, state, out, held);
     ui.input_mut(|i| i.events = events);
     if !bytes.is_empty() {
-        type_into(emu, backend, pending, bytes.clone());
+        let sent = type_into(emu, backend, pending, bytes.clone());
+        if sent {
+            out.input_sent = true;
+        }
         if broadcast {
             out.typed = bytes;
         }
@@ -4792,5 +4811,158 @@ mod tests {
         assert_eq!(total, 1, "exactly one notch after fifty points");
         assert_eq!(wheel_notches(&mut accumulator, 120.0), 2);
         assert!((accumulator - 20.0).abs() < 0.01, "the remainder was lost");
+    }
+
+    #[test]
+    fn copy_without_selection_marks_input_sent() {
+        let ctx = Context::default();
+        let mut st = State::default();
+        st.want_focus = true;
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let palette = Palette::default();
+        let font = FontId::monospace(16.0);
+        let style = Style {
+            grid: measured_grid(&font, 1.0),
+            font,
+            palette: &palette,
+            cursor_on: true,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut out = Output::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ui| {
+                out = show(ui, &emu, &backend, &pending, &mut st, &style, None).0;
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            out.input_sent,
+            "Ctrl+C without a selection sends 0x03 and must arm echo priority"
+        );
+        assert_eq!(pending.lock().unwrap().as_slice(), &[0x03]);
+    }
+
+    #[test]
+    fn mouse_reports_mark_input_sent_for_drag_and_release() {
+        let ctx = Context::default();
+        let mut st = State::default();
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        emu.lock().unwrap().feed(b"\x1b[?1002h");
+        let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let palette = Palette::default();
+        let font = FontId::monospace(14.0);
+        let style = Style {
+            grid: pinned_grid(&font, Vec2::new(8.0, 16.0)),
+            font,
+            palette: &palette,
+            cursor_on: false,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut frame = |events: Vec<egui::Event>| -> Output {
+            let mut out = Output::default();
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    out = show(ui, &emu, &backend, &pending, &mut st, &style, None).0;
+                },
+            );
+            full.textures_delta.clear();
+            out
+        };
+        assert!(!frame(vec![]).input_sent);
+        let start = Pos2::new(4.0, 8.0);
+        let end = Pos2::new(12.0, 8.0);
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(
+            frame(vec![egui::Event::PointerMoved(start), press]).input_sent,
+            "a mouse press report goes to the shell"
+        );
+        pending.lock().unwrap().clear();
+        assert!(
+            frame(vec![egui::Event::PointerMoved(end)]).input_sent,
+            "dragging with mouse reporting on sends a drag report"
+        );
+        assert!(!pending.lock().unwrap().is_empty());
+        pending.lock().unwrap().clear();
+        let release = egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(
+            frame(vec![release]).input_sent,
+            "releasing a reported mouse button sends a release report"
+        );
+        assert!(!pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_empty_clipboard_paste_does_not_mark_input_sent() {
+        let ctx = Context::default();
+        let mut st = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(String::new())).unwrap();
+        st.clipboard_rx = Some(rx);
+        st.clipboard_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let emu = Arc::new(Mutex::new(Emulator::new(4, 40, 0)));
+        let backend = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let palette = Palette::default();
+        let font = FontId::monospace(16.0);
+        let style = Style {
+            grid: measured_grid(&font, 1.0),
+            font,
+            palette: &palette,
+            cursor_on: true,
+            pad: 0.0,
+            radius: 0.0,
+            border: Color32::TRANSPARENT,
+            report_input: false,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        let mut out = Output::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                out = show(ui, &emu, &backend, &pending, &mut st, &style, None).0;
+            },
+        );
+        output.textures_delta.clear();
+        assert!(st.pasted, "an empty paste still marks the line as pasted");
+        assert!(!out.input_sent, "an empty paste sends no bytes to the shell");
+        assert!(pending.lock().unwrap().is_empty());
     }
 }

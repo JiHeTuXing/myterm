@@ -1175,9 +1175,201 @@ pub struct App {
     /// once per frame: a hidden `yes` must not decide how often the visible
     /// terminal repaints.
     last_hidden_pump: std::time::Instant,
+    /// Coalesces frames requested by streaming terminal output. Interaction
+    /// repaints bypass this gate and stay immediate.
+    output_repaint: OutputRepaint,
     /// Earliest time a failed config.toml.bak write should be tried again;
     /// without it a broken disk would retry the same backup every frame.
     backup_retry_at: Option<std::time::Instant>,
+}
+
+/// Spacing between frames requested by terminal output.
+///
+/// Streaming shells and TUI spinners often emit several chunks per frame.
+/// Painting once per chunk burns a core without making the text easier to
+/// read; 30 fps keeps animation smooth while interactive input, which egui
+/// delivers as its own events, is never delayed by this gate.
+const OUTPUT_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+/// Background panes are pumped on this slower cadence.
+const HIDDEN_PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long after sending shell input the pump may drain a full channel per
+/// frame so the echo is not left behind a queued flood.
+const INPUT_ECHO_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A small shared scheduler for output-driven repaints.
+///
+/// `next` is an absolute instant anchored to the last output frame, so a burst
+/// of chunks all schedule the same trailing frame. Once a frame has painted
+/// output, the next slot moves forward from that frame; this is what keeps a
+/// continuous stream at ~30 fps instead of allowing an immediate repaint right
+/// after every trailing frame.
+struct OutputRepaintState {
+    next: Option<std::time::Instant>,
+    /// egui subtracts `predicted_dt` from `request_repaint_after` before giving
+    /// the delay to the backend, so add it back when scheduling the trailing
+    /// frame; otherwise 30 fps degrades into near-immediate calls.
+    predicted_dt: std::time::Duration,
+    /// Shell input was sent and its echo has not painted yet; output wakes
+    /// paint immediately while this reservation is live.
+    typed_pending: bool,
+    /// While this deadline is in the future, the input pump drains a full
+    /// channel per frame so an echo cannot sit behind several 30 fps slots.
+    echo_until: Option<std::time::Instant>,
+}
+
+impl Default for OutputRepaintState {
+    fn default() -> Self {
+        Self {
+            next: None,
+            predicted_dt: std::time::Duration::from_secs_f32(1.0 / 60.0),
+            typed_pending: false,
+            echo_until: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OutputRepaint {
+    state: Arc<Mutex<OutputRepaintState>>,
+}
+
+impl OutputRepaint {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(OutputRepaintState::default())),
+        }
+    }
+
+    /// Record the frame duration egui will subtract from delayed repaint
+    /// requests. Input priority is armed later, after the terminal widget has
+    /// actually accepted and sent bytes to the shell.
+    fn observe_frame(&self, ctx: &Context) {
+        let predicted = ctx.input(|input| {
+            std::time::Duration::try_from_secs_f32(input.predicted_dt).unwrap_or_default()
+        });
+        self.state.lock().unwrap().predicted_dt = predicted;
+    }
+
+    /// Arm the immediate paint and full-channel drain used for shell echo.
+    fn note_input_sent(&self) {
+        let now = std::time::Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.typed_pending = true;
+        state.echo_until = Some(now + INPUT_ECHO_GRACE);
+        state.next = None;
+    }
+
+    /// True while fresh user input is waiting for its shell echo. The output
+    /// pump uses this to drain a queued flood so the echo is not stuck behind
+    /// several 30 fps frames.
+    fn has_pending_input(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut state = self.state.lock().unwrap();
+        match state.echo_until {
+            Some(until) if now <= until => true,
+            Some(_) => {
+                state.echo_until = None;
+                state.typed_pending = false;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn schedule_request_at(
+        &self,
+        now: std::time::Instant,
+    ) -> (Option<std::time::Duration>, std::time::Duration) {
+        let mut state = self.state.lock().unwrap();
+        if state.typed_pending {
+            if state.echo_until.is_some_and(|until| now <= until) {
+                // Keep the reservation alive until a visible frame drains
+                // output; an unrelated wake callback must not steal it.
+                return (None, state.predicted_dt);
+            }
+            state.typed_pending = false;
+            state.echo_until = None;
+        }
+        let wait = match state.next {
+            Some(at) if now < at => Some(at - now),
+            _ => {
+                state.next = Some(now + OUTPUT_REPAINT_INTERVAL);
+                None
+            }
+        };
+        (wait, state.predicted_dt)
+    }
+
+    /// Return `None` to paint now, or how long the trailing frame has left.
+    #[cfg(test)]
+    fn delay_at(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.schedule_request_at(now).0
+    }
+
+    fn request(&self, ctx: &Context) {
+        match self.schedule_request_at(std::time::Instant::now()) {
+            (Some(wait), predicted) => {
+                // Compensate for egui subtracting predicted_dt internally.
+                ctx.request_repaint_after(Self::compensated_delay(wait, predicted));
+            }
+            (None, predicted) => {
+                // A raw zero delay makes egui request two paint passes. Send a
+                // non-zero raw delay instead; subtracting predicted_dt turns
+                // it into an immediate callback without the extra pass.
+                ctx.request_repaint_after(Self::immediate_delay(predicted));
+            }
+        }
+    }
+
+    fn compensated_delay(
+        wait: std::time::Duration,
+        predicted_dt: std::time::Duration,
+    ) -> std::time::Duration {
+        wait.saturating_add(predicted_dt)
+    }
+
+    fn immediate_delay(predicted_dt: std::time::Duration) -> std::time::Duration {
+        predicted_dt.max(std::time::Duration::from_nanos(1))
+    }
+
+    /// Anchor the next output slot to an actual frame that painted output.
+    fn note_output_frame(&self, frame_at: std::time::Instant, drained_visible: bool) {
+        if !drained_visible {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.typed_pending = false;
+        let anchor = frame_at + OUTPUT_REPAINT_INTERVAL;
+        state.next = Some(match state.next {
+            Some(at) if at > anchor => at,
+            _ => anchor,
+        });
+    }
+
+    /// Schedule a follow-up frame for output that was already queued during
+    /// this frame. Unlike `request`, this never asks for an immediate second
+    /// paint just because the current frame landed on the slot boundary.
+    fn request_later(&self, ctx: &Context) {
+        let now = std::time::Instant::now();
+        let (wait, predicted) = {
+            let mut state = self.state.lock().unwrap();
+            let next = match state.next {
+                Some(at) if at > now => at,
+                _ => {
+                    let at = now + OUTPUT_REPAINT_INTERVAL;
+                    state.next = Some(at);
+                    at
+                }
+            };
+            (next - now, state.predicted_dt)
+        };
+        ctx.request_repaint_after(Self::compensated_delay(wait, predicted));
+    }
+
+    fn request_hidden(&self, ctx: &Context, wait: std::time::Duration) {
+        let predicted = self.state.lock().unwrap().predicted_dt;
+        ctx.request_repaint_after(Self::compensated_delay(wait, predicted));
+    }
 }
 
 /// Width of the side tab strip while it is collapsed to icons.
@@ -1329,6 +1521,7 @@ impl App {
             layout_signature: 0,
             layout_clear_pending: false,
             last_hidden_pump: std::time::Instant::now(),
+            output_repaint: OutputRepaint::new(),
             backup_retry_at: None,
         };
         app.apply_theme(&cc.egui_ctx);
@@ -1664,7 +1857,8 @@ impl App {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .wrapping_add(1);
         let Some(ctx) = self.ctx.clone() else { return };
-        let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
+        let (sink, term_rx) =
+            Self::term_sink(&ctx, view.visible.clone(), self.output_repaint.clone());
         view.term_rx = Some(term_rx);
 
         match conn {
@@ -1808,17 +2002,29 @@ impl App {
         // A background pane runs ten times a second; draining more per pass
         // keeps a build's output moving without giving it a per-frame wakeup.
         const MAX_HIDDEN_CHUNKS: usize = 64;
+        // On an input frame one pane holds at most the 256-chunk channel
+        // capacity. Drain it so an echo queued behind a flood paints on the
+        // very next frame rather than several 30 fps slots later.
+        const MAX_INPUT_CHUNKS_PER_PANE: usize = 256;
         let active = self.active;
+        // Read before pumping: the output pump uses this grace window to drain
+        // a whole queued channel when shell input just went out.
+        let input_frame = self.output_repaint.has_pending_input();
         let now = std::time::Instant::now();
         let window_visible = self.lock.is_none()
             && self
                 .ctx
                 .as_ref()
                 .is_none_or(|ctx| ctx.input(|input| input.viewport().visible().unwrap_or(true)));
-        let pump_hidden = now.saturating_duration_since(self.last_hidden_pump)
-            >= std::time::Duration::from_millis(100);
+        let pump_hidden = now.saturating_duration_since(self.last_hidden_pump) >= HIDDEN_PUMP_INTERVAL;
         let mut pumped_hidden = false;
-        let mut wake = false;
+        let mut visible_drained = false;
+        let mut visible_backlog = false;
+        let mut hidden_backlog = false;
+        let mut hidden_pending = false;
+        // Data drained here is painted by the `ui` call that follows this
+        // `logic` pass in the same frame. New chunks arriving later use their
+        // `TermSink` wake callback, which coalesces output repaints.
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
                 let visible = window_visible && index == active;
@@ -1826,6 +2032,9 @@ impl App {
                     .store(visible, std::sync::atomic::Ordering::Relaxed);
                 if !visible {
                     if !pump_hidden {
+                        if pane.term_rx.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                            hidden_pending = true;
+                        }
                         continue;
                     }
                     pumped_hidden = true;
@@ -1842,10 +2051,15 @@ impl App {
                         continue;
                     };
                     let limit = if visible {
-                        MAX_CHUNKS_PER_PANE
+                        if input_frame {
+                            MAX_INPUT_CHUNKS_PER_PANE
+                        } else {
+                            MAX_CHUNKS_PER_PANE
+                        }
                     } else {
                         MAX_HIDDEN_CHUNKS
                     };
+                    let mut reached_limit = true;
                     for _ in 0..limit {
                         match rx.try_recv() {
                             Ok(TermEvent::ReplayData(bytes)) => {
@@ -1855,7 +2069,9 @@ impl App {
                                 }
                                 emu.feed_replay(&bytes);
                                 drop(emu);
-                                wake = true;
+                                if visible {
+                                    visible_drained = true;
+                                }
                             }
                             Ok(TermEvent::Replay { data, truncated }) => {
                                 let mut emu = pane.emu.lock().unwrap();
@@ -1869,7 +2085,9 @@ impl App {
                                 // original shell already received them.
                                 emu.replay(&data, truncated);
                                 drop(emu);
-                                wake = true;
+                                if visible {
+                                    visible_drained = true;
+                                }
                             }
                             Ok(TermEvent::Data(bytes)) => {
                                 let mut emu = pane.emu.lock().unwrap();
@@ -1883,7 +2101,9 @@ impl App {
                                         backend.send(responses);
                                     }
                                 }
-                                wake = true;
+                                if visible {
+                                    visible_drained = true;
+                                }
                             }
                             Ok(TermEvent::Closed { exit }) => {
                                 // A transport error may already have been
@@ -1904,15 +2124,29 @@ impl App {
                                 if let Some(backend) = pane.backend.lock().unwrap().take() {
                                     backend.close();
                                 }
-                                wake = true;
+                                if visible {
+                                    visible_drained = true;
+                                }
                                 finished = true;
+                                reached_limit = false;
                                 break;
                             }
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                reached_limit = false;
+                                break;
+                            }
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                 finished = true;
+                                reached_limit = false;
                                 break;
                             }
+                        }
+                    }
+                    if reached_limit && !finished && !rx.is_empty() {
+                        if visible {
+                            visible_backlog = true;
+                        } else {
+                            hidden_backlog = true;
                         }
                     }
                 }
@@ -1927,9 +2161,22 @@ impl App {
         if pumped_hidden {
             self.last_hidden_pump = now;
         }
-        if wake {
-            if let Some(ctx) = &self.ctx {
-                ctx.request_repaint();
+        self.output_repaint.note_output_frame(now, visible_drained);
+        if let Some(ctx) = &self.ctx {
+            if visible_backlog {
+                // The residue is already queued; keep the trailing frame
+                // scheduled even though no new wake callback may arrive.
+                self.output_repaint.request_later(ctx);
+            }
+            if hidden_backlog {
+                self.output_repaint.request_hidden(ctx, HIDDEN_PUMP_INTERVAL);
+            } else if hidden_pending {
+                // A frame arrived before the 10 Hz hidden-pane deadline (for
+                // example due to input or another pane). Keep the remaining
+                // wait scheduled instead of dropping the queued output.
+                let waited = now.saturating_duration_since(self.last_hidden_pump);
+                let remaining = HIDDEN_PUMP_INTERVAL.saturating_sub(waited);
+                self.output_repaint.request_hidden(ctx, remaining);
             }
         }
     }
@@ -2013,7 +2260,8 @@ impl App {
         };
         let Some(ctx) = self.ctx.clone() else { return };
         *handles.status.lock().unwrap() = Status::Connecting;
-        let (sink, term_rx) = Self::term_sink(&ctx, view.visible.clone());
+        let (sink, term_rx) =
+            Self::term_sink(&ctx, view.visible.clone(), self.output_repaint.clone());
         view.term_rx = Some(term_rx);
 
         // Attaching to the daemon can wait for a process to start or a socket
@@ -2553,16 +2801,17 @@ impl App {
     fn term_sink(
         ctx: &Context,
         visible: Arc<std::sync::atomic::AtomicBool>,
+        output_repaint: OutputRepaint,
     ) -> (TermSink, tokio::sync::mpsc::Receiver<TermEvent>) {
         let ctx = ctx.clone();
         TermSink::bounded_with_wake(256, move || {
             if visible.load(std::sync::atomic::Ordering::Relaxed) {
-                ctx.request_repaint();
+                output_repaint.request(&ctx);
             } else {
                 // A background pane is drained on the app's 10 Hz timer; asking
                 // for a frame per chunk would let it repaint the visible tab at
                 // the speed of a hidden `yes`.
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                output_repaint.request_hidden(&ctx, HIDDEN_PUMP_INTERVAL);
             }
         })
     }
@@ -2582,10 +2831,12 @@ impl App {
         let error_slot = tab.connect_error.clone();
         let want_shell = matches!(session.protocol, Protocol::Ssh);
         let Some(ctx) = self.ctx.clone() else { return };
+        let output_repaint = self.output_repaint.clone();
         // The first view starts as soon as the transport is up.
         let first = tab.panes.first_mut().map(|pane| {
             pane.wants_shell = false;
-            let (sink, rx) = Self::term_sink(&ctx, pane.visible.clone());
+            let (sink, rx) =
+                Self::term_sink(&ctx, pane.visible.clone(), output_repaint.clone());
             pane.term_rx = Some(rx);
             let token = pane
                 .generation
@@ -3774,6 +4025,7 @@ impl eframe::App for App {
         // the moment a file lands on the window. Tokio panics outside a runtime
         // context, so the guard belongs here as well as in `ui`.
         let _guard = self.runtime.enter();
+        self.output_repaint.observe_frame(ctx);
         self.ctx = Some(ctx.clone());
         #[cfg(windows)]
         self.poll_launches(ctx);
@@ -7465,6 +7717,12 @@ impl App {
             if let Some(backend) = backend.lock().unwrap().as_ref() {
                 backend.send(out.typed.clone());
             }
+        }
+        if out.input_sent {
+            // The widget actually sent bytes to the shell this frame. Arm the
+            // immediate echo paint now instead of on a raw input event, which
+            // could be consumed by a competing stream chunk before the echo.
+            self.output_repaint.note_input_sent();
         }
 
         // A click anywhere in a view makes it the one the keyboard talks to.
@@ -11209,6 +11467,7 @@ mod tests {
             layout_signature: 0,
             layout_clear_pending: false,
             last_hidden_pump: std::time::Instant::now(),
+            output_repaint: OutputRepaint::new(),
             backup_retry_at: None,
         };
         (app, dir)
@@ -13319,6 +13578,386 @@ mod tests {
         assert!(
             !app.tabs[0].panes[0].follow_checked,
             "the restored dock did not re-run the initial follow check"
+        );
+    }
+
+    #[test]
+    fn output_repaint_coalesces_bursts_and_keeps_the_trailing_frame() {
+        let gate = OutputRepaint::new();
+        let start = std::time::Instant::now();
+        assert_eq!(gate.delay_at(start), None, "the first chunk paints now");
+        assert_eq!(
+            gate.delay_at(start + std::time::Duration::from_millis(5)),
+            Some(std::time::Duration::from_millis(28)),
+            "a burst in the same interval waits for the next slot"
+        );
+        assert_eq!(
+            gate.delay_at(start + std::time::Duration::from_millis(20)),
+            Some(std::time::Duration::from_millis(13)),
+            "later chunks keep the same trailing deadline"
+        );
+        assert_eq!(
+            gate.delay_at(start + OUTPUT_REPAINT_INTERVAL),
+            None,
+            "the trailing frame runs once the interval expires"
+        );
+        assert_eq!(
+            gate.delay_at(start + OUTPUT_REPAINT_INTERVAL + std::time::Duration::from_millis(4)),
+            Some(std::time::Duration::from_millis(29))
+        );
+    }
+
+    #[test]
+    fn output_repaint_advances_the_slot_after_a_painted_frame() {
+        let gate = OutputRepaint::new();
+        let start = std::time::Instant::now();
+        assert_eq!(gate.delay_at(start), None, "the first chunk paints now");
+        assert_eq!(
+            gate.delay_at(start + std::time::Duration::from_millis(5)),
+            Some(std::time::Duration::from_millis(28))
+        );
+        // The trailing frame runs at 33 ms and paints queued output without
+        // going through the gate. The next chunk must still wait for the next
+        // 30 fps slot instead of immediately requesting another frame.
+        gate.note_output_frame(start + OUTPUT_REPAINT_INTERVAL, true);
+        assert_eq!(
+            gate.delay_at(start + std::time::Duration::from_millis(37)),
+            Some(std::time::Duration::from_millis(29)),
+            "a chunk just after the trailing frame belongs to the next slot"
+        );
+    }
+
+    #[test]
+    fn output_repaint_compensates_for_egui_predicted_frame_time() {
+        let ctx = Context::default();
+        let gate = OutputRepaint::new();
+        // egui starts with an immediate repaint outstanding; run until the
+        // viewport is idle so the delayed callback is observable.
+        for _ in 0..5 {
+            let mut raw = egui::RawInput::default();
+            raw.predicted_dt = 1.0 / 30.0;
+            let mut output = ctx.run_ui(raw, |ui| {
+                gate.observe_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "context did not become idle for the delay check"
+        );
+        let predicted = gate.state.lock().unwrap().predicted_dt;
+        assert!(
+            predicted > std::time::Duration::from_millis(20),
+            "predicted_dt must be observed from egui"
+        );
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            seen.lock().unwrap().push(info.delay);
+        });
+        gate.state.lock().unwrap().next =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+        gate.request(&ctx);
+        let delay = delays
+            .lock()
+            .unwrap()
+            .last()
+            .copied()
+            .expect("request_repaint callback fired");
+        // Without compensation egui would subtract the 33 ms predicted frame
+        // time and wake after ~67 ms; compensating lands near the 100 ms slot.
+        assert!(
+            delay >= std::time::Duration::from_millis(80)
+                && delay <= std::time::Duration::from_millis(120),
+            "unexpected backend delay: {delay:?}"
+        );
+    }
+
+    #[test]
+    fn immediate_output_repaint_avoids_egui_double_pass() {
+        let ctx = Context::default();
+        let gate = OutputRepaint::new();
+        for _ in 0..5 {
+            let mut raw = egui::RawInput::default();
+            raw.predicted_dt = 1.0 / 60.0;
+            let mut output = ctx.run_ui(raw, |ui| {
+                gate.observe_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        gate.request(&ctx);
+        assert!(ctx.has_requested_repaint(), "output must schedule a frame");
+        let mut raw = egui::RawInput::default();
+        raw.predicted_dt = 1.0 / 60.0;
+        let mut output = ctx.run_ui(raw, |_| {});
+        output.textures_delta.clear();
+        assert!(
+            !ctx.has_requested_repaint(),
+            "immediate output must not trigger egui's second paint pass"
+        );
+    }
+
+    #[test]
+    fn output_wake_does_not_steal_the_echo_reservation() {
+        let gate = OutputRepaint::new();
+        gate.note_input_sent();
+        let start = std::time::Instant::now();
+        assert!(gate.has_pending_input());
+        assert_eq!(gate.delay_at(start), None, "the first output wakes now");
+        assert!(
+            gate.state.lock().unwrap().typed_pending,
+            "a wake callback must not consume the echo reservation"
+        );
+        assert_eq!(gate.delay_at(start), None);
+        assert!(gate.state.lock().unwrap().typed_pending);
+        gate.note_output_frame(start, true);
+        {
+            let state = gate.state.lock().unwrap();
+            assert!(
+                !state.typed_pending,
+                "the first visible frame consumes the immediate reservation"
+            );
+            assert!(
+                state.echo_until.is_some(),
+                "the full-channel drain grace remains active"
+            );
+        }
+        assert_eq!(
+            gate.delay_at(start + std::time::Duration::from_millis(5)),
+            Some(std::time::Duration::from_millis(28)),
+            "after that frame the next output slot is anchored normally"
+        );
+        gate.state.lock().unwrap().echo_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(!gate.has_pending_input(), "the echo grace expires");
+        assert!(!gate.state.lock().unwrap().typed_pending);
+    }
+
+    fn init_repaint_context(
+        app: &mut super::App,
+        predicted_dt: f32,
+    ) -> (Context, Arc<Mutex<Vec<std::time::Duration>>>) {
+        let ctx = Context::default();
+        for _ in 0..5 {
+            let mut raw = egui::RawInput::default();
+            raw.predicted_dt = predicted_dt;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.output_repaint.observe_frame(ui.ctx());
+            });
+            output.textures_delta.clear();
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "context did not become idle for repaint callback checks"
+        );
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            seen.lock().unwrap().push(info.delay);
+        });
+        app.ctx = Some(ctx.clone());
+        (ctx, delays)
+    }
+
+    #[test]
+    fn a_visible_pane_backlog_requests_a_follow_up_frame() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (_ctx, delays) = init_repaint_context(&mut app, 1.0 / 60.0);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        for i in 0..20 {
+            tx.try_send(TermEvent::Data(format!("line-{i:02}\r\n").into_bytes()))
+                .unwrap();
+        }
+        tx.try_send(TermEvent::Closed { exit: Some(0) }).unwrap();
+        app.pump_term_output();
+        let text = app.tabs[0].panes[0].emu.lock().unwrap().all_text();
+        assert!(text.contains("line-15"), "the first frame drained 16 chunks");
+        assert!(!text.contains("line-16"), "the rest wait for a follow-up frame");
+        {
+            let delays = delays.lock().unwrap();
+            assert!(
+                delays
+                    .iter()
+                    .any(|delay| *delay >= std::time::Duration::from_millis(15)
+                        && *delay <= std::time::Duration::from_millis(50)),
+                "the backlog must request a trailing frame, got {delays:?}"
+            );
+        }
+        app.pump_term_output();
+        let text = app.tabs[0].panes[0].emu.lock().unwrap().all_text();
+        assert!(
+            text.contains("line-19"),
+            "the queued tail must be drained on the follow-up frame"
+        );
+        assert!(
+            app.tabs[0].panes[0].term_rx.is_none(),
+            "Closed behind the visible backlog must run on the follow-up frame"
+        );
+        assert!(matches!(
+            *app.tabs[0].panes[0].status.lock().unwrap(),
+            Status::Closed(Some(0))
+        ));
+    }
+
+    #[test]
+    fn exactly_sixteen_chunks_do_not_schedule_another_frame() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (_ctx, delays) = init_repaint_context(&mut app, 1.0 / 60.0);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        for _ in 0..16 {
+            tx.try_send(TermEvent::Data(b"a".to_vec())).unwrap();
+        }
+        app.pump_term_output();
+        assert!(
+            app.tabs[0].panes[0]
+                .emu
+                .lock()
+                .unwrap()
+                .all_text()
+                .contains("aaaaaaaaaaaaaaaa")
+        );
+        assert!(
+            delays.lock().unwrap().is_empty(),
+            "an exactly full cap with an empty channel is not a backlog: {:?}",
+            delays.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_hidden_pane_backlog_runs_at_ten_hertz_until_closed() {
+        let (mut app, _dir) = test_app();
+        let mut hidden = app.store.config.new_session(Protocol::Ssh);
+        hidden.host = "hidden.example".into();
+        app.new_tab(hidden);
+        let mut visible = app.store.config.new_session(Protocol::Ssh);
+        visible.host = "visible.example".into();
+        app.new_tab(visible);
+        let (_ctx, delays) = init_repaint_context(&mut app, 1.0 / 60.0);
+        let (tx, rx) = tokio::sync::mpsc::channel(80);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        for i in 0..70 {
+            tx.try_send(TermEvent::Data(format!("{i:02}").into_bytes()))
+                .unwrap();
+        }
+        tx.try_send(TermEvent::Closed { exit: Some(0) }).unwrap();
+
+        app.last_hidden_pump = std::time::Instant::now() - std::time::Duration::from_millis(200);
+        app.pump_term_output();
+        assert!(
+            app.tabs[0].panes[0].term_rx.is_some(),
+            "the queued tail and Closed event are still pending after 64 chunks"
+        );
+        assert!(
+            delays.lock().unwrap().iter().any(|delay| {
+                *delay >= std::time::Duration::from_millis(80)
+                    && *delay <= std::time::Duration::from_millis(120)
+            }),
+            "hidden backlog must ask for a ~100 ms compensated frame: {:?}",
+            delays.lock().unwrap()
+        );
+
+        // A frame arrives early (half-way through the hidden interval). It must
+        // not drain, and must keep the remaining delay scheduled.
+        delays.lock().unwrap().clear();
+        app.last_hidden_pump = std::time::Instant::now() - std::time::Duration::from_millis(50);
+        app.pump_term_output();
+        assert!(
+            delays.lock().unwrap().iter().any(|delay| {
+                *delay >= std::time::Duration::from_millis(30)
+                    && *delay <= std::time::Duration::from_millis(70)
+            }),
+            "an early frame must reschedule the remaining hidden wait: {:?}",
+            delays.lock().unwrap()
+        );
+
+        app.last_hidden_pump = std::time::Instant::now() - std::time::Duration::from_millis(200);
+        app.pump_term_output();
+        assert!(
+            app.tabs[0].panes[0]
+                .emu
+                .lock()
+                .unwrap()
+                .all_text()
+                .contains("69"),
+            "the follow-up frame drains the rest of the backlog"
+        );
+        assert!(
+            app.tabs[0].panes[0].term_rx.is_none(),
+            "Closed behind the backlog runs on the follow-up frame"
+        );
+        assert!(matches!(
+            *app.tabs[0].panes[0].status.lock().unwrap(),
+            Status::Closed(Some(0))
+        ));
+    }
+
+    #[test]
+    fn typed_input_drains_a_queued_flood_and_survives_a_competing_wake() {
+        let (mut app, _dir) = test_app();
+        app.new_tab(app.store.config.new_session(Protocol::Ssh));
+        let (_ctx, _delays) = init_repaint_context(&mut app, 1.0 / 60.0);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        app.tabs[0].panes[0].term_rx = Some(rx);
+        for i in 0..48 {
+            tx.try_send(TermEvent::Data(format!("{i:02}").into_bytes()))
+                .unwrap();
+        }
+        tx.try_send(TermEvent::Data(b"echo".to_vec())).unwrap();
+        app.output_repaint.note_input_sent();
+        // An unrelated streaming chunk wakes the repaint scheduler before the
+        // frame runs; it must not consume the echo reservation.
+        assert_eq!(
+            app.output_repaint.delay_at(std::time::Instant::now()),
+            None
+        );
+        assert!(
+            app.output_repaint.state.lock().unwrap().typed_pending,
+            "a competing wake must not steal the echo reservation"
+        );
+        app.pump_term_output();
+        let text = app.tabs[0].panes[0].emu.lock().unwrap().all_text();
+        assert!(
+            text.contains("47"),
+            "an input frame drains the whole queued flood, not just 16 chunks"
+        );
+        assert!(
+            text.contains("echo"),
+            "the echo queued behind the flood is painted by the immediate frame"
+        );
+        assert!(
+            !app.output_repaint.state.lock().unwrap().typed_pending,
+            "the first visible drain consumes the immediate reservation"
+        );
+        assert!(
+            app.output_repaint.has_pending_input(),
+            "the echo grace stays active for later frames"
+        );
+
+        // A competing frame drained before the echo arrived. The grace period
+        // still lets the echo frame drain a full channel in one pass.
+        for i in 0..40 {
+            tx.try_send(TermEvent::Data(format!("tail-{i:02}").into_bytes()))
+                .unwrap();
+        }
+        app.pump_term_output();
+        let text = app.tabs[0].panes[0].emu.lock().unwrap().all_text();
+        assert!(
+            text.contains("tail-39"),
+            "the echo grace still drains an entire queued channel"
         );
     }
 
