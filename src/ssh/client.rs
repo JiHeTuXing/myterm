@@ -519,6 +519,24 @@ impl client::Handler for Handler {
         }
     }
 
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        log::debug!(
+            "ssh {}:{} kex complete: kex={} cipher={} mac={}/{}",
+            self.host,
+            self.port,
+            names.kex.as_ref(),
+            names.cipher.as_ref(),
+            names.client_mac.as_ref(),
+            names.server_mac.as_ref(),
+        );
+        Ok(())
+    }
+
     async fn check_server_key(
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
@@ -752,20 +770,76 @@ pub struct ConnectOptions {
     pub persist_host_keys: bool,
 }
 
+fn parse_ssh_cipher(raw: &str) -> Option<russh::cipher::Name> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match russh::cipher::Name::try_from(name) {
+        Ok(cipher)
+            if russh::Preferred::DEFAULT
+                .cipher
+                .iter()
+                .any(|allowed| *allowed == cipher) =>
+        {
+            Some(cipher)
+        }
+        Ok(_) => {
+            log::warn!(
+                "ignoring MYTERM_SSH_CIPHER value {name:?}: it is not in the default secure cipher list"
+            );
+            None
+        }
+        Err(_) => {
+            log::warn!("ignoring unknown MYTERM_SSH_CIPHER value {name:?}");
+            None
+        }
+    }
+}
+
+/// Optional cipher restriction used to compare transport behaviour with a
+/// server. Normal sessions leave the default preference list untouched.
+fn configured_ssh_cipher() -> Option<russh::cipher::Name> {
+    static CIPHER: std::sync::OnceLock<Option<russh::cipher::Name>> = std::sync::OnceLock::new();
+    *CIPHER.get_or_init(|| match std::env::var("MYTERM_SSH_CIPHER") {
+        Ok(raw) => parse_ssh_cipher(&raw),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            log::warn!("ignoring MYTERM_SSH_CIPHER: the value is not valid Unicode");
+            None
+        }
+    })
+}
+
 /// The transport config for one connection.
 ///
 /// Kept separate from [`Connection::connect`] so a test can see the values
 /// actually handed to russh: an unanswered probe limit is only useful if the
 /// fixed interval reaches the transport too.
 fn client_config(keepalive: Option<Duration>, keepalive_max: usize) -> client::Config {
-    client::Config {
+    client_config_with_cipher(keepalive, keepalive_max, configured_ssh_cipher())
+}
+
+fn client_config_with_cipher(
+    keepalive: Option<Duration>,
+    keepalive_max: usize,
+    cipher: Option<russh::cipher::Name>,
+) -> client::Config {
+    let mut config = client::Config {
         keepalive_interval: keepalive,
         // Unanswered probes before the connection is declared dead. The
         // session decides: zero keeps probing indefinitely while a peer that
         // has really gone is still noticed the moment anything is typed.
         keepalive_max,
         ..Default::default()
+    };
+    if let Some(cipher) = cipher {
+        log::info!("SSH cipher preference restricted to {}", cipher.as_ref());
+        let mut preferred = config.preferred.clone();
+        preferred.cipher = std::borrow::Cow::Owned(vec![cipher]);
+        config.preferred = preferred;
     }
+    config
 }
 
 impl ConnectOptions {
@@ -1994,6 +2068,7 @@ where
         OpenOutcome::Ready(Ok(channel)) => Ok(channel),
         OpenOutcome::Ready(Err(err)) => Err(err.into()),
         OpenOutcome::TimedOut => {
+            log::debug!("ssh channel open timed out: {operation}");
             drop(open);
             bail!(
                 "{operation} timed out after {}s",
@@ -2001,6 +2076,7 @@ where
             )
         }
         OpenOutcome::Cancelled => {
+            log::debug!("ssh channel open cancelled: {operation}");
             drop(open);
             bail!("{operation} was cancelled")
         }
@@ -2942,6 +3018,60 @@ mod tests {
             Some(crate::config::KEEPALIVE_INTERVAL)
         );
         assert_eq!(config.keepalive_max, 3);
+    }
+
+    #[test]
+    fn cipher_override_restricts_preferences_without_changing_the_default() {
+        for name in [
+            "chacha20-poly1305@openssh.com",
+            "aes256-gcm@openssh.com",
+            "aes256-ctr",
+            "aes192-ctr",
+            "aes128-ctr",
+        ] {
+            let cipher = parse_ssh_cipher(name).unwrap_or_else(|| panic!("{name} is allowed"));
+            let restricted = client_config_with_cipher(None, 0, Some(cipher));
+            assert_eq!(restricted.preferred.cipher.as_ref(), &[cipher]);
+        }
+        let padded = parse_ssh_cipher(" aes256-gcm@openssh.com ").expect("trimmed cipher");
+        assert_eq!(
+            client_config_with_cipher(None, 0, Some(padded))
+                .preferred
+                .cipher
+                .as_ref(),
+            &[padded]
+        );
+        assert_eq!(parse_ssh_cipher("not-a-cipher"), None);
+        assert_eq!(parse_ssh_cipher("   "), None);
+        assert_eq!(
+            parse_ssh_cipher("none"),
+            None,
+            "an override must never disable transport encryption"
+        );
+        assert_eq!(parse_ssh_cipher("clear"), None);
+        assert_eq!(
+            parse_ssh_cipher("aes128-cbc"),
+            None,
+            "only the default secure cipher list may be selected"
+        );
+        assert_eq!(
+            parse_ssh_cipher("aes128-gcm@openssh.com"),
+            None,
+            "supported non-default ciphers must still be rejected"
+        );
+
+        let default = client_config_with_cipher(None, 0, None);
+        assert!(
+            default.preferred.cipher.len() > 1,
+            "the normal preference list must stay unrestrained"
+        );
+        assert!(
+            default
+                .preferred
+                .cipher
+                .iter()
+                .any(|name| name.as_ref() == "chacha20-poly1305@openssh.com")
+        );
     }
 
     #[test]

@@ -362,7 +362,7 @@ Release 构建会在 `target/release/` 生成四个程序。Windows 构建会尝
 | `sessions.toml` | 会话、文件夹、启动脚本、隧道和反向工作区映射及权限；启用加密后为加密二进制文件 |
 | `known_hosts` | myterm 使用的主机密钥库 |
 
-设置 `MYTERM_HOME` 可以把整个数据目录移动到其他位置，例如 U 盘。调试时设置 `RUST_LOG=debug`。
+设置 `MYTERM_HOME` 可以把整个数据目录移动到其他位置，例如 U 盘。调试时设置 `RUST_LOG=debug`；排查 SSH 传输问题时可以用 `RUST_LOG=myterm=debug,russh=debug`，需要固定 SSH cipher 做对照时设置 `MYTERM_SSH_CIPHER=aes256-gcm@openssh.com`（留空或只含空白时忽略；其他值只接受默认安全列表中的完整名称：`chacha20-poly1305@openssh.com`、`aes256-gcm@openssh.com`、`aes256-ctr`、`aes192-ctr`、`aes128-ctr`；不在列表中的值会在首次建立 SSH 连接时被忽略并保持默认优先级，设置 `RUST_LOG=warn` 可看到告警）。
 
 同一个数据目录只允许一个主窗口，避免两个进程互相覆盖会话和布局。需要并行运行第二个实例时使用 `myterm --profile <名称>`：它会得到独立的会话、窗口布局、命令历史和实例锁。`--host` / `--session` 启动也遵守单实例规则。
 
